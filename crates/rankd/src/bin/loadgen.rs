@@ -19,6 +19,7 @@ use hdrhistogram::Histogram;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use rankd::{Engine, EngineConfig, Request, Response, Scratch, StageTimings};
 use rankd_hnsw::{HnswParams, Metric};
@@ -267,9 +268,11 @@ struct HttpResults {
 }
 
 async fn http(args: &HttpArgs) -> Result<()> {
+    let mut connector = HttpConnector::new();
+    connector.set_nodelay(true);
     let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(30))
-        .build_http();
+        .build(connector);
     let url: hyper::Uri = format!("{}/recommend", args.url.trim_end_matches('/')).parse()?;
     let health: hyper::Uri = format!("{}/health", args.url.trim_end_matches('/')).parse()?;
 
@@ -299,55 +302,80 @@ async fn http(args: &HttpArgs) -> Result<()> {
     let total = ((args.warmup + args.duration) * args.qps) as u64;
     let warmup_n = (args.warmup * args.qps) as u64;
     let mut rng = Rng(args.req.seed);
-    let start = tokio::time::Instant::now();
-    let mut tasks = Vec::with_capacity(total as usize);
-    for i in 0..total {
-        let intended = start + interval.mul_f64(i as f64);
-        tokio::time::sleep_until(intended).await;
-        let body = serde_json::to_vec(&build_request(&args.req, rng.below(n_users)))?;
-        let client = client.clone();
-        let url = url.clone();
-        let results = Arc::clone(&results);
-        let record = i >= warmup_n;
-        tasks.push(tokio::spawn(async move {
-            let req = hyper::Request::post(url)
-                .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(body)))
-                .expect("valid request");
-            let outcome = match client.request(req).await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    match resp.into_body().collect().await {
-                        Ok(b) => Ok((status, b.to_bytes())),
-                        Err(e) => Err(e.to_string()),
-                    }
+    // Requests are paced from a dedicated OS thread: tokio's timer has 1 ms
+    // granularity, which at these rates would add up to a millisecond of
+    // generator lateness to every measurement. The pacer sleeps until shortly
+    // before each send time and spins the rest of the way.
+    let handle = tokio::runtime::Handle::current();
+    let bodies: Vec<Vec<u8>> = (0..total)
+        .map(|_| serde_json::to_vec(&build_request(&args.req, rng.below(n_users))))
+        .collect::<Result<_, _>>()?;
+    let pacer_results = Arc::clone(&results);
+    let pacer = std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut tasks = Vec::with_capacity(bodies.len());
+        for (i, body) in bodies.into_iter().enumerate() {
+            let intended = start + interval.mul_f64(i as f64);
+            loop {
+                let now = Instant::now();
+                if now >= intended {
+                    break;
                 }
-                Err(e) => Err(e.to_string()),
-            };
-            let latency = intended.elapsed();
-            if !record {
-                return;
+                let left = intended - now;
+                if left > Duration::from_micros(200) {
+                    std::thread::sleep(left - Duration::from_micros(150));
+                } else {
+                    std::hint::spin_loop();
+                }
             }
-            let mut r = results.lock().expect("results lock");
-            match outcome {
-                Ok((status, body)) if status.is_success() => {
-                    match serde_json::from_slice::<Response>(&body) {
-                        Ok(parsed) => {
-                            r.ok += 1;
-                            r.e2e.saturating_record(
-                                u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
-                            );
-                            r.stages.record(&parsed.timings);
+            let client = client.clone();
+            let url = url.clone();
+            let results = Arc::clone(&pacer_results);
+            let record = i as u64 >= warmup_n;
+            tasks.push(handle.spawn(async move {
+                let req = hyper::Request::post(url)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .expect("valid request");
+                let outcome = match client.request(req).await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        match resp.into_body().collect().await {
+                            Ok(b) => Ok((status, b.to_bytes())),
+                            Err(e) => Err(e.to_string()),
                         }
-                        Err(_) => r.errors += 1,
                     }
+                    Err(e) => Err(e.to_string()),
+                };
+                let latency = intended.elapsed();
+                if !record {
+                    return;
                 }
-                Ok((status, _)) if status.as_u16() == 503 => r.shed += 1,
-                _ => r.errors += 1,
-            }
-        }));
-    }
-    let send_done = start.elapsed();
+                let mut r = results.lock().expect("results lock");
+                match outcome {
+                    Ok((status, body)) if status.is_success() => {
+                        match serde_json::from_slice::<Response>(&body) {
+                            Ok(parsed) => {
+                                r.ok += 1;
+                                r.e2e.saturating_record(
+                                    u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
+                                );
+                                r.stages.record(&parsed.timings);
+                            }
+                            Err(_) => r.errors += 1,
+                        }
+                    }
+                    Ok((status, _)) if status.as_u16() == 503 => r.shed += 1,
+                    _ => r.errors += 1,
+                }
+            }));
+        }
+        (tasks, start.elapsed())
+    });
+    let (tasks, send_done) = tokio::task::spawn_blocking(move || pacer.join())
+        .await?
+        .map_err(|_| anyhow::anyhow!("pacer thread panicked"))?;
+
     for t in tasks {
         t.await?;
     }

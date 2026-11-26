@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --release
+      - run: cargo bench --workspace --no-run
+
+  python:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: train
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - run: pip install numpy safetensors pytest ruff
+      - run: ruff check . && ruff format --check .
+      - run: python -m pytest -q
+
+  # Train a small model from scratch, export it, and check that the Rust
+  # forward passes reproduce PyTorch on the fresh export (not only on the
+  # committed fixtures), then serve one request end to end.
+  end-to-end:
+    runs-on: ubuntu-latest
+    needs: [rust, python]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - run: pip install numpy safetensors
+      - run: cd train && python -m rankd_train.train --small --device cpu --out ../artifacts-ci
+      - run: cargo run --release --bin rankd -- parity --artifacts artifacts-ci
+      - run: cargo run --release --bin rankd -- recommend --artifacts artifacts-ci --user 1 --k 5

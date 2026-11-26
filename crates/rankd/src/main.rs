@@ -26,6 +26,9 @@ enum Cmd {
     Parity {
         #[arg(long, default_value = "artifacts")]
         artifacts: PathBuf,
+        /// Fail if any ranker logit differs from PyTorch by more than this.
+        #[arg(long, default_value_t = 1e-4)]
+        tolerance: f64,
     },
     /// Print recommendations for one user.
     Recommend {
@@ -166,7 +169,7 @@ fn serve(args: &ServeArgs) -> Result<()> {
     })
 }
 
-fn parity(artifacts: &Path) -> Result<()> {
+fn parity(artifacts: &Path, tolerance: f64) -> Result<()> {
     let r = rankd::parity::check(artifacts)?;
     println!("rows compared: {}", r.ranker.n);
     println!(
@@ -183,6 +186,11 @@ fn parity(artifacts: &Path) -> Result<()> {
             s.max_abs, s.mean_abs, s.max_rel
         );
     }
+    let worst = r.ranker.max_abs.max(r.user_tower.max_abs);
+    anyhow::ensure!(
+        worst <= tolerance,
+        "parity error {worst:.3e} exceeds tolerance {tolerance:.1e}"
+    );
     Ok(())
 }
 
@@ -251,7 +259,10 @@ fn main() -> Result<()> {
         .init();
     match Cli::parse().cmd {
         Cmd::Serve(args) => serve(&args),
-        Cmd::Parity { artifacts } => parity(&artifacts),
+        Cmd::Parity {
+            artifacts,
+            tolerance,
+        } => parity(&artifacts, tolerance),
         Cmd::Recommend {
             engine,
             user,
