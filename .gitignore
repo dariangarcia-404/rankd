@@ -1,0 +1,11 @@
+/target
+/artifacts*/
+/data/
+/bench-results/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+.DS_Store
