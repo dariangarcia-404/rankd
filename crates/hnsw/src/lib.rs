@@ -51,6 +51,7 @@ use distance::{Distance, InnerProductDistance, L2Distance};
 use search::{Cand, Layers, Vectors, greedy, search_layer};
 
 const KEEP_PRUNED_DEFAULT: bool = true;
+const MIN_IN_DEGREE_DEFAULT: usize = 4;
 
 /// Construction parameters.
 #[derive(Clone, Debug)]
@@ -68,10 +69,15 @@ pub struct HnswParams {
     /// heuristic rejected. Costs some search speed per hop; needed for data
     /// with many near-duplicates (see `search::select_neighbors`).
     pub keep_pruned: bool,
-    /// After building, link every base-layer node that is unreachable from
-    /// the entry point (see the `repair` module). Cheap: one search per
-    /// unreachable node, typically well under 1% of nodes.
+    /// After building, repair connectivity on every layer (see the `repair`
+    /// module): raise every node's in-degree to `min_in_degree` with edges
+    /// from its own neighbours, then make each layer strongly connected.
+    /// Cheap: it touches well under 1% of nodes on the trained embeddings.
     pub repair: bool,
+    /// Lower bound on incoming edges per node enforced by the repair (capped
+    /// at half the list capacity of each layer). 0 skips that pass and only
+    /// restores strong connectivity.
+    pub min_in_degree: usize,
 }
 
 impl Default for HnswParams {
@@ -84,6 +90,7 @@ impl Default for HnswParams {
             threads: 0,
             keep_pruned: KEEP_PRUNED_DEFAULT,
             repair: true,
+            min_in_degree: MIN_IN_DEGREE_DEFAULT,
         }
     }
 }
@@ -132,7 +139,8 @@ pub struct GraphStats {
     /// Base-layer nodes not reachable from the entry point by following
     /// base-layer edges. Plain HNSW does not guarantee this is zero (pruning a
     /// full neighbour list can remove a node's last incoming edge); with
-    /// [`HnswParams::repair`] it is zero after build.
+    /// [`HnswParams::repair`] it is zero after build, and every layer is
+    /// strongly connected (see [`Hnsw::connectivity`]).
     pub unreachable_layer0: usize,
     pub vector_bytes: usize,
     pub graph_bytes: usize,
@@ -196,31 +204,19 @@ impl Hnsw {
         if dim == 0 {
             return Err(BuildError::ZeroDimension);
         }
-        if !data.len().is_multiple_of(dim) {
-            return Err(BuildError::LengthNotMultipleOfDim {
-                len: data.len(),
-                dim,
-            });
-        }
-        if params.m < 2 {
-            return Err(BuildError::InvalidParam("m must be at least 2"));
-        }
-        if params.ef_construction == 0 {
-            return Err(BuildError::InvalidParam("ef_construction must be positive"));
-        }
+        check_params(params)?;
+        let len = check_vectors(&data, dim, 0)?;
+        let levels = build::assign_levels(len, params.m, params.seed);
+        Ok(Self::construct(data, dim, levels, params))
+    }
+
+    /// Inserts every node, freezes, and repairs.
+    fn construct(data: Vec<f32>, dim: usize, levels: Vec<u8>, params: &HnswParams) -> Self {
         let len = data.len() / dim;
-        if u32::try_from(len).is_err() {
-            return Err(BuildError::TooManyVectors(len));
-        }
-        if let Some(pos) = data.iter().position(|x| !x.is_finite()) {
-            return Err(BuildError::NonFinite { index: pos / dim });
-        }
         let threads = match params.threads {
             0 => std::thread::available_parallelism().map_or(1, usize::from),
             t => t,
         };
-
-        let levels = build::assign_levels(len, params.m, params.seed);
         let vectors = Vectors { data: &data, dim };
         let graph = BuildGraph::new(
             vectors,
@@ -230,8 +226,8 @@ impl Hnsw {
             params.keep_pruned,
         );
         match params.metric {
-            Metric::InnerProduct => graph.insert_all::<InnerProductDistance>(threads),
-            Metric::L2 => graph.insert_all::<L2Distance>(threads),
+            Metric::InnerProduct => graph.insert_from::<InnerProductDistance>(0, threads),
+            Metric::L2 => graph.insert_from::<L2Distance>(0, threads),
         }
         let frozen = Frozen::from_graph(&graph);
         drop(graph);
@@ -251,11 +247,11 @@ impl Hnsw {
         };
         if params.repair {
             match params.metric {
-                Metric::InnerProduct => index.repair_reachability::<InnerProductDistance>(),
-                Metric::L2 => index.repair_reachability::<L2Distance>(),
+                Metric::InnerProduct => index.repair::<InnerProductDistance>(params.min_in_degree),
+                Metric::L2 => index.repair::<L2Distance>(params.min_in_degree),
             };
         }
-        Ok(index)
+        index
     }
 
     #[must_use]
@@ -414,7 +410,11 @@ impl Hnsw {
             }
         }
         let edges0: usize = (0..self.len as u32).map(|i| self.links(i, 0).len()).sum();
-        let unreachable_layer0 = self.reachable_from_entry().iter().filter(|&&r| !r).count();
+        let unreachable_layer0 = if self.len == 0 {
+            0
+        } else {
+            self.reach(0).forward.iter().filter(|&&r| !r).count()
+        };
         GraphStats {
             len: self.len,
             dim: self.dim,
@@ -513,6 +513,37 @@ impl Hnsw {
         }
         Ok(())
     }
+}
+
+fn check_params(params: &HnswParams) -> Result<(), BuildError> {
+    if params.m < 2 {
+        return Err(BuildError::InvalidParam("m must be at least 2"));
+    }
+    if params.ef_construction == 0 {
+        return Err(BuildError::InvalidParam("ef_construction must be positive"));
+    }
+    Ok(())
+}
+
+/// Validates `data` as rows of `dim` finite values that, after `existing`
+/// vectors, still fit the u32 id space. Returns the number of rows.
+fn check_vectors(data: &[f32], dim: usize, existing: usize) -> Result<usize, BuildError> {
+    if !data.len().is_multiple_of(dim) {
+        return Err(BuildError::LengthNotMultipleOfDim {
+            len: data.len(),
+            dim,
+        });
+    }
+    let len = data.len() / dim;
+    if u32::try_from(existing + len).is_err() {
+        return Err(BuildError::TooManyVectors(existing + len));
+    }
+    if let Some(pos) = data.iter().position(|x| !x.is_finite()) {
+        return Err(BuildError::NonFinite {
+            index: existing + pos / dim,
+        });
+    }
+    Ok(len)
 }
 
 /// The flat arrays produced from a finished [`BuildGraph`].

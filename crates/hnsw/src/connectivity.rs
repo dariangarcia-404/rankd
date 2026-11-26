@@ -48,6 +48,10 @@ pub(crate) struct Reach {
     /// Can reach the entry point.
     pub backward: Vec<bool>,
     pub in_degree: Vec<u32>,
+    /// Reverse adjacency in CSR form: the nodes linking to `v` are
+    /// `rev[rev_start[v]..rev_start[v + 1]]`.
+    pub rev_start: Vec<usize>,
+    pub rev: Vec<u32>,
 }
 
 impl Hnsw {
@@ -69,6 +73,8 @@ impl Hnsw {
                 forward,
                 backward,
                 in_degree,
+                rev_start: vec![0],
+                rev: Vec::new(),
             };
         }
         // Reverse adjacency in CSR form.
@@ -115,6 +121,8 @@ impl Hnsw {
             forward,
             backward,
             in_degree,
+            rev_start: start,
+            rev,
         }
     }
 

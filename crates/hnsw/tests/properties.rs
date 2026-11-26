@@ -24,6 +24,7 @@ fn params(m: usize, ef_construction: usize, metric: Metric, threads: usize) -> H
         threads,
         keep_pruned: true,
         repair: true,
+        min_in_degree: 4,
     }
 }
 
@@ -71,15 +72,18 @@ proptest! {
         prop_assert_eq!(idx.check_invariants(), Ok(()));
     }
 
-    /// The post-build repair links every base-layer node into the part of
-    /// the graph reachable from the entry point, even with many duplicates.
-    /// (Inner product is only a sensible graph distance on unit vectors, so
-    /// the data is normalised for that metric, as the docs require.)
+    /// After the repair every layer is strongly connected: every node is
+    /// reachable from the entry point and can reach it back, so a search
+    /// entering a layer anywhere can reach every node on it. Holds even with
+    /// many exact duplicates and tiny `m`. (Inner product is only a sensible
+    /// graph distance on unit vectors, so the data is normalised for that
+    /// metric, as the docs require.)
     #[test]
-    fn every_node_is_reachable_after_repair(
+    fn every_layer_is_strongly_connected_after_repair(
         (dim, mut data) in dataset(300, 8),
         m in 2usize..10,
         ef_c in 1usize..40,
+        min_in_degree in 0usize..6,
         metric in metric(),
     ) {
         if metric == Metric::InnerProduct {
@@ -87,8 +91,14 @@ proptest! {
                 rankd_hnsw::normalize(v);
             }
         }
-        let idx = Hnsw::build(data, dim, &params(m, ef_c, metric, 1)).unwrap();
+        let p = HnswParams { min_in_degree, ..params(m, ef_c, metric, 1) };
+        let idx = Hnsw::build(data, dim, &p).unwrap();
         prop_assert_eq!(idx.stats().unreachable_layer0, 0);
+        for layer in idx.connectivity() {
+            prop_assert!(layer.strongly_connected(), "{:?}", layer);
+            prop_assert_eq!(layer.zero_in_degree, 0, "{:?}", layer);
+        }
+        prop_assert!(strongly_connected(&idx));
         prop_assert_eq!(idx.check_invariants(), Ok(()));
     }
 
@@ -120,10 +130,11 @@ proptest! {
     }
 
     /// With a beam as wide as the dataset, the base-layer search visits every
-    /// node reachable from where it starts, so on a strongly connected base
-    /// layer it is exact. HNSW does not guarantee strong connectivity: pruning
-    /// a full neighbour list can drop a node's last incoming edge (proptest
-    /// finds such cases), so the property is conditioned on it.
+    /// node reachable from where it starts. Plain HNSW does not guarantee
+    /// that this is every node (pruning a full neighbour list can drop a
+    /// node's last incoming edge; proptest finds such cases without the
+    /// repair), but after the repair the base layer is strongly connected, so
+    /// a full-width search is exact on every graph.
     #[test]
     fn full_beam_search_is_exact_on_connected_graphs(
         (dim, data) in dataset(150, 8),
@@ -132,7 +143,7 @@ proptest! {
     ) {
         let n = data.len() / dim;
         let idx = Hnsw::build(data.clone(), dim, &params(6, 40, Metric::L2, 1)).unwrap();
-        prop_assume!(strongly_connected(&idx));
+        prop_assert!(strongly_connected(&idx));
         let q = idx.vector(pick.index(n) as u32).to_vec();
         let approx = idx.search(&q, k, n);
         let exact = exact_search(&data, dim, Metric::L2, &q, k);
@@ -147,7 +158,7 @@ proptest! {
     ) {
         let n = data.len() / dim;
         let idx = Hnsw::build(data, dim, &params(8, 64, Metric::L2, 1)).unwrap();
-        prop_assume!(strongly_connected(&idx));
+        prop_assert!(strongly_connected(&idx));
         let id = pick.index(n) as u32;
         let hits = idx.search(idx.vector(id), 1, 64);
         // An exact duplicate may be returned instead; its distance is still 0.
@@ -162,7 +173,7 @@ proptest! {
     ) {
         let n = data.len() / dim;
         let idx = Hnsw::build(data, dim, &params(8, 32, Metric::L2, 1)).unwrap();
-        prop_assume!(strongly_connected(&idx));
+        prop_assert!(strongly_connected(&idx));
         let q = idx.vector(0).to_vec();
         let hits = idx.search_filtered(&q, k, n, |id| id % modulus == 0);
         prop_assert!(hits.iter().all(|h| h.id % modulus == 0));
@@ -221,4 +232,56 @@ fn parallel_and_serial_builds_agree_on_quality() {
     let (rs, rp) = (recall(&serial), recall(&parallel));
     assert!(rs > 0.9 && rp > 0.9, "serial {rs}, parallel {rp}");
     assert!((rs - rp).abs() < 0.03, "serial {rs}, parallel {rp}");
+}
+
+/// Clustered unit vectors with a share of exact duplicates, the shape that
+/// produced unreachable and weakly linked nodes on the trained embeddings.
+fn clustered_with_duplicates(n: usize, dim: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed | 1;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let centres: Vec<f32> = (0..16 * dim).map(|_| next()).collect();
+    let mut data: Vec<f32> = Vec::with_capacity(n * dim);
+    for i in 0..n {
+        if i % 10 == 9 {
+            let j = (i * 7919) % i;
+            data.extend_from_within(j * dim..(j + 1) * dim);
+            continue;
+        }
+        let c = &centres[(i % 16) * dim..(i % 16 + 1) * dim];
+        let mut v: Vec<f32> = c.iter().map(|x| x + 0.3 * next()).collect();
+        rankd_hnsw::normalize(&mut v);
+        data.extend_from_slice(&v);
+    }
+    data
+}
+
+/// The parallel build plus repair leaves every layer strongly connected, and
+/// a full-width search from any query is exact.
+#[test]
+fn parallel_build_is_strongly_connected_on_every_layer() {
+    let (n, dim) = (20_000, 16);
+    let data = clustered_with_duplicates(n, dim, 7);
+    let p = HnswParams {
+        m: 8,
+        ef_construction: 64,
+        threads: 8,
+        ..HnswParams::default()
+    };
+    let idx = Hnsw::build(data.clone(), dim, &p).unwrap();
+    idx.check_invariants().unwrap();
+    for layer in idx.connectivity() {
+        assert!(layer.strongly_connected(), "{layer:?}");
+        assert_eq!(layer.zero_in_degree, 0, "{layer:?}");
+    }
+    for id in (0..n as u32).step_by(997) {
+        let q = idx.vector(id).to_vec();
+        let approx = idx.search(&q, 50, n);
+        let exact = exact_search(&data, dim, Metric::InnerProduct, &q, 50);
+        assert!((recall_at_k(&approx, &exact) - 1.0).abs() < 1e-12);
+    }
 }

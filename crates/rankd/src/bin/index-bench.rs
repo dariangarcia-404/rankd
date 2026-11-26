@@ -43,9 +43,12 @@ struct Cli {
     /// Fill neighbour lists with heuristic-rejected candidates (see rankd_hnsw docs).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     keep_pruned: bool,
-    /// Run the post-build reachability repair.
+    /// Run the post-build connectivity repair.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     repair: bool,
+    /// In-degree the repair guarantees with reverse edges (0: connectivity only).
+    #[arg(long, default_value_t = HnswParams::default().min_in_degree)]
+    min_in_degree: usize,
     /// Also time a single-threaded build for comparison.
     #[arg(long)]
     serial_build: bool,
@@ -91,6 +94,7 @@ fn build(data: &Data, cli: &Cli, m: usize, threads: usize) -> Result<(Hnsw, Dura
         threads,
         keep_pruned: cli.keep_pruned,
         repair: cli.repair,
+        min_in_degree: cli.min_in_degree,
         ..HnswParams::default()
     };
     let start = Instant::now();
@@ -324,13 +328,14 @@ fn diagnose(cli: &Cli, data: &Data) -> Result<()> {
     println!("item vector norms in [{lo:.4}, {hi:.4}]");
     let k = cli.candidates;
     let truth = ground_truth(data, k);
-    for repair in [false, true] {
+    for (repair, min_in_degree) in [(false, 0), (true, 0), (true, cli.min_in_degree)] {
         let mut c = Cli::parse();
         c.repair = repair;
+        c.min_in_degree = min_in_degree;
         let (index, t) = build(data, &c, cli.m, 0)?;
         print_connectivity(
             &format!(
-                "M={} repair={repair} (build {:.2} s):",
+                "M={} repair={repair} min_in_degree={min_in_degree} (build {:.2} s):",
                 cli.m,
                 t.as_secs_f64()
             ),
@@ -364,12 +369,13 @@ fn main() -> Result<()> {
     let (index, build_time) = build(&data, &cli, cli.m, 0)?;
     let stats = index.stats();
     println!(
-        "build: M={} ef_construction={} keep_pruned={} repair={} on {} threads: {:.2} s; layers {}; mean base-layer degree {:.1}; \
+        "build: M={} ef_construction={} keep_pruned={} repair={} min_in_degree={} on {} threads: {:.2} s; layers {}; mean base-layer degree {:.1}; \
          unreachable from entry {}; vectors {:.1} MB + graph {:.1} MB",
         cli.m,
         cli.ef_construction,
         cli.keep_pruned,
         cli.repair,
+        cli.min_in_degree,
         threads,
         build_time.as_secs_f64(),
         stats.max_level + 1,

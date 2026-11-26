@@ -79,7 +79,8 @@ pub(crate) fn assign_levels(n: usize, m: usize, seed: u64) -> Vec<u8> {
 struct InsertScratch {
     search: SearchScratch,
     sorted: Vec<Cand>,
-    selected: Vec<u32>,
+    /// Neighbours chosen on each layer, linked once all layers are searched.
+    selected: Vec<Vec<u32>>,
     prune_cands: Vec<Cand>,
     pruned: Vec<u32>,
 }
@@ -119,22 +120,27 @@ impl<'v> BuildGraph<'v> {
         *lock(&self.entry)
     }
 
-    /// Inserts all nodes, on `threads` OS threads. With one thread the result
-    /// is fully deterministic.
-    pub fn insert_all<D: Distance>(&self, threads: usize) {
+    /// Inserts nodes `start..`, on `threads` OS threads; nodes `..start` must
+    /// already be in the graph. With one thread the result is fully
+    /// deterministic.
+    pub fn insert_from<D: Distance>(&self, start: usize, threads: usize) {
         let n = self.levels.len();
-        if n == 0 {
+        if start >= n {
             return;
         }
         let mut scratch = InsertScratch::default();
-        self.insert::<D>(0, &mut scratch);
-        if threads <= 1 || n < 1024 {
-            for q in 1..n {
+        let mut first = start;
+        if self.entry().is_none() {
+            self.insert::<D>(first as u32, &mut scratch);
+            first += 1;
+        }
+        if threads <= 1 || n - first < 1024 {
+            for q in first..n {
                 self.insert::<D>(q as u32, &mut scratch);
             }
             return;
         }
-        let next = AtomicUsize::new(1);
+        let next = AtomicUsize::new(first);
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
@@ -179,6 +185,9 @@ impl<'v> BuildGraph<'v> {
         }
 
         let no_filter = |_: u32| true;
+        if scratch.selected.len() <= level {
+            scratch.selected.resize_with(level + 1, Vec::new);
+        }
         for l in (0..=level.min(entry.level)).rev() {
             search_layer::<D, _, _>(
                 self,
@@ -201,12 +210,18 @@ impl<'v> BuildGraph<'v> {
                 &scratch.sorted,
                 self.m,
                 self.keep_pruned,
-                &mut scratch.selected,
+                &mut scratch.selected[l],
             );
+        }
 
-            lock(&self.links[q as usize][l]).clone_from(&scratch.selected);
+        // Link bottom-up. Another insert can reach `q` on layer `l` as soon as
+        // `q` is linked there, and then continues on the layers below from
+        // `q`; linked top-down, those lists would still be empty, and that
+        // insert would find `q` as its only candidate and keep a single link.
+        for l in 0..=level.min(entry.level) {
+            lock(&self.links[q as usize][l]).clone_from(&scratch.selected[l]);
             let cap = if l == 0 { self.m0 } else { self.m };
-            for &nb in &scratch.selected {
+            for &nb in &scratch.selected[l] {
                 self.link_back::<D>(nb, q, l, cap, &mut scratch.prune_cands, &mut scratch.pruned);
             }
         }
