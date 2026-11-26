@@ -107,7 +107,9 @@ impl Ranker {
             ))
         };
         let user_id = table("user_id", manifest.n_users)?;
-        let item_id = table("item_id", manifest.n_items)?;
+        // One extra row, the mean item embedding, scores items inserted at
+        // serving time (see `cold_start_item`).
+        let item_id = table("item_id", manifest.n_items)?.with_mean_row();
         let user_segment = table("user_segment", manifest.n_segments)?;
         let item_category = table("item_category", manifest.n_categories)?;
 
@@ -151,6 +153,13 @@ impl Ranker {
             bottom,
             top,
         })
+    }
+
+    /// The item-id row used for items the ranker was not trained on (the
+    /// mean of the trained item embeddings).
+    #[must_use]
+    pub fn cold_start_item(&self) -> u32 {
+        (self.item_id.rows() - 1) as u32
     }
 
     #[must_use]

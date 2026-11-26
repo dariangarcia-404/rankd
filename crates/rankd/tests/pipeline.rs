@@ -3,8 +3,12 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rankd::catalog::{InsertError, MergeConfig};
 use rankd::model::{RankerBatch, RankerScratch};
-use rankd::{Engine, EngineConfig, EngineError, Request, Scratch};
+use rankd::{Engine, EngineConfig, EngineError, NewItem, Request, Scratch};
 
 fn engine() -> Engine {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
@@ -77,7 +81,7 @@ fn retrieval_matches_exact_search_on_a_small_index() {
     let e = engine();
     let user = 3;
     let q = e.user_embedding(user).unwrap();
-    let exact = e.index().exact_search(&q, 50);
+    let exact = e.items().index().base().exact_search(&q, 50);
     let mut req = Request::for_user(user);
     req.candidates = 50;
     req.rerank_pool = 50;
@@ -134,7 +138,8 @@ fn diversity_lowers_intra_list_similarity() {
                 .collect();
             for (a, &i) in items.iter().enumerate() {
                 for &j in &items[a + 1..] {
-                    total += rankd_hnsw::dot(e.index().vector(i), e.index().vector(j));
+                    let items = e.items();
+                    total += rankd_hnsw::dot(items.index().vector(i), items.index().vector(j));
                 }
             }
         }
@@ -198,4 +203,213 @@ fn index_cache_round_trips() {
             .items
     );
     std::fs::remove_file(&cache).unwrap();
+}
+
+fn new_item(embedding: Vec<f32>, category: u32) -> NewItem {
+    NewItem {
+        embedding,
+        category,
+        log_popularity: 0.5,
+        age: 0.1,
+    }
+}
+
+/// An inserted item is retrieved by the very next request, and is scored
+/// with its own features and the ranker's cold-start item embedding.
+#[test]
+fn inserted_items_are_retrieved_and_ranked() {
+    let e = engine();
+    let user = 5;
+    let q = e.user_embedding(user).unwrap();
+    // Twice the user vector: normalised on insert, so cosine similarity 1.
+    let ids = e
+        .insert_items(&[new_item(q.iter().map(|x| 2.0 * x).collect(), 2)])
+        .unwrap();
+    assert_eq!(ids, 300..301);
+    assert_eq!(e.n_items(), 301);
+
+    let mut req = Request::for_user(user);
+    req.diversity = 0.0;
+    req.candidates = 50;
+    let resp = e.recommend(&req, &mut Scratch::default()).unwrap();
+    assert!(resp.candidates == 50);
+    let hits = e.items().index().search(&q, 1, 64);
+    assert_eq!(hits[0].id, 300);
+    assert!(hits[0].distance.abs() < 1e-5);
+
+    // Score of the new item, from a direct ranker call.
+    let mut req = Request::for_user(user);
+    req.diversity = 0.0;
+    req.k = 301;
+    req.candidates = 301;
+    req.rerank_pool = 301;
+    req.ef_search = Some(301);
+    let resp = e.recommend(&req, &mut Scratch::default()).unwrap();
+    let item = resp.items.iter().find(|r| r.item_id == 300).unwrap();
+    assert!((item.retrieval_score - 1.0).abs() < 1e-5);
+    let f = e.features();
+    let dense = [
+        f.user_log_activity[user as usize],
+        0.5,
+        0.1,
+        item.retrieval_score,
+        0.0,
+    ];
+    let batch = RankerBatch {
+        dense: &dense,
+        user_id: &[user],
+        item_id: &[e.ranker().cold_start_item()],
+        user_segment: &[f.user_segment[user as usize]],
+        item_category: &[2],
+    };
+    let mut logits = Vec::new();
+    e.ranker()
+        .forward(&batch, &mut RankerScratch::default(), &mut logits)
+        .unwrap();
+    let p = 1.0 / (1.0 + (-logits[0]).exp());
+    assert!((p - item.score).abs() < 1e-5, "{p} vs {}", item.score);
+
+    // Excluding the inserted id works like any other.
+    let mut req = Request::for_user(user);
+    req.exclude = vec![300];
+    let resp = e.recommend(&req, &mut Scratch::default()).unwrap();
+    assert!(resp.items.iter().all(|r| r.item_id != 300));
+}
+
+#[test]
+fn inserts_are_validated() {
+    let e = engine();
+    let dim = e.user_embedding(0).unwrap().len();
+    let bad = |item: NewItem| match e.insert_items(&[item]) {
+        Err(InsertError::Invalid { index: 0, .. }) => {}
+        other => panic!("{other:?}"),
+    };
+    bad(new_item(vec![1.0; dim - 1], 0));
+    bad(new_item(vec![0.0; dim], 0));
+    bad(new_item(vec![f32::NAN; dim], 0));
+    bad(new_item(vec![1.0; dim], 4)); // tiny fixture has 4 categories
+    assert!(matches!(e.insert_items(&[]), Err(InsertError::BadBatch(_))));
+    assert_eq!(e.n_items(), 300);
+}
+
+fn engine_with(merge: MergeConfig) -> Engine {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
+    let config = EngineConfig {
+        merge,
+        ..EngineConfig::default()
+    };
+    Engine::load(&dir, config).unwrap()
+}
+
+/// Pseudo-random unit-ish vectors for inserts.
+fn embeddings(n: usize, dim: usize, seed: u64) -> Vec<Vec<f32>> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|_| {
+            (0..dim)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn merge_moves_inserted_items_into_the_graph() {
+    let e = engine_with(MergeConfig {
+        threshold: usize::MAX, // merge by hand
+        max_delta: 120,
+        threads: 1,
+    });
+    let dim = e.user_embedding(0).unwrap().len();
+    let vecs = embeddings(150, dim, 9);
+    let items: Vec<NewItem> = vecs.iter().map(|v| new_item(v.clone(), 1)).collect();
+    e.insert_items(&items[..100]).unwrap();
+    // Over the limit: refused, nothing added.
+    assert!(matches!(
+        e.insert_items(&items[100..]),
+        Err(InsertError::Backpressure {
+            delta: 100,
+            limit: 120
+        })
+    ));
+    assert_eq!(e.items().index().delta_len(), 100);
+    assert_eq!(e.catalog().merge_now().unwrap(), 100);
+    let items_now = e.items();
+    let index = items_now.index();
+    assert_eq!((index.base_len(), index.delta_len()), (400, 0));
+    index.base().check_invariants().unwrap();
+    assert!(
+        index
+            .base()
+            .connectivity()
+            .iter()
+            .all(|l| l.strongly_connected())
+    );
+    drop(items_now);
+    // Room again; every inserted vector finds itself, merged or not.
+    e.insert_items(&items[100..]).unwrap();
+    let snapshot = e.items();
+    for (i, v) in vecs.iter().enumerate() {
+        let mut v = v.clone();
+        rankd_hnsw::normalize(&mut v);
+        let hit = snapshot.index().search(&v, 1, 64);
+        assert_eq!(hit[0].id, 300 + i as u32, "item {i}");
+    }
+}
+
+/// Requests keep succeeding, and only return ids that exist, while items
+/// are inserted and merged in the background.
+#[test]
+fn recommend_during_inserts_and_background_merges() {
+    let e = Arc::new(engine_with(MergeConfig {
+        threshold: 32,
+        max_delta: 10_000,
+        threads: 2,
+    }));
+    let dim = e.user_embedding(0).unwrap().len();
+    let done = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..3)
+        .map(|t| {
+            let (e, done) = (Arc::clone(&e), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut s = Scratch::default();
+                let mut n = 0u32;
+                while !done.load(Ordering::Relaxed) || n < 50 {
+                    let resp = e
+                        .recommend(&Request::for_user((n + t) % 64), &mut s)
+                        .unwrap();
+                    let len = e.n_items();
+                    assert_eq!(resp.items.len(), 10);
+                    assert!(resp.items.iter().all(|r| (r.item_id as usize) < len));
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    for (b, chunk) in embeddings(600, dim, 3).chunks(20).enumerate() {
+        let items: Vec<NewItem> = chunk
+            .iter()
+            .map(|v| new_item(v.clone(), (b % 4) as u32))
+            .collect();
+        e.insert_items(&items).unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    for r in readers {
+        assert!(r.join().unwrap() >= 50);
+    }
+    while e.catalog().merging() {
+        std::thread::yield_now();
+    }
+    e.catalog().merge_now().unwrap();
+    let items = e.items();
+    assert_eq!(items.len(), 900);
+    assert_eq!(items.index().delta_len(), 0);
+    assert!(e.catalog().stats.merges.load(Ordering::Relaxed) >= 1);
+    items.index().base().check_invariants().unwrap();
 }

@@ -1,4 +1,10 @@
-//! HTTP front end: `POST|GET /recommend`, `GET /health`, `GET /metrics`.
+//! HTTP front end: `POST|GET /recommend`, `POST /items`, `GET /health`,
+//! `GET /metrics`.
+//!
+//! `POST /items` adds items to the catalog (see [`crate::catalog`]); they are
+//! retrievable by the next request. It is cheap (an append and a pointer
+//! swap) and runs inline whatever the executor; merging new items into the
+//! graph happens on a background thread.
 //!
 //! Two ways to run the CPU-bound pipeline (selected by [`Executor`]):
 //!
@@ -15,6 +21,7 @@
 //! The README reports measured latency for both.
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -25,12 +32,13 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use crossbeam_channel::{Sender, TrySendError};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::oneshot;
 
+use crate::catalog::{InsertError, NewItem};
 use crate::metrics::{Metrics, Outcome};
 use crate::pipeline::{self, Engine, EngineError, Request, Scratch};
 
@@ -155,6 +163,7 @@ impl Drop for InFlight<'_> {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/recommend", get(recommend_get).post(recommend_post))
+        .route("/items", post(insert_items))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .with_state(state)
@@ -269,16 +278,59 @@ async fn recommend_get(
     handle(&state, parsed).await
 }
 
+/// `POST /items` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InsertBody {
+    items: Vec<NewItem>,
+}
+
+async fn insert_items(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let parsed = match serde_json::from_slice::<InsertBody>(&body) {
+        Ok(b) => b,
+        Err(e) => {
+            return error_response(StatusCode::BAD_REQUEST, &format!("invalid JSON body: {e}"));
+        }
+    };
+    match state.engine.insert_items(&parsed.items) {
+        Ok(ids) => {
+            let items = state.engine.items();
+            let body = json!({
+                "ids": ids.collect::<Vec<u32>>(),
+                "items": items.len(),
+                "unmerged": items.index().delta_len(),
+            });
+            json_response(
+                StatusCode::OK,
+                serde_json::to_vec(&body).unwrap_or_default(),
+            )
+        }
+        Err(e @ InsertError::Backpressure { .. }) => {
+            let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string());
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            resp
+        }
+        Err(e) => error_response(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Response {
     let e = &state.engine;
+    let items = e.items();
+    let graph = items.index().base();
     let body = json!({
         "status": "ok",
         "users": e.n_users(),
-        "items": e.n_items(),
+        "items": items.len(),
+        "inserted_items": items.inserted(),
         "index": {
-            "m": e.index().m(),
-            "ef_construction": e.index().ef_construction(),
+            "m": graph.m(),
+            "ef_construction": graph.ef_construction(),
             "default_ef_search": e.config().default_ef_search,
+            "graph_items": graph.len(),
+            "unmerged_items": items.index().delta_len(),
+            "merging": e.catalog().merging(),
         },
         "executor": match &state.executor {
             Executor::Inline => "inline",
@@ -292,10 +344,65 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn metrics(State(state): State<Arc<AppState>>) -> Response {
+    let mut out = state.metrics.render(state.in_flight());
+    let catalog = state.engine.catalog();
+    let items = catalog.load();
+    let stats = &catalog.stats;
+    let load = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+    for (name, kind, help, value) in [
+        (
+            "rankd_items",
+            "gauge",
+            "Items in the catalog.",
+            items.len() as u64,
+        ),
+        (
+            "rankd_items_unmerged",
+            "gauge",
+            "Inserted items not yet merged into the graph (scanned exactly per request).",
+            items.index().delta_len() as u64,
+        ),
+        (
+            "rankd_items_inserted_total",
+            "counter",
+            "Items inserted at runtime.",
+            load(&stats.inserted),
+        ),
+        (
+            "rankd_item_inserts_rejected_total",
+            "counter",
+            "Insert calls refused because too many items were unmerged.",
+            load(&stats.rejected),
+        ),
+        (
+            "rankd_index_merges_total",
+            "counter",
+            "Delta merges installed.",
+            load(&stats.merges),
+        ),
+        (
+            "rankd_index_merge_failures_total",
+            "counter",
+            "Delta merges that failed.",
+            load(&stats.merge_failures),
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP rankd_index_last_merge_seconds Duration of the last merge.\n\
+         # TYPE rankd_index_last_merge_seconds gauge\n\
+         rankd_index_last_merge_seconds {}",
+        load(&stats.last_merge_ns) as f64 / 1e9
+    );
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        state.metrics.render(state.in_flight()),
+        out,
     )
         .into_response()
 }

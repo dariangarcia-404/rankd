@@ -5,9 +5,11 @@
 //! ```
 //!
 //! [`Engine`] owns everything needed to answer a request and is shared
-//! read-only across threads; per-request buffers live in [`Scratch`].
+//! across threads; the item catalog grows at runtime without locking
+//! readers ([`catalog`]). Per-request buffers live in [`Scratch`].
 
 pub mod artifacts;
+pub mod catalog;
 pub mod features;
 pub mod metrics;
 pub mod mmr;
@@ -16,6 +18,7 @@ pub mod parity;
 pub mod pipeline;
 pub mod server;
 
+pub use catalog::{InsertError, NewItem};
 pub use pipeline::{
     Engine, EngineConfig, EngineError, Recommendation, Request, Response, Scratch, StageTimings,
 };

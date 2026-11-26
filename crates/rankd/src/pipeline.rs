@@ -8,13 +8,17 @@
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::Guard;
 use rankd_hnsw::{Hnsw, HnswParams, Metric, Neighbor, SearchScratch};
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::{ArtifactError, Manifest, TensorFile};
+use crate::catalog::{Catalog, InsertError, LiveCatalog, MergeConfig, NewItem};
 use crate::features::FeatureStore;
 use crate::mmr::{mmr, top_k_indices};
 use crate::model::{RankError, Ranker, RankerBatch, RankerScratch, UserTower};
@@ -32,8 +36,10 @@ pub struct EngineConfig {
     /// Beam width used when a request does not set `ef_search`.
     pub default_ef_search: usize,
     /// If set, load the index from this file when it exists, else build it
-    /// and write it here.
+    /// and write it here. Items inserted at runtime are not written back.
     pub index_cache: Option<PathBuf>,
+    /// When items inserted at runtime are merged into the graph.
+    pub merge: MergeConfig,
 }
 
 impl Default for EngineConfig {
@@ -45,6 +51,7 @@ impl Default for EngineConfig {
             },
             default_ef_search: 128,
             index_cache: None,
+            merge: MergeConfig::default(),
         }
     }
 }
@@ -173,6 +180,9 @@ pub struct Scratch {
     dense: Vec<f32>,
     user_ids: Vec<u32>,
     item_ids: Vec<u32>,
+    /// Ranker embedding rows: the item id, or the cold-start row for items
+    /// inserted after training.
+    ranker_item_ids: Vec<u32>,
     segments: Vec<u32>,
     categories: Vec<u32>,
     logits: Vec<f32>,
@@ -181,15 +191,16 @@ pub struct Scratch {
     picked: Vec<usize>,
 }
 
-/// Everything needed to serve requests. Immutable after construction; share
-/// it with `Arc<Engine>`.
+/// Everything needed to serve requests; share it with `Arc<Engine>`. The
+/// models and trained features are immutable; the item catalog grows through
+/// [`Engine::insert_items`] and is read without locks (see [`crate::catalog`]).
 #[derive(Debug)]
 pub struct Engine {
     manifest: Manifest,
     user_tower: UserTower,
     ranker: Ranker,
     features: FeatureStore,
-    index: Hnsw,
+    catalog: Arc<LiveCatalog>,
     config: EngineConfig,
     index_build_time: Option<Duration>,
 }
@@ -230,12 +241,18 @@ impl Engine {
                 (index, Some(elapsed))
             }
         };
+        let catalog = Arc::new(LiveCatalog::new(
+            index,
+            config.hnsw.clone(),
+            config.merge.clone(),
+            manifest.n_categories,
+        ));
         Ok(Self {
             manifest,
             user_tower,
             ranker,
             features,
-            index,
+            catalog,
             config,
             index_build_time,
         })
@@ -246,9 +263,22 @@ impl Engine {
         &self.manifest
     }
 
+    /// The live item catalog (index plus inserted items' features).
     #[must_use]
-    pub fn index(&self) -> &Hnsw {
-        &self.index
+    pub fn catalog(&self) -> &Arc<LiveCatalog> {
+        &self.catalog
+    }
+
+    /// The current catalog snapshot.
+    #[must_use]
+    pub fn items(&self) -> Guard<Arc<Catalog>> {
+        self.catalog.load()
+    }
+
+    /// Adds items to the catalog; they are retrievable by the next request.
+    /// Returns their ids.
+    pub fn insert_items(&self, items: &[NewItem]) -> Result<Range<u32>, InsertError> {
+        self.catalog.insert(items)
     }
 
     #[must_use]
@@ -261,6 +291,8 @@ impl Engine {
         &self.user_tower
     }
 
+    /// Features of the trained users and items (inserted items' features
+    /// are in the catalog).
     #[must_use]
     pub fn features(&self) -> &FeatureStore {
         &self.features
@@ -282,9 +314,10 @@ impl Engine {
         self.features.n_users()
     }
 
+    /// Items in the catalog, including inserted ones.
     #[must_use]
     pub fn n_items(&self) -> usize {
-        self.features.n_items()
+        self.catalog.load().len()
     }
 
     /// The user tower's query vector for `user`.
@@ -334,6 +367,9 @@ impl Engine {
         let t0 = Instant::now();
         let user = req.user_id;
         let f = &self.features;
+        // One snapshot for the whole request: every id it retrieves has a
+        // vector and features in it, whatever is inserted meanwhile.
+        let items = self.catalog.load();
 
         // 1. User tower.
         let segment = f.user_segment[user as usize];
@@ -348,7 +384,7 @@ impl Engine {
         let ef = req.ef_search.unwrap_or(self.config.default_ef_search);
         let exclude = &s.exclude;
         let filter = |id: u32| exclude.binary_search(&id).is_err();
-        self.index.search_with(
+        items.index().search_with(
             &s.user_vec,
             req.candidates,
             ef,
@@ -365,16 +401,24 @@ impl Engine {
         s.dense.clear();
         s.dense.reserve(n * n_dense);
         s.item_ids.clear();
+        s.ranker_item_ids.clear();
         s.categories.clear();
         let activity = f.user_log_activity[user as usize];
+        let cold_start = self.ranker.cold_start_item();
         for hit in &s.hits {
-            let i = hit.id as usize;
+            let item = items.features(f, hit.id);
             s.item_ids.push(hit.id);
-            s.categories.push(f.item_category[i]);
+            s.ranker_item_ids
+                .push(if (hit.id as usize) < items.trained() {
+                    hit.id
+                } else {
+                    cold_start
+                });
+            s.categories.push(item.category);
             s.dense.extend_from_slice(&[
                 activity,
-                f.item_log_popularity[i],
-                f.item_age[i],
+                item.log_popularity,
+                item.age,
                 1.0 - hit.distance, // cosine similarity
                 0.0,
             ]);
@@ -389,7 +433,7 @@ impl Engine {
         let batch = RankerBatch {
             dense: &s.dense,
             user_id: &s.user_ids,
-            item_id: &s.item_ids,
+            item_id: &s.ranker_item_ids,
             user_segment: &s.segments,
             item_category: &s.categories,
         };
@@ -414,7 +458,7 @@ impl Engine {
         } else {
             vec![1.0; s.relevance.len()]
         };
-        let index = &self.index;
+        let index = items.index();
         let item_ids = &s.item_ids;
         mmr(
             &scaled,

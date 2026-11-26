@@ -194,6 +194,7 @@ fn inproc(args: &InprocArgs) -> Result<()> {
         },
         default_ef_search: args.default_ef_search,
         index_cache: None,
+        ..EngineConfig::default()
     };
     let engine = Arc::new(Engine::load(&args.artifacts, config).context("loading engine")?);
     let n_users = u32::try_from(engine.n_users())?;

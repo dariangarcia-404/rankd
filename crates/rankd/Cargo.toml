@@ -11,6 +11,7 @@ default-run = "rankd"
 [dependencies]
 rankd-hnsw = { path = "../hnsw" }
 anyhow = "1"
+arc-swap = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 crossbeam-channel = "0.5"
 clap = { version = "4.6", features = ["derive"] }

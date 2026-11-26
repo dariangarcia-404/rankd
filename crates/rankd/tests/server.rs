@@ -120,3 +120,84 @@ async fn health_and_metrics() {
         assert!(text.contains("rankd_request_duration_seconds_count 2"));
     }
 }
+
+fn post_items(body: &str) -> HttpRequest<Body> {
+    HttpRequest::post("/items")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn insert_items_over_http() {
+    // Both states share one engine, so the second run continues the ids.
+    for state in states() {
+        let n = state.engine.n_items() as u64;
+        let dim = state.engine.user_embedding(0).unwrap().len();
+        let mut emb = vec![0.0f32; dim];
+        emb[0] = 1.0;
+        let item = serde_json::json!({"embedding": emb, "category": 1});
+        let body = serde_json::json!({"items": [item.clone(), item]}).to_string();
+        let (status, body) = call(&state, post_items(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ids"], serde_json::json!([n, n + 1]));
+        assert_eq!(v["items"], n + 2);
+
+        let (_, body) = call(&state, get("/health")).await;
+        let h: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(h["items"], n + 2);
+        assert_eq!(h["inserted_items"], n + 2 - 300);
+
+        // The new items are retrievable; recommend still answers.
+        let (status, _) = call(
+            &state,
+            post(r#"{"user_id": 3, "candidates": 1000, "k": 300, "rerank_pool": 300}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        for bad in [
+            "{not json".to_owned(),
+            r#"{"items": []}"#.to_owned(),
+            r#"{"items": [{"embedding": [1.0], "category": 0}]}"#.to_owned(),
+            serde_json::json!({"items": [{"embedding": vec![1.0; dim], "category": 99}]}).to_string(),
+            serde_json::json!({"items": [{"embedding": vec![1.0; dim], "category": 0, "extra": 1}]}).to_string(),
+        ] {
+            let (status, body) = call(&state, post_items(&bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&body));
+        }
+        let (_, body) = call(&state, get("/metrics")).await;
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains(&format!("rankd_items {}", n + 2)), "{text}");
+        assert!(
+            text.contains(&format!("rankd_items_inserted_total {}", n + 2 - 300)),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inserts_beyond_the_unmerged_limit_get_503() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
+    let config = EngineConfig {
+        merge: rankd::catalog::MergeConfig {
+            threshold: usize::MAX,
+            max_delta: 1,
+            threads: 1,
+        },
+        ..EngineConfig::default()
+    };
+    let e = Arc::new(Engine::load(&dir, config).unwrap());
+    let state = Arc::new(AppState::new(e, Executor::Inline));
+    let dim = state.engine.user_embedding(0).unwrap().len();
+    let body =
+        serde_json::json!({"items": [{"embedding": vec![1.0; dim], "category": 0}]}).to_string();
+    assert_eq!(call(&state, post_items(&body)).await.0, StatusCode::OK);
+    let resp = router(Arc::clone(&state))
+        .oneshot(post_items(&body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers()["retry-after"], "1");
+}

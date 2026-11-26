@@ -286,6 +286,22 @@ impl Embedding {
     pub fn bytes(&self) -> usize {
         self.data.len() * size_of::<f32>()
     }
+
+    /// The table with one more row, the mean of the existing rows: a
+    /// cold-start embedding for ids the model never saw.
+    #[must_use]
+    pub fn with_mean_row(mut self) -> Self {
+        let mut mean = vec![0.0f64; self.dim];
+        for row in self.data.chunks_exact(self.dim) {
+            for (m, &x) in mean.iter_mut().zip(row) {
+                *m += f64::from(x);
+            }
+        }
+        let n = self.rows.max(1) as f64;
+        self.data.extend(mean.iter().map(|&m| (m / n) as f32));
+        self.rows += 1;
+        self
+    }
 }
 
 #[cfg(test)]

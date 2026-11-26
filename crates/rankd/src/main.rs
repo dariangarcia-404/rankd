@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use rankd::catalog::MergeConfig;
 use rankd::server::{AppState, ComputePool, Executor};
 use rankd::{Engine, EngineConfig, Request, Scratch};
 use rankd_hnsw::{HnswParams, Metric, dot};
@@ -71,6 +72,15 @@ struct EngineArgs {
     /// Threads for index construction (0 = all cores).
     #[arg(long, default_value_t = 0)]
     build_threads: usize,
+    /// Merge inserted items into the graph once this many are pending.
+    #[arg(long, default_value_t = MergeConfig::default().threshold)]
+    merge_threshold: usize,
+    /// Refuse inserts (503) while this many items are pending a merge.
+    #[arg(long, default_value_t = MergeConfig::default().max_delta)]
+    max_unmerged: usize,
+    /// Threads a background merge uses.
+    #[arg(long, default_value_t = MergeConfig::default().threads)]
+    merge_threads: usize,
 }
 
 impl EngineArgs {
@@ -85,11 +95,16 @@ impl EngineArgs {
             },
             default_ef_search: self.ef_search,
             index_cache: self.index_cache.clone(),
+            merge: MergeConfig {
+                threshold: self.merge_threshold,
+                max_delta: self.max_unmerged,
+                threads: self.merge_threads,
+            },
         };
         let start = Instant::now();
         let engine = Engine::load(&self.artifacts, config)
             .with_context(|| format!("loading artifacts from {}", self.artifacts.display()))?;
-        let stats = engine.index().stats();
+        let stats = engine.items().index().base().stats();
         tracing::info!(
             users = engine.n_users(),
             items = engine.n_items(),
@@ -225,7 +240,9 @@ fn diversity(engine: &EngineArgs, users: u32, k: usize) -> Result<()> {
             let mut total = 0.0;
             for (a, &i) in items.iter().enumerate() {
                 for &j in &items[a + 1..] {
-                    total += f64::from(dot(engine.index().vector(i), engine.index().vector(j)));
+                    let index = engine.items();
+                    let index = index.index();
+                    total += f64::from(dot(index.vector(i), index.vector(j)));
                     pairs += 1.0;
                 }
             }
