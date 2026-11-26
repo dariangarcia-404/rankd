@@ -7,6 +7,16 @@
 //!   when it was actually sent, so a stalled server cannot hide its stall by
 //!   slowing the generator down (coordinated omission). Per-stage latencies
 //!   come from the timings the server returns with each response.
+//!
+//!   Requests go over a fixed set of keep-alive connections (`--connections`,
+//!   assigned round-robin, as wrk2 does), and each has a timeout. An earlier
+//!   version opened a new connection whenever every open one was busy; once
+//!   the server fell behind, that turned into thousands of connection
+//!   attempts queued behind the server's listen backlog (128 on macOS) with
+//!   SYN retransmits backing off for seconds, ephemeral ports running out,
+//!   and, with no timeout, a generator waiting forever on requests that never
+//!   got a connection. Overload now shows up as queueing delay in the
+//!   measured latency, and as timeouts, instead.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,6 +100,13 @@ struct HttpArgs {
     /// Client runtime threads.
     #[arg(long, default_value_t = 4)]
     client_threads: usize,
+    /// Keep-alive connections; requests are spread over them round-robin
+    /// and queue on the client when a connection is busy.
+    #[arg(long, default_value_t = 64)]
+    connections: usize,
+    /// Per-request timeout, measured from the scheduled send time.
+    #[arg(long, default_value_t = 5.0)]
+    timeout: f64,
     /// Number of distinct users to draw from (ids 0..users).
     #[arg(long)]
     users: Option<u32>,
@@ -266,6 +283,90 @@ struct HttpResults {
     ok: u64,
     errors: u64,
     shed: u64,
+    timeouts: u64,
+    reconnects: u64,
+}
+
+/// One scheduled request.
+struct Job {
+    body: Vec<u8>,
+    intended: Instant,
+    record: bool,
+}
+
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+async fn connect(addr: &str) -> Result<Sender> {
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    stream.set_nodelay(true)?;
+    let (sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
+}
+
+/// Sends `job` on `sender`, returning the status and body.
+async fn send(sender: &mut Sender, uri: &hyper::Uri, host: &str, job: Job) -> Result<(u16, Bytes)> {
+    sender.ready().await?;
+    let req = hyper::Request::post(uri.path())
+        .header(hyper::header::HOST, host)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(job.body)))?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.into_body().collect().await?.to_bytes()))
+}
+
+/// Serves one connection's share of the schedule, in order.
+async fn connection_worker(
+    addr: String,
+    uri: hyper::Uri,
+    timeout: Duration,
+    mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>,
+    results: Arc<Mutex<HttpResults>>,
+) {
+    let mut sender: Option<Sender> = None;
+    while let Some(job) = jobs.recv().await {
+        let (intended, record) = (job.intended, job.record);
+        let deadline = tokio::time::Instant::from_std(intended + timeout);
+        let attempt = async {
+            if sender.as_ref().is_none_or(Sender::is_closed) {
+                sender = Some(connect(&addr).await?);
+                results.lock().expect("results lock").reconnects += 1;
+            }
+            let s = sender.as_mut().expect("connected");
+            send(s, &uri, &addr, job).await
+        };
+        let outcome = tokio::time::timeout_at(deadline, attempt).await;
+        let latency = intended.elapsed();
+        if matches!(outcome, Err(_) | Ok(Err(_))) {
+            // The connection may be mid-request; start a fresh one.
+            sender = None;
+        }
+        if !record {
+            continue;
+        }
+        let mut r = results.lock().expect("results lock");
+        match outcome {
+            Err(_) => r.timeouts += 1,
+            Ok(Ok((status, body))) if (200..300).contains(&status) => {
+                match serde_json::from_slice::<Response>(&body) {
+                    Ok(parsed) => {
+                        r.ok += 1;
+                        r.e2e.saturating_record(
+                            u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
+                        );
+                        r.stages.record(&parsed.timings);
+                    }
+                    Err(_) => r.errors += 1,
+                }
+            }
+            Ok(Ok((503, _))) => r.shed += 1,
+            Ok(_) => r.errors += 1,
+        }
+    }
 }
 
 async fn http(args: &HttpArgs) -> Result<()> {
@@ -298,6 +399,8 @@ async fn http(args: &HttpArgs) -> Result<()> {
         ok: 0,
         errors: 0,
         shed: 0,
+        timeouts: 0,
+        reconnects: 0,
     }));
     let interval = Duration::from_secs_f64(1.0 / args.qps);
     let total = ((args.warmup + args.duration) * args.qps) as u64;
@@ -307,14 +410,30 @@ async fn http(args: &HttpArgs) -> Result<()> {
     // granularity, which at these rates would add up to a millisecond of
     // generator lateness to every measurement. The pacer sleeps until shortly
     // before each send time and spins the rest of the way.
-    let handle = tokio::runtime::Handle::current();
     let bodies: Vec<Vec<u8>> = (0..total)
         .map(|_| serde_json::to_vec(&build_request(&args.req, rng.below(n_users))))
         .collect::<Result<_, _>>()?;
-    let pacer_results = Arc::clone(&results);
+    let authority = url
+        .authority()
+        .context("URL needs host:port")?
+        .as_str()
+        .to_owned();
+    let timeout = Duration::from_secs_f64(args.timeout);
+    let mut txs = Vec::with_capacity(args.connections.max(1));
+    let mut workers = Vec::with_capacity(args.connections.max(1));
+    for _ in 0..args.connections.max(1) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        txs.push(tx);
+        workers.push(tokio::spawn(connection_worker(
+            authority.clone(),
+            url.clone(),
+            timeout,
+            rx,
+            Arc::clone(&results),
+        )));
+    }
     let pacer = std::thread::spawn(move || {
         let start = Instant::now();
-        let mut tasks = Vec::with_capacity(bodies.len());
         for (i, body) in bodies.into_iter().enumerate() {
             let intended = start + interval.mul_f64(i as f64);
             loop {
@@ -329,67 +448,38 @@ async fn http(args: &HttpArgs) -> Result<()> {
                     std::hint::spin_loop();
                 }
             }
-            let client = client.clone();
-            let url = url.clone();
-            let results = Arc::clone(&pacer_results);
-            let record = i as u64 >= warmup_n;
-            tasks.push(handle.spawn(async move {
-                let req = hyper::Request::post(url)
-                    .header("content-type", "application/json")
-                    .body(Full::new(Bytes::from(body)))
-                    .expect("valid request");
-                let outcome = match client.request(req).await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        match resp.into_body().collect().await {
-                            Ok(b) => Ok((status, b.to_bytes())),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    }
-                    Err(e) => Err(e.to_string()),
-                };
-                let latency = intended.elapsed();
-                if !record {
-                    return;
-                }
-                let mut r = results.lock().expect("results lock");
-                match outcome {
-                    Ok((status, body)) if status.is_success() => {
-                        match serde_json::from_slice::<Response>(&body) {
-                            Ok(parsed) => {
-                                r.ok += 1;
-                                r.e2e.saturating_record(
-                                    u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
-                                );
-                                r.stages.record(&parsed.timings);
-                            }
-                            Err(_) => r.errors += 1,
-                        }
-                    }
-                    Ok((status, _)) if status.as_u16() == 503 => r.shed += 1,
-                    _ => r.errors += 1,
-                }
-            }));
+            let job = Job {
+                body,
+                intended,
+                record: i as u64 >= warmup_n,
+            };
+            // A closed channel means its worker panicked; that shows up below.
+            let _ = txs[i % txs.len()].send(job);
         }
-        (tasks, start.elapsed())
+        start.elapsed()
     });
-    let (tasks, send_done) = tokio::task::spawn_blocking(move || pacer.join())
+    let send_done = tokio::task::spawn_blocking(move || pacer.join())
         .await?
         .map_err(|_| anyhow::anyhow!("pacer thread panicked"))?;
-
-    for t in tasks {
-        t.await?;
+    // Every queued request ends within `timeout` of its scheduled time.
+    for w in workers {
+        w.await?;
     }
     let measured = args.duration;
     let r = results.lock().expect("results lock");
     let behind = send_done.as_secs_f64() - (args.warmup + args.duration);
     println!(
-        "completed {} ok, {} errors, {} shed (503); achieved {:.0} ok/s; generator finished sending {:.3} s late",
+        "completed {} ok, {} errors, {} shed (503), {} timed out ({} s); achieved {:.0} ok/s; \
+         generator finished sending {:.3} s late; {} connections ({} opened)",
         r.ok,
         r.errors,
         r.shed,
+        r.timeouts,
+        args.timeout,
         r.ok as f64 / measured,
-        behind.max(0.0)
+        behind.max(0.0),
+        args.connections,
+        r.reconnects
     );
     if r.ok == 0 {
         bail!("no successful requests");
