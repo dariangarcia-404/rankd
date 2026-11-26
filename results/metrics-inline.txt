@@ -1,0 +1,185 @@
+# HELP rankd_stage_duration_seconds Time spent in each pipeline stage.
+# TYPE rankd_stage_duration_seconds histogram
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.000005"} 3220917
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.00001"} 3229030
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.000025"} 3236114
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.00005"} 3236353
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.000075"} 3236371
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.0001"} 3236376
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.00015"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.00025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.0005"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.00075"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.001"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.0025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.005"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.01"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.05"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.1"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="0.25"} 3236377
+rankd_stage_duration_seconds_bucket{stage="user_tower",le="+Inf"} 3236377
+rankd_stage_duration_seconds_sum{stage="user_tower"} 4.650269915
+rankd_stage_duration_seconds_count{stage="user_tower"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.000005"} 0
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.00001"} 0
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.000025"} 42
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.00005"} 1528425
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.000075"} 3094764
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.0001"} 3227605
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.00015"} 3236151
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.00025"} 3236368
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.0005"} 3236374
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.00075"} 3236374
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.001"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.0025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.005"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.01"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.05"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.1"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="0.25"} 3236377
+rankd_stage_duration_seconds_bucket{stage="retrieve",le="+Inf"} 3236377
+rankd_stage_duration_seconds_sum{stage="retrieve"} 169.699885452
+rankd_stage_duration_seconds_count{stage="retrieve"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.000005"} 3196792
+rankd_stage_duration_seconds_bucket{stage="features",le="0.00001"} 3218366
+rankd_stage_duration_seconds_bucket{stage="features",le="0.000025"} 3235862
+rankd_stage_duration_seconds_bucket{stage="features",le="0.00005"} 3236344
+rankd_stage_duration_seconds_bucket{stage="features",le="0.000075"} 3236370
+rankd_stage_duration_seconds_bucket{stage="features",le="0.0001"} 3236376
+rankd_stage_duration_seconds_bucket{stage="features",le="0.00015"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.00025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.0005"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.00075"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.001"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.0025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.005"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.01"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.05"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.1"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="0.25"} 3236377
+rankd_stage_duration_seconds_bucket{stage="features",le="+Inf"} 3236377
+rankd_stage_duration_seconds_sum{stage="features"} 5.126017869
+rankd_stage_duration_seconds_count{stage="features"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.000005"} 0
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.00001"} 0
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.000025"} 0
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.00005"} 0
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.000075"} 728760
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.0001"} 2988779
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.00015"} 3233839
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.00025"} 3236335
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.0005"} 3236373
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.00075"} 3236374
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.001"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.0025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.005"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.01"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.05"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.1"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="0.25"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rank",le="+Inf"} 3236377
+rankd_stage_duration_seconds_sum{stage="rank"} 272.019790673
+rankd_stage_duration_seconds_count{stage="rank"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.000005"} 0
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.00001"} 1003453
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.000025"} 3201640
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.00005"} 3235256
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.000075"} 3236249
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.0001"} 3236370
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.00015"} 3236373
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.00025"} 3236374
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.0005"} 3236376
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.00075"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.001"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.0025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.005"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.01"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.05"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.1"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="0.25"} 3236377
+rankd_stage_duration_seconds_bucket{stage="rerank",le="+Inf"} 3236377
+rankd_stage_duration_seconds_sum{stage="rerank"} 37.412880078
+rankd_stage_duration_seconds_count{stage="rerank"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="0.000005"} 0
+rankd_stage_duration_seconds_bucket{stage="total",le="0.00001"} 0
+rankd_stage_duration_seconds_bucket{stage="total",le="0.000025"} 0
+rankd_stage_duration_seconds_bucket{stage="total",le="0.00005"} 0
+rankd_stage_duration_seconds_bucket{stage="total",le="0.000075"} 0
+rankd_stage_duration_seconds_bucket{stage="total",le="0.0001"} 18
+rankd_stage_duration_seconds_bucket{stage="total",le="0.00015"} 1431868
+rankd_stage_duration_seconds_bucket{stage="total",le="0.00025"} 3234936
+rankd_stage_duration_seconds_bucket{stage="total",le="0.0005"} 3236364
+rankd_stage_duration_seconds_bucket{stage="total",le="0.00075"} 3236369
+rankd_stage_duration_seconds_bucket{stage="total",le="0.001"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="0.0025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="0.005"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="0.01"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="0.025"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="0.05"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="0.1"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="0.25"} 3236377
+rankd_stage_duration_seconds_bucket{stage="total",le="+Inf"} 3236377
+rankd_stage_duration_seconds_sum{stage="total"} 488.908843987
+rankd_stage_duration_seconds_count{stage="total"} 3236377
+# HELP rankd_request_duration_seconds Handler time for /recommend, including JSON.
+# TYPE rankd_request_duration_seconds histogram
+rankd_request_duration_seconds_bucket{le="0.000005"} 0
+rankd_request_duration_seconds_bucket{le="0.00001"} 0
+rankd_request_duration_seconds_bucket{le="0.000025"} 0
+rankd_request_duration_seconds_bucket{le="0.00005"} 0
+rankd_request_duration_seconds_bucket{le="0.000075"} 0
+rankd_request_duration_seconds_bucket{le="0.0001"} 13
+rankd_request_duration_seconds_bucket{le="0.00015"} 1214102
+rankd_request_duration_seconds_bucket{le="0.00025"} 3234573
+rankd_request_duration_seconds_bucket{le="0.0005"} 3236364
+rankd_request_duration_seconds_bucket{le="0.00075"} 3236369
+rankd_request_duration_seconds_bucket{le="0.001"} 3236377
+rankd_request_duration_seconds_bucket{le="0.0025"} 3236377
+rankd_request_duration_seconds_bucket{le="0.005"} 3236377
+rankd_request_duration_seconds_bucket{le="0.01"} 3236377
+rankd_request_duration_seconds_bucket{le="0.025"} 3236377
+rankd_request_duration_seconds_bucket{le="0.05"} 3236377
+rankd_request_duration_seconds_bucket{le="0.1"} 3236377
+rankd_request_duration_seconds_bucket{le="0.25"} 3236377
+rankd_request_duration_seconds_bucket{le="+Inf"} 3236377
+rankd_request_duration_seconds_sum 499.517029738
+rankd_request_duration_seconds_count 3236377
+# HELP rankd_requests_total Requests to /recommend by outcome.
+# TYPE rankd_requests_total counter
+rankd_requests_total{outcome="ok"} 3236377
+rankd_requests_total{outcome="bad_request"} 0
+rankd_requests_total{outcome="not_found"} 0
+rankd_requests_total{outcome="overloaded"} 0
+rankd_requests_total{outcome="error"} 0
+# HELP rankd_candidates_scored_total Candidates scored by the ranker.
+# TYPE rankd_candidates_scored_total counter
+rankd_candidates_scored_total 647275400
+# HELP rankd_in_flight_requests Requests currently being processed.
+# TYPE rankd_in_flight_requests gauge
+rankd_in_flight_requests 0
+# HELP rankd_items Items in the catalog.
+# TYPE rankd_items gauge
+rankd_items 100000
+# HELP rankd_items_unmerged Inserted items not yet merged into the graph (scanned exactly per request).
+# TYPE rankd_items_unmerged gauge
+rankd_items_unmerged 0
+# HELP rankd_items_inserted_total Items inserted at runtime.
+# TYPE rankd_items_inserted_total counter
+rankd_items_inserted_total 0
+# HELP rankd_item_inserts_rejected_total Insert calls refused because too many items were unmerged.
+# TYPE rankd_item_inserts_rejected_total counter
+rankd_item_inserts_rejected_total 0
+# HELP rankd_index_merges_total Delta merges installed.
+# TYPE rankd_index_merges_total counter
+rankd_index_merges_total 0
+# HELP rankd_index_merge_failures_total Delta merges that failed.
+# TYPE rankd_index_merge_failures_total counter
+rankd_index_merge_failures_total 0
+# HELP rankd_index_last_merge_seconds Duration of the last merge.
+# TYPE rankd_index_last_merge_seconds gauge
+rankd_index_last_merge_seconds 0

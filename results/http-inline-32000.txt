@@ -1,0 +1,11 @@
+HTTP open loop: target 32000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 640000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 32000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     224.1 |     286.0 |     313.6 |      351.7 |     229.0 |
+| server user_tower |       1.3 |       1.8 |       4.0 |       14.3 |       1.5 |
+| server retrieve |      50.6 |      77.4 |      90.2 |      108.5 |      53.9 |
+| server features |       1.3 |       2.7 |       9.1 |       15.7 |       1.6 |
+| server rank    |      82.2 |     105.7 |     117.7 |      136.2 |      84.9 |
+| server rerank  |      10.0 |      19.7 |      26.2 |       37.0 |      11.6 |
+| server total   |     149.8 |     188.2 |     204.2 |      229.6 |     153.4 |

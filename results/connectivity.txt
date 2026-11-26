@@ -1,6 +1,6 @@
 item vector norms in [1.0000, 1.0000]
 
-M=16 repair=false min_in_degree=0 (build 2.60 s):
+M=16 repair=false min_in_degree=0 (build 0.52 s):
 | layer |   nodes |    in-degree 0 | unreachable from entry | cannot reach entry | outside entry SCC |
 |------:|--------:|---------------:|-----------------------:|-------------------:|------------------:|
 |     0 |  100000 |              0 |                      0 |                  0 |                 0 |
@@ -16,23 +16,7 @@ ef = 600: 3 misses over 3 distinct items
   missed   3 items: mean in-degree 17.7, in-degree <= 2: 0.0%, out-neighbours linking back: 17.7 of 25.6
   all      100000 items: mean in-degree 25.6, in-degree <= 2: 0.0%, out-neighbours linking back: 22.1 of 25.6
 
-M=16 repair=true min_in_degree=0 (build 1.56 s):
-| layer |   nodes |    in-degree 0 | unreachable from entry | cannot reach entry | outside entry SCC |
-|------:|--------:|---------------:|-----------------------:|-------------------:|------------------:|
-|     0 |  100000 |              0 |                      0 |                  0 |                 0 |
-|     1 |    6258 |              0 |                      0 |                  0 |                 0 |
-|     2 |     368 |              0 |                      0 |                  0 |                 0 |
-|     3 |      26 |              0 |                      0 |                  0 |                 0 |
-full beam (ef = 100000), recall@200: mean 1.0000, 0 of 2000 queries below 1, worst 1.000
-ef = 600, recall@200: 1.0000
-ef = 1000, recall@200: 1.0000
-ef = 2000, recall@200: 1.0000
-ef = 5000, recall@200: 1.0000
-ef = 600: 3 misses over 3 distinct items
-  missed   3 items: mean in-degree 17.7, in-degree <= 2: 0.0%, out-neighbours linking back: 17.7 of 25.6
-  all      100000 items: mean in-degree 25.6, in-degree <= 2: 0.0%, out-neighbours linking back: 22.1 of 25.6
-
-M=16 repair=true min_in_degree=4 (build 1.55 s):
+M=16 repair=true min_in_degree=0 (build 0.53 s):
 | layer |   nodes |    in-degree 0 | unreachable from entry | cannot reach entry | outside entry SCC |
 |------:|--------:|---------------:|-----------------------:|-------------------:|------------------:|
 |     0 |  100000 |              0 |                      0 |                  0 |                 0 |
@@ -47,3 +31,19 @@ ef = 5000, recall@200: 1.0000
 ef = 600: 3 misses over 3 distinct items
   missed   3 items: mean in-degree 17.7, in-degree <= 2: 0.0%, out-neighbours linking back: 17.7 of 25.6
   all      100000 items: mean in-degree 25.6, in-degree <= 2: 0.0%, out-neighbours linking back: 22.2 of 25.6
+
+M=16 repair=true min_in_degree=4 (build 0.54 s):
+| layer |   nodes |    in-degree 0 | unreachable from entry | cannot reach entry | outside entry SCC |
+|------:|--------:|---------------:|-----------------------:|-------------------:|------------------:|
+|     0 |  100000 |              0 |                      0 |                  0 |                 0 |
+|     1 |    6258 |              0 |                      0 |                  0 |                 0 |
+|     2 |     368 |              0 |                      0 |                  0 |                 0 |
+|     3 |      26 |              0 |                      0 |                  0 |                 0 |
+full beam (ef = 100000), recall@200: mean 1.0000, 0 of 2000 queries below 1, worst 1.000
+ef = 600, recall@200: 1.0000
+ef = 1000, recall@200: 1.0000
+ef = 2000, recall@200: 1.0000
+ef = 5000, recall@200: 1.0000
+ef = 600: 3 misses over 3 distinct items
+  missed   3 items: mean in-degree 17.7, in-degree <= 2: 0.0%, out-neighbours linking back: 17.7 of 25.6
+  all      100000 items: mean in-degree 25.6, in-degree <= 2: 0.0%, out-neighbours linking back: 22.1 of 25.6

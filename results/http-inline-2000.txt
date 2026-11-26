@@ -1,11 +1,11 @@
 HTTP open loop: target 2000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
-completed 40000 ok, 0 errors, 0 shed (503); achieved 2000 ok/s; generator finished sending 0.000 s late
+completed 40000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 2000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
 | stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
 |----------------|----------:|----------:|----------:|-----------:|----------:|
-| end-to-end     |     277.5 |     369.9 |     400.4 |      440.1 |     288.5 |
-| server user_tower |       1.5 |       2.2 |       2.6 |        8.2 |       1.6 |
-| server retrieve |      70.3 |     108.0 |     128.8 |      154.4 |      73.2 |
-| server features |       2.4 |       5.1 |       6.9 |       10.8 |       2.7 |
-| server rank    |      83.5 |     126.1 |     135.9 |      146.3 |      91.8 |
-| server rerank  |       8.9 |      14.2 |      16.1 |       20.8 |      10.1 |
-| server total   |     170.5 |     248.4 |     276.7 |      308.0 |     179.4 |
+| end-to-end     |     289.3 |     311.6 |     326.7 |      371.2 |     284.5 |
+| server user_tower |       1.8 |       2.3 |       2.3 |        2.6 |       1.8 |
+| server retrieve |      48.3 |      61.0 |      72.3 |       96.3 |      49.5 |
+| server features |       1.2 |       2.0 |       2.5 |        3.5 |       1.3 |
+| server rank    |      81.1 |      90.1 |      98.9 |      122.0 |      82.3 |
+| server rerank  |      10.4 |      11.5 |      12.6 |       18.3 |      10.5 |
+| server total   |     142.5 |     166.3 |     185.3 |      233.1 |     145.4 |

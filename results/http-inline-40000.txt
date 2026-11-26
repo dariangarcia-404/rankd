@@ -1,0 +1,12 @@
+# separate run at 12:39-12:41 (load average 5.5 at start, mostly from the preceding benchmark runs), same binary
+HTTP open loop: target 40000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 800000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 40000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     233.6 |     297.5 |     327.7 |      370.2 |     236.8 |
+| server user_tower |       1.4 |       2.0 |       4.4 |       16.0 |       1.6 |
+| server retrieve |      53.2 |      77.6 |      91.6 |      118.1 |      55.4 |
+| server features |       1.4 |       2.7 |       9.2 |       17.0 |       1.7 |
+| server rank    |      86.2 |     106.7 |     121.7 |      152.7 |      86.5 |
+| server rerank  |      10.7 |      19.8 |      27.6 |       44.7 |      12.1 |
+| server total   |     155.9 |     190.7 |     209.3 |      243.5 |     157.3 |

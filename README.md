@@ -9,11 +9,11 @@ with known structure and exported to safetensors; the Rust side reimplements
 their forward passes and is tested for numerical parity against PyTorch.
 
 On an Apple M5 Max, one request (200 candidates, 100k items) takes about
-215 µs in-process on one thread, and the HTTP server held 16,000
-requests/s at a p99 of 0.72 ms measured from the client (last measured
-before online inserts were added). Items can be added while it
-serves (`POST /items`); at 1,000 inserts/s the in-process p99 grows by about
-30 µs. Every number in this README
+110 µs in-process on one thread, and the HTTP server holds 32,000 requests/s
+at a p99 of 0.31 ms measured from the client, and 40,000 at 0.33 ms; it
+saturates between 40,000 and 44,000. Items can be added while it serves
+(`POST /items`); at 1,000 inserts/s the in-process p99 grows by about 14 µs.
+Every number in this README
 comes from a run of `scripts/bench.sh` or `cargo bench` on that machine; see
 [Results](#results).
 
@@ -121,21 +121,24 @@ scripts/bench.sh reproduces the Results section
 ## Results
 
 Machine: Apple M5 Max (6 "super" + 12 "performance" cores), 128 GB, macOS.
-The machine was shared with other jobs during these runs; `scripts/bench.sh`
-records the load average (5.2 at the start of the run reported here, after
-waiting out a period above 20 that inflated an earlier run's latencies by
-about 40%). Data: the
-default synthetic set, 50,000 users, 100,000 items, 10M impressions; 64-d
-retrieval embeddings, 32-d ranker embeddings.
+Data: the default synthetic set, 50,000 users, 100,000 items, 10M
+impressions; 64-d retrieval embeddings, 32-d ranker embeddings.
+
+All timings below come from one `scripts/bench.sh` run and one `cargo bench`
+run on an otherwise idle machine (load average 2.8 before the script and
+2.9 before criterion, 2.8 after it; the script's own HTTP phases push it to
+10). Earlier versions of this README were measured while a Linux VM and
+other jobs were running, which slowed everything by 1.4x to 2x, kernels
+included (the criterion dot product took 4.9 ns then, 2.9 ns now); every
+timing has been replaced, so compare old and new versions of this file
+with that in mind. Recall numbers do not depend on load.
 
 The raw output of the run reported here, and the manifest of the benchmarked
-model, are in [`results/`](results/). The HTTP and criterion tables were not
-re-measured after the index and catalog changes described below (see the
-note under [HTTP, open loop](#http-open-loop)). Reproduce everything below
-except the criterion section with:
+model, are in [`results/`](results/). Reproduce everything below except the
+criterion section with:
 
 ```sh
-GEOMETRY=1 scripts/bench.sh   # writes bench-results/; about 12 minutes
+GEOMETRY=1 scripts/bench.sh   # writes bench-results/; about 15 minutes
 cargo bench                   # criterion micro-benchmarks
 ```
 
@@ -173,20 +176,18 @@ above 1e-4.
 user-tower outputs, ground truth by exact search. Recall@k counts results
 within the true k-th distance (the ann-benchmarks definition). One thread.
 
-Build with M=16, ef_construction=200: 1.3 s on 18 threads, 15.3 s on one
-(the same run's M sweep took 2.6 s for the same build, so parallel build time
-varies by about 2x between runs). Vectors 25.6 MB, graph 14.2 MB, every
-layer strongly connected.
+Build with M=16, ef_construction=200: 0.55 s on 18 threads, 5.8 s on one
+(10.6x). Vectors 25.6 MB, graph 14.2 MB, every layer strongly connected.
 
 | ef_search | recall@10 | p50 µs | p99 µs | queries/s/thread |
 |---:|---:|---:|---:|---:|
-| 10 | 0.964 | 5.0 | 11.4 | 190,673 |
-| 16 | 0.979 | 6.8 | 13.4 | 141,420 |
-| 32 | 0.994 | 11.6 | 20.5 | 83,994 |
-| 64 | 0.999 | 21.0 | 32.3 | 46,727 |
-| 128 | 0.9999 | 39.6 | 64.7 | 24,442 |
-| 256 | 1.0000 | 77.6 | 120.5 | 12,429 |
-| exact scan | 1 | 713 | 1,142 | 1,339 |
+| 10 | 0.964 | 3.1 | 6.2 | 308,768 |
+| 16 | 0.979 | 4.3 | 7.3 | 228,494 |
+| 32 | 0.994 | 7.3 | 11.3 | 135,395 |
+| 64 | 0.999 | 13.0 | 18.5 | 76,113 |
+| 128 | 0.9999 | 23.7 | 30.4 | 41,821 |
+| 256 | 1.0000 | 43.1 | 54.0 | 23,002 |
+| exact scan | 1 | 341 | 362 | 2,939 |
 
 The serving path retrieves 200 candidates. Before the connectivity fix
 (next section) recall@200 stopped at 0.997 from ef_search=400 on; now it
@@ -194,18 +195,17 @@ keeps rising to 1:
 
 | ef_search | recall@200 before | recall@200 now | p50 µs | p99 µs |
 |---:|---:|---:|---:|---:|
-| 200 | 0.995 | 0.997 | 68.6 | 106.8 |
-| 300 | 0.997 | 0.9995 | 101.8 | 157.5 |
-| 400 | 0.997 | 0.9999 | 131.5 | 194.2 |
-| 600 | 0.997 | 1.0000 | 183.1 | 276.2 |
-| exact scan | 1 | 1 | 749 | 1,227 |
+| 200 | 0.995 | 0.997 | 33.2 | 42.5 |
+| 300 | 0.997 | 0.9995 | 48.2 | 62.0 |
+| 400 | 0.997 | 0.9999 | 60.7 | 76.6 |
+| 600 | 0.997 | 1.0000 | 87.2 | 108.5 |
+| exact scan | 1 | 1 | 402 | 428 |
 
-("before" is the previous version of this table, same model and queries;
-latency is unchanged within run-to-run noise.)
+("before" is the previous version of this table, same model and queries.)
 
-M sweep at ef_search=64: M=8 gives recall@10 0.991 (7.8 MB graph, 1.3 s
-build), M=16 0.999 (14.2 MB, 2.6 s), M=32 0.998 (26.9 MB, 4.0 s, and slower
-queries). M=16 is the default.
+M sweep at ef_search=64: M=8 gives recall@10 0.991 (7.8 MB graph, 0.45 s
+build), M=16 0.999 (14.2 MB, 0.56 s), M=32 0.998 (26.9 MB, 0.86 s, and
+slower queries). M=16 is the default.
 
 ### Index connectivity
 
@@ -261,31 +261,31 @@ refuse inserts at 4,096 unmerged.
 
 | insert target (items/s) | achieved | insert call p50 / p99 µs | refused calls | merges (mean s) | most unmerged | req/s | retrieve p50 / p99 µs | total p50 / p99 µs |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0 | 0 | | 0 | 0 | 0 | 12,487 | 108.9 / 183.0 | 316.7 / 421.1 |
-| 1,000 | 1,000 | 15.0 / 58.2 | 0 | 9 (0.36) | 1,400 | 11,654 | 130.0 / 209.4 | 340.2 / 450.3 |
-| 2,000 | 2,000 | 16.8 / 55.6 | 0 | 18 (0.37) | 1,840 | 10,730 | 149.6 / 231.4 | 372.2 / 479.7 |
-| 5,000 | 3,790 | 12.7 / 36.0 | 10,854 | 17 (0.57) | 4,090 | 9,273 | 198.5 / 283.9 | 427.5 / 548.4 |
-| as fast as accepted | 3,807 | 10.2 / 30.2 | 13,072 | 17 (0.57) | 4,090 | 9,165 | 199.8 / 283.9 | 429.8 / 553.0 |
+| 0 | 0 | | 0 | 0 | 0 | 35,259 | 36.4 / 44.8 | 113.0 / 125.6 |
+| 1,000 | 1,000 | 3.7 / 28.3 | 0 | 9 (0.11) | 1,150 | 32,800 | 42.3 / 54.7 | 121.3 / 139.4 |
+| 2,000 | 2,000 | 3.5 / 26.3 | 0 | 19 (0.12) | 1,290 | 31,732 | 44.2 / 58.5 | 125.2 / 145.2 |
+| 5,000 | 5,000 | 4.8 / 27.3 | 0 | 47 (0.14) | 1,820 | 29,896 | 49.0 / 66.2 | 133.1 / 155.5 |
+| as fast as accepted | 9,436 | 5.1 / 27.5 | 13,066 | 44 (0.22) | 4,090 | 25,451 | 68.1 / 90.8 | 155.9 / 184.3 |
 
-An insert call takes about 15 µs (validation, normalisation, a copy of at
+An insert call takes about 4 µs (validation, normalisation, a copy of at
 most one 16 KB chunk, a pointer swap). The sustained rate is set by the
-merge: inserting into a graph of 10^5 nodes costs a few hundred microseconds
-per item per thread, plus 0.15 to 0.2 s per merge to copy, freeze and
-repair the graph, so with two merge threads about 3,800 items/s get through and
-faster bursts are refused once 4,096 items wait. Query cost grows with the
+merge: inserting into a graph of 10^5 nodes costs on the order of 100 µs per
+item per thread, plus a fixed cost per merge to copy, freeze and repair the
+graph, so with two merge threads about 9,400 items/s get through and faster
+bursts are refused once 4,096 items wait. Query cost grows with the
 unmerged delta, which every request scans exactly, and with the merge
-threads taking cores: at 1,000 inserts/s the end-to-end p99 grows by 29 µs,
-at saturation by 132 µs.
+threads taking cores: at 1,000 inserts/s the end-to-end p99 grows by 14 µs,
+at saturation by 59 µs.
 
 Recall@200 of 1,000 user queries against exact search over all items,
-after the "as fast as accepted" phase (138,070 items, 38,070 inserted):
+after the "as fast as accepted" phase (194,370 items, 94,370 inserted):
 
 | index | recall@200, ef 200 | recall@200, ef 400 | inserted items in the true top 200 found, ef 200 |
 |---|---:|---:|---:|
 | before any insert (100,000 items) | 0.998 | 0.9999 | |
-| 1,150 still unmerged (exact delta) | 0.970 | 0.993 | 0.912 |
-| everything merged | 0.969 | 0.993 | 0.907 |
-| fresh build of the same 138,070 items | 0.969 | 0.993 | 0.908 |
+| 2,980 still unmerged (exact delta) | 0.950 | 0.987 | 0.911 |
+| everything merged | 0.948 | 0.986 | 0.906 |
+| fresh build of the same 194,370 items | 0.948 | 0.987 | 0.907 |
 
 Merging loses nothing against building from scratch. The drop from 0.998 is
 the data: every inserted item is a near-copy of an existing one, so the
@@ -331,19 +331,16 @@ a content vector.
 `loadgen inproc`: closed loop, random users, 200 candidates, k=10,
 diversity 0.2, 10 s after a 2 s warm-up.
 
-| stage (1 thread, 4,536 req/s) | p50 µs | p99 µs | p99.9 µs |
+| stage (1 thread, 9,243 req/s) | p50 µs | p99 µs | p99.9 µs |
 |---|---:|---:|---:|
-| user tower | 1.8 | 2.8 | 8.6 |
-| retrieve (HNSW, top-200) | 76.0 | 126.7 | 156.8 |
-| features | 2.8 | 7.5 | 11.4 |
-| rank (200 rows) | 119.4 | 156.5 | 181.8 |
-| re-rank (MMR) | 14.0 | 21.5 | 33.4 |
-| **total** | **215.0** | **300.8** | **357.1** |
+| user tower | 1.1 | 1.4 | 1.5 |
+| retrieve (HNSW, top-200) | 34.6 | 43.6 | 57.9 |
+| features | 0.7 | 1.1 | 1.3 |
+| rank (200 rows) | 63.0 | 69.6 | 86.1 |
+| re-rank (MMR) | 8.0 | 8.6 | 14.3 |
+| **total** | **107.5** | **125.6** | **135.7** |
 
-With 4 threads: 12,810 req/s, p99 412 µs. With 8: 16,833 req/s, p99 633 µs.
-The request now loads a catalog snapshot and reads item features through it
-(so inserted items work); the features stage went from 2.4 to 2.8 µs at
-p50, and the other stages are within run-to-run noise of the previous run.
+With 4 threads: 33,724 req/s, p99 131 µs. With 8: 58,337 req/s, p99 168 µs.
 Per-request time grows with thread count; likely causes are the threads
 sharing caches and memory bandwidth, and work beyond six threads landing on
 the slower core cluster.
@@ -351,39 +348,56 @@ the slower core cluster.
 ### HTTP, open loop
 
 `loadgen http`: requests are sent on a fixed schedule from a dedicated
-pacing thread, and latency is measured from each request's scheduled send
-time, so a stalled server cannot hide the stall by slowing the generator
-down. Server and client run on the same machine over loopback (server: 8 I/O
-threads; client: 4 runtime threads plus the pacer). 20 s per rate after 3 s
-of warm-up.
+pacing thread over 64 keep-alive connections (round-robin), and latency is
+measured from each request's scheduled send time, so time spent queued
+behind a busy connection or a stalled server counts (no coordinated
+omission). Each request times out 5 s after its scheduled time. Server and
+client run on the same machine over loopback (server: 8 I/O threads; client:
+4 runtime threads plus the pacer). 20 s per rate after 3 s of warm-up.
 
-This table is from the previous version and was not re-measured. Both
-attempts in this round ran while other jobs loaded the machine: server-side
-stage times at 12,000 req/s were about 1.7x the in-process ones (the ranker
-stage, whose code did not change, included), and at 16,000 req/s the load
-generator stalled with tens of thousands of open connections and had to be
-killed. The in-process table above, from the quieter run, is the
-comparison to trust for the request path.
-
-| executor | target req/s | achieved | e2e p50 µs | e2e p99 µs | e2e p99.9 µs | server p99 µs |
+| executor | target req/s | completed in time | e2e p50 µs | e2e p99 µs | e2e p99.9 µs | server p99 µs |
 |---|---:|---:|---:|---:|---:|---:|
-| inline | 2,000 | 2,000 | 278 | 400 | 440 | 277 |
-| inline | 8,000 | 8,000 | 374 | 498 | 564 | 361 |
-| inline | 12,000 | 12,000 | 459 | 677 | 793 | 433 |
-| inline | **16,000** | **16,000** | **491** | **717** | **897** | 462 |
-| pool (8 compute threads, queue 256) | 2,000 | 2,000 | 268 | 355 | 403 | 227 |
-| pool | 8,000 | 8,000 | 516 | 743 | 1,154 | 484 |
-| pool | 12,000 | 12,000 | 684 | 4,076 | 6,738 | 615 |
-| pool | 16,000 | 15,922 (1,563 shed) | 6,935 | 22,250 | 34,308 | 1,503 |
+| inline | 2,000 | all | 289 | 327 | 371 | 185 |
+| inline | 8,000 | all | 149 | 171 | 184 | 127 |
+| inline | 16,000 | all | 152 | 184 | 232 | 132 |
+| inline | **32,000** | **all** | **224** | **314** | **352** | 204 |
+| inline | 40,000 * | all | 234 | 328 | 370 | 209 |
+| inline | 44,000 * | all, falling behind | 921 | 16,589 | 28,754 | 207 |
+| inline | 48,000 | all, falling behind | 809,501 | 1,542,455 | 1,634,730 | 204 |
+| inline | 64,000 | 47% (53% timed out) | 3,225,420 | 5,003,805 | 5,003,805 | 205 |
+| pool (8 compute threads, queue 256) | 2,000 | all | 293 | 331 | 1,238 | 170 |
+| pool | 8,000 | all | 161 | 186 | 217 | 132 |
+| pool | 16,000 | all | 164 | 200 | 262 | 139 |
+| pool | 32,000 | all | 243 | 325 | 357 | 215 |
+| pool | 48,000 | all, falling behind | 166,068 | 419,693 | 430,178 | 222 |
+| pool | 64,000 | 58% (42% timed out) | 3,244,294 | 5,003,805 | 5,003,805 | 223 |
 
-Inline execution wins at every rate above idle: the compute pool adds a
-thread handoff per request and splits the cores into two groups that cannot
-help each other. What the pool buys is explicit overload behaviour (it sheds
-with 503 once its queue is full, and the outcome counter shows it), but a
-256-deep queue at about 2,000 requests/s per thread holds well over 10 ms of
-work, which is what the p99 at 16,000 req/s shows. The queue should be sized
-from the latency budget (budget x per-thread throughput x threads), not left
-at a round number. The default executor is inline.
+\* From a separate run on the same binary a few minutes earlier
+([`results/http-inline-40000.txt`](results/http-inline-40000.txt)).
+
+The server sustains about 40,000 req/s with a sub-millisecond p99 and
+saturates between 40,000 and 44,000: server-side time stays near 200 µs at
+p99 at every rate, while the queue in front of it grows without bound above
+that. 2,000 req/s is slower per request than 8,000 because the cores idle
+between requests and caches go cold; a single request sent by hand on an
+idle machine takes 200 to 450 µs of server time, against about 115 µs in a
+steady stream.
+
+The previous version of this table reported 16,000 req/s at an e2e p99 of
+717 µs as the maximum, with the pool executor shedding 1,563 requests at
+16,000. Two things changed. That run was on a slower, loaded machine (see
+[Results](#results)); at 16,000 req/s its server time was 462 µs at p99,
+against 132 µs now. And the load generator opened a new connection
+whenever all open ones were busy: once the server fell behind, thousands of
+connection attempts queued behind the 128-entry listen backlog with SYN
+retransmits backing off for seconds, ephemeral ports ran out, and since no
+request had a timeout the generator could wait forever. At 16,000 req/s on
+a loaded machine that is what happened: tens of thousands of open
+connections, the server idle, and the generator stuck. The fixed
+connection set turns overload into measured queueing delay and timeouts.
+It also caps outstanding requests at 64, so the pool's 256-deep queue never
+fills here and it never sheds; inline execution is slightly faster at every
+rate. The default executor is inline.
 
 ### Diversity
 
@@ -397,18 +411,17 @@ at a round number. The default executor is inline.
 
 ### Kernels (criterion)
 
-`cargo bench`, run separately from the script above, on the previous version
-(not re-run; the HNSW build changed since, see
-[Index connectivity](#index-connectivity)):
+`cargo bench`, run separately from the script above
+([`results/criterion.txt`](results/criterion.txt)):
 
 | benchmark | time |
 |---|---:|
-| dot product, 64-d: iterator sum / 16-accumulator kernel | 13.8 ns / 4.9 ns |
-| dot product, 768-d: iterator sum / 16-accumulator kernel | 416 ns / 49 ns |
-| dense layer 200x128 -> 64: one dot per output / register-tiled | 114 µs / 44 µs |
-| ranker forward, batch 1 / 200 / 1000 | 1.3 µs / 104 µs / 515 µs |
-| HNSW search, 50k clustered 64-d, k=10, ef=64 / exact scan | 47 µs / 366 µs |
-| HNSW build, 10k clustered 64-d, 1 / 8 threads | 701 ms / 207 ms |
+| dot product, 64-d: iterator sum / 16-accumulator kernel | 8.9 ns / 2.9 ns |
+| dot product, 768-d: iterator sum / 16-accumulator kernel | 280 ns / 31 ns |
+| dense layer 200x128 -> 64: one dot per output / register-tiled | 67.7 µs / 27.5 µs |
+| ranker forward, batch 1 / 200 / 1000 | 0.73 µs / 63 µs / 312 µs |
+| HNSW search, 50k clustered 64-d, k=10, ef=64 / exact scan | 20.6 µs / 169 µs |
+| HNSW build, 10k clustered 64-d, 1 / 8 threads | 424 ms / 77 ms |
 
 ## Design decisions
 
@@ -417,8 +430,8 @@ gives the best recall per microsecond without a training step, and it
 supports filtered search (excluded items) without post-filtering. IVF-PQ
 would use far less memory and is what I would reach for at 10^8+ items or on
 GPU; here the full-precision index for 100k items is 40 MB. Brute force is
-the honest baseline: an exact scan of 100k 64-d vectors costs about 0.75 ms on
-one core, so HNSW at recall 0.998 is about 35x cheaper.
+the honest baseline: an exact scan of 100k 64-d vectors costs about 0.34 ms on
+one core, so HNSW at recall 0.999 (13 µs) is about 26x cheaper.
 
 The implementation follows the paper with additions, each driven by a
 measurement: neighbour lists are refilled with heuristic-rejected candidates
@@ -517,24 +530,23 @@ across candidates and do not inherit the logging policy's position effect.
 * All data is synthetic. The generator has topic structure, popularity skew
   and position bias, but real logs are messier, and the ranker's AUC gap to
   its ceiling here says nothing about real data.
-* Benchmarks ran on a laptop that other jobs were also using (see the load
-  averages quoted with each table); repeated runs move by 10-30%, and more
-  when the load is high. Load generator and server shared the machine, and
-  HTTP ran over loopback, so network cost is not included.
+* Benchmarks ran on a laptop. The reported run was on an idle machine, but
+  earlier runs with other jobs and a VM running were 1.4x to 2x slower, so
+  treat the absolute timings as best case for this machine. Load generator
+  and server shared the machine, and HTTP ran over loopback, so network cost
+  is not included.
 * Recall@200 no longer plateaus below 1 on the trained embeddings, but the
   graph only guarantees that every item *can* be reached. Recall at a given
-  beam still depends on the data: after inserting 38% more items that are
+  beam still depends on the data: after inserting 94% more items that are
   near-copies of existing ones, recall@200 at ef_search=200 falls from 0.998
-  to 0.969, the same as a fresh build of the grown set, and needs
-  ef_search=400 to get back to 0.993.
-* The HTTP and criterion tables predate this round's index and catalog
-  changes (see [HTTP, open loop](#http-open-loop)).
+  to 0.948, the same as a fresh build of the grown set, and is 0.986 at
+  ef_search=400.
 * Inserts only: no deletes or updates of items. Inserted items live in
   memory; `--index-cache` holds only the trained items, and a restart loses
   the inserts.
 * Every request scans the unmerged delta exactly, so retrieval gets slower
   as it fills (capped by `--max-unmerged`, default 4,096). The sustained
-  insert rate is bounded by merge throughput, about 3,800 items/s with the
+  insert rate is bounded by merge throughput, about 9,400 items/s with the
   default two merge threads; faster bursts are refused with 503 once the
   delta is full. Each merge copies the whole graph, which does not scale
   past a few million items.

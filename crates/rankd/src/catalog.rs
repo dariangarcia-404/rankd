@@ -140,7 +140,7 @@ impl Catalog {
 /// Every request scans the whole delta, so `max_delta` is a latency bound:
 /// 4,096 64-d vectors add a few tens of microseconds to retrieval. The
 /// sustained insert rate is set by merge throughput (inserting into a graph
-/// of 10^5 nodes costs a few hundred microseconds per item per thread), so
+/// of 10^5 nodes costs on the order of 100 µs per item per thread), so
 /// `threads` trades serving cores for insert capacity. `insert-bench`
 /// measures both.
 #[derive(Debug, Clone)]
