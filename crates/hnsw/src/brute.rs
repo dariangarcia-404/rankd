@@ -1,10 +1,15 @@
 //! Exact search, the ground truth for recall measurements.
 
+use std::collections::BinaryHeap;
+
 use crate::Neighbor;
 use crate::distance::Metric;
+use crate::search::Cand;
 
 /// Exact top-`k` of `query` against `data` (`data.len() / dim` row-major
-/// vectors), closest first. O(n * dim) per query.
+/// vectors), closest first. One pass with a bounded max-heap: O(n * dim)
+/// distance work plus O(n log k) worst case, typically far less because most
+/// candidates fail the comparison with the current k-th best.
 ///
 /// # Panics
 /// Panics if `query.len() != dim` or `data.len()` is not a multiple of `dim`.
@@ -21,26 +26,31 @@ pub fn exact_search(
         data.len().is_multiple_of(dim),
         "data length is not a multiple of dim"
     );
-    let mut all: Vec<Neighbor> = data
-        .chunks_exact(dim)
-        .enumerate()
-        .map(|(i, v)| Neighbor {
-            id: i as u32,
-            distance: metric.distance(query, v),
-        })
-        .collect();
-    let by_distance =
-        |a: &Neighbor, b: &Neighbor| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id));
-    let k = k.min(all.len());
     if k == 0 {
         return Vec::new();
     }
-    if k < all.len() {
-        all.select_nth_unstable_by(k - 1, by_distance);
-        all.truncate(k);
+    let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k + 1);
+    for (i, v) in data.chunks_exact(dim).enumerate() {
+        let c = Cand {
+            dist: metric.distance(query, v),
+            id: i as u32,
+        };
+        if heap.len() < k {
+            heap.push(c);
+        } else if heap.peek().is_some_and(|worst| c < *worst) {
+            heap.pop();
+            heap.push(c);
+        }
     }
-    all.sort_unstable_by(by_distance);
-    all
+    let mut out: Vec<Neighbor> = heap
+        .into_iter()
+        .map(|c| Neighbor {
+            id: c.id,
+            distance: c.dist,
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
+    out
 }
 
 /// Recall@k as defined by ann-benchmarks: the fraction of returned results

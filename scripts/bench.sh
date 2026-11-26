@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 
 ART=${ART:-artifacts}
 OUT=${OUT:-bench-results}
-QPS=${QPS:-"2000 5000 8000"}
+QPS=${QPS:-"2000 8000 12000 16000"}
 PY=${PY:-python}
 ADDR=127.0.0.1:${PORT:-8787}
 mkdir -p "$OUT"
