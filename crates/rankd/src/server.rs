@@ -301,11 +301,21 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// Serves until `shutdown` resolves, then drains in-flight connections.
+///
+/// Sets `TCP_NODELAY` on accepted sockets: responses are small and written
+/// in one go, and Nagle's algorithm would otherwise hold them back waiting
+/// for the client's delayed ACK.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: Arc<AppState>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|tcp| {
+        if let Err(e) = tcp.set_nodelay(true) {
+            tracing::warn!(error = %e, "failed to set TCP_NODELAY");
+        }
+    });
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await
