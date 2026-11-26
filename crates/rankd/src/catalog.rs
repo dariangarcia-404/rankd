@@ -136,6 +136,13 @@ impl Catalog {
 }
 
 /// Merge policy for the delta.
+///
+/// Every request scans the whole delta, so `max_delta` is a latency bound:
+/// 4,096 64-d vectors add a few tens of microseconds to retrieval. The
+/// sustained insert rate is set by merge throughput (inserting into a graph
+/// of 10^5 nodes costs a few hundred microseconds per item per thread), so
+/// `threads` trades serving cores for insert capacity. `insert-bench`
+/// measures both.
 #[derive(Debug, Clone)]
 pub struct MergeConfig {
     /// Start a background merge once the delta holds this many items.
@@ -149,9 +156,9 @@ pub struct MergeConfig {
 impl Default for MergeConfig {
     fn default() -> Self {
         Self {
-            threshold: 2_048,
-            max_delta: 16_384,
-            threads: 1,
+            threshold: 1_024,
+            max_delta: 4_096,
+            threads: 2,
         }
     }
 }
@@ -163,6 +170,7 @@ pub struct CatalogStats {
     pub merges: AtomicU64,
     pub merge_failures: AtomicU64,
     pub last_merge_ns: AtomicU64,
+    pub merge_ns_total: AtomicU64,
     pub rejected: AtomicU64,
 }
 
@@ -362,10 +370,9 @@ impl LiveCatalog {
             }));
         }
         self.stats.merges.fetch_add(1, Ordering::Relaxed);
-        self.stats.last_merge_ns.store(
-            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.stats.last_merge_ns.store(ns, Ordering::Relaxed);
+        self.stats.merge_ns_total.fetch_add(ns, Ordering::Relaxed);
         Ok(pending)
     }
 }

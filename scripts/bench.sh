@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduces every number in the README's Results section.
+# Reproduces every number in the README's Results section (except criterion).
 #
 #   scripts/bench.sh                 # uses ./artifacts, writes ./bench-results
 #   ART=artifacts OUT=bench-results QPS="2000 5000" scripts/bench.sh
@@ -27,6 +27,12 @@ echo "== parity"
 
 echo "== index"
 ./target/release/index-bench --artifacts "$ART" --serial-build --m-sweep 8,16,32 | tee "$OUT/index.txt"
+
+echo "== index connectivity"
+./target/release/index-bench --artifacts "$ART" --diagnose | tee "$OUT/connectivity.txt"
+
+echo "== online inserts"
+./target/release/insert-bench --artifacts "$ART" --rates 0,1000,2000,5000,max | tee "$OUT/inserts.txt"
 
 echo "== in-process pipeline"
 ./target/release/loadgen inproc --artifacts "$ART" --threads 1,4,8 --duration 10 | tee "$OUT/inproc.txt"
