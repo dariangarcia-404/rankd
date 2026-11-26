@@ -32,6 +32,7 @@ mod brute;
 mod build;
 pub mod distance;
 mod io;
+mod repair;
 mod rng;
 mod search;
 
@@ -65,6 +66,10 @@ pub struct HnswParams {
     /// heuristic rejected. Costs some search speed per hop; needed for data
     /// with many near-duplicates (see `search::select_neighbors`).
     pub keep_pruned: bool,
+    /// After building, link every base-layer node that is unreachable from
+    /// the entry point (see the `repair` module). Cheap: one search per
+    /// unreachable node, typically well under 1% of nodes.
+    pub repair: bool,
 }
 
 impl Default for HnswParams {
@@ -76,6 +81,7 @@ impl Default for HnswParams {
             seed: 0x5EED,
             threads: 0,
             keep_pruned: KEEP_PRUNED_DEFAULT,
+            repair: true,
         }
     }
 }
@@ -122,8 +128,9 @@ pub struct GraphStats {
     pub nodes_per_level: Vec<usize>,
     pub mean_degree_layer0: f64,
     /// Base-layer nodes not reachable from the entry point by following
-    /// base-layer edges. HNSW does not guarantee this is zero: pruning a full
-    /// neighbour list can remove a node's last incoming edge.
+    /// base-layer edges. Plain HNSW does not guarantee this is zero (pruning a
+    /// full neighbour list can remove a node's last incoming edge); with
+    /// [`HnswParams::repair`] it is zero after build.
     pub unreachable_layer0: usize,
     pub vector_bytes: usize,
     pub graph_bytes: usize,
@@ -226,7 +233,7 @@ impl Hnsw {
         }
         let frozen = Frozen::from_graph(&graph);
         drop(graph);
-        Ok(Self {
+        let mut index = Self {
             dim,
             len,
             metric: params.metric,
@@ -239,7 +246,14 @@ impl Hnsw {
             upper: frozen.upper,
             entry_point: frozen.entry_point,
             max_level: frozen.max_level,
-        })
+        };
+        if params.repair {
+            match params.metric {
+                Metric::InnerProduct => index.repair_reachability::<InnerProductDistance>(),
+                Metric::L2 => index.repair_reachability::<L2Distance>(),
+            };
+        }
+        Ok(index)
     }
 
     #[must_use]
@@ -398,23 +412,7 @@ impl Hnsw {
             }
         }
         let edges0: usize = (0..self.len as u32).map(|i| self.links(i, 0).len()).sum();
-        let unreachable_layer0 = if self.len == 0 {
-            0
-        } else {
-            let mut seen = vec![false; self.len];
-            let mut stack = vec![self.entry_point];
-            seen[self.entry_point as usize] = true;
-            let mut reached = 1;
-            while let Some(v) = stack.pop() {
-                for &w in self.links(v, 0) {
-                    if !std::mem::replace(&mut seen[w as usize], true) {
-                        reached += 1;
-                        stack.push(w);
-                    }
-                }
-            }
-            self.len - reached
-        };
+        let unreachable_layer0 = self.reachable_from_entry().iter().filter(|&&r| !r).count();
         GraphStats {
             len: self.len,
             dim: self.dim,

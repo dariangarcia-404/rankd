@@ -95,6 +95,7 @@ pub struct SearchScratch {
     pub(crate) visited: Visited,
     pub(crate) candidates: BinaryHeap<Reverse<Cand>>,
     pub(crate) results: BinaryHeap<Cand>,
+    fresh: Vec<u32>,
 }
 
 impl SearchScratch {
@@ -152,6 +153,7 @@ pub(crate) fn search_layer<D: Distance, G: Layers, F: Fn(u32) -> bool>(
         visited,
         candidates,
         results,
+        fresh,
     } = scratch;
     candidates.clear();
     results.clear();
@@ -169,11 +171,21 @@ pub(crate) fn search_layer<D: Distance, G: Layers, F: Fn(u32) -> bool>(
         if c.dist > bound && results.len() >= ef {
             break;
         }
-        let links = graph.links(c.id, level);
-        for &nb in links.iter() {
-            if visited.check_and_mark(nb) {
-                continue;
-            }
+        // Two passes: first collect the unvisited neighbours (and release the
+        // adjacency list, which during construction is a held lock), then
+        // compute their distances. The second loop has no dependent branches
+        // between iterations, so the core can overlap the vector loads.
+        fresh.clear();
+        {
+            let links = graph.links(c.id, level);
+            fresh.extend(
+                links
+                    .iter()
+                    .copied()
+                    .filter(|&nb| !visited.check_and_mark(nb)),
+            );
+        }
+        for &nb in fresh.iter() {
             let d = D::eval(query, vectors.get(nb));
             if results.len() < ef || d < bound {
                 let cand = Cand { dist: d, id: nb };

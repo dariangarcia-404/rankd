@@ -23,6 +23,7 @@ fn params(m: usize, ef_construction: usize, metric: Metric, threads: usize) -> H
         seed: 17,
         threads,
         keep_pruned: true,
+        repair: true,
     }
 }
 
@@ -67,6 +68,27 @@ proptest! {
         metric in metric(),
     ) {
         let idx = Hnsw::build(data, dim, &params(m, ef_c, metric, 1)).unwrap();
+        prop_assert_eq!(idx.check_invariants(), Ok(()));
+    }
+
+    /// The post-build repair links every base-layer node into the part of
+    /// the graph reachable from the entry point, even with many duplicates.
+    /// (Inner product is only a sensible graph distance on unit vectors, so
+    /// the data is normalised for that metric, as the docs require.)
+    #[test]
+    fn every_node_is_reachable_after_repair(
+        (dim, mut data) in dataset(300, 8),
+        m in 2usize..10,
+        ef_c in 1usize..40,
+        metric in metric(),
+    ) {
+        if metric == Metric::InnerProduct {
+            for v in data.chunks_exact_mut(dim) {
+                rankd_hnsw::normalize(v);
+            }
+        }
+        let idx = Hnsw::build(data, dim, &params(m, ef_c, metric, 1)).unwrap();
+        prop_assert_eq!(idx.stats().unreachable_layer0, 0);
         prop_assert_eq!(idx.check_invariants(), Ok(()));
     }
 

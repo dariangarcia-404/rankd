@@ -41,6 +41,9 @@ struct Cli {
     /// Fill neighbour lists with heuristic-rejected candidates (see rankd_hnsw docs).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     keep_pruned: bool,
+    /// Run the post-build reachability repair.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    repair: bool,
     /// Also time a single-threaded build for comparison.
     #[arg(long)]
     serial_build: bool,
@@ -81,6 +84,7 @@ fn build(data: &Data, cli: &Cli, m: usize, threads: usize) -> Result<(Hnsw, Dura
         metric: Metric::InnerProduct,
         threads,
         keep_pruned: cli.keep_pruned,
+        repair: cli.repair,
         ..HnswParams::default()
     };
     let start = Instant::now();
@@ -214,11 +218,12 @@ fn main() -> Result<()> {
     let (index, build_time) = build(&data, &cli, cli.m, 0)?;
     let stats = index.stats();
     println!(
-        "build: M={} ef_construction={} keep_pruned={} on {} threads: {:.2} s; layers {}; mean base-layer degree {:.1}; \
+        "build: M={} ef_construction={} keep_pruned={} repair={} on {} threads: {:.2} s; layers {}; mean base-layer degree {:.1}; \
          unreachable from entry {}; vectors {:.1} MB + graph {:.1} MB",
         cli.m,
         cli.ef_construction,
         cli.keep_pruned,
+        cli.repair,
         threads,
         build_time.as_secs_f64(),
         stats.max_level + 1,
