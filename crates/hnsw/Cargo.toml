@@ -1,0 +1,25 @@
+[package]
+name = "rankd-hnsw"
+description = "HNSW approximate nearest-neighbour index with a frozen, read-optimised graph layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1.12"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "distance"
+harness = false
+
+[[bench]]
+name = "hnsw"
+harness = false

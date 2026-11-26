@@ -1,0 +1,236 @@
+//! Binary serialisation of a frozen index.
+//!
+//! Little-endian, versioned, no padding. Loading validates every structural
+//! invariant ([`Hnsw::check_invariants`]) before returning, so the query path
+//! can index arrays without further checks on untrusted files.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+
+use crate::{Hnsw, Metric};
+
+const MAGIC: &[u8; 8] = b"RKDHNSW\0";
+const VERSION: u32 = 1;
+
+#[derive(Debug)]
+pub enum LoadError {
+    Io(io::Error),
+    BadMagic,
+    UnsupportedVersion(u32),
+    Corrupt(String),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "i/o error: {e}"),
+            Self::BadMagic => write!(f, "not an rankd HNSW index file"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported index format version {v}"),
+            Self::Corrupt(msg) => write!(f, "corrupt index file: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for LoadError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+fn put_u32s<W: Write>(w: &mut W, xs: &[u32]) -> io::Result<()> {
+    for x in xs {
+        w.write_all(&x.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64<R: Read>(r: &mut R) -> Result<usize, LoadError> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    usize::try_from(u64::from_le_bytes(b))
+        .map_err(|_| LoadError::Corrupt("size overflows usize".into()))
+}
+
+/// Reads `n` 4-byte little-endian words, failing cleanly (rather than
+/// aborting on allocation) if a corrupt header claims an absurd size.
+fn read_words<R: Read, T>(
+    r: &mut R,
+    n: usize,
+    conv: fn([u8; 4]) -> T,
+) -> Result<Vec<T>, LoadError> {
+    let bytes = n
+        .checked_mul(4)
+        .ok_or_else(|| LoadError::Corrupt("array size overflow".into()))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bytes)
+        .map_err(|_| LoadError::Corrupt(format!("cannot allocate {bytes} bytes")))?;
+    r.take(bytes as u64).read_to_end(&mut buf)?;
+    if buf.len() != bytes {
+        return Err(LoadError::Corrupt("unexpected end of file".into()));
+    }
+    let (chunks, _) = buf.as_chunks::<4>();
+    Ok(chunks.iter().map(|c| conv(*c)).collect())
+}
+
+impl Hnsw {
+    /// Writes the index in the rankd binary format.
+    pub fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(MAGIC)?;
+        w.write_all(&VERSION.to_le_bytes())?;
+        let metric: u32 = match self.metric {
+            Metric::InnerProduct => 0,
+            Metric::L2 => 1,
+        };
+        w.write_all(&metric.to_le_bytes())?;
+        for v in [
+            self.dim,
+            self.len,
+            self.m,
+            self.ef_construction,
+            self.upper.len(),
+        ] {
+            w.write_all(&(v as u64).to_le_bytes())?;
+        }
+        w.write_all(&self.entry_point.to_le_bytes())?;
+        w.write_all(&(self.max_level as u32).to_le_bytes())?;
+        w.write_all(&self.levels)?;
+        put_u32s(w, &self.upper_offsets)?;
+        put_u32s(w, &self.upper)?;
+        put_u32s(w, &self.layer0)?;
+        for x in &*self.vectors {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Reads an index written by [`write_to`](Self::write_to) and validates it.
+    pub fn read_from<R: Read>(r: &mut R) -> Result<Self, LoadError> {
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(LoadError::BadMagic);
+        }
+        let version = read_u32(r)?;
+        if version != VERSION {
+            return Err(LoadError::UnsupportedVersion(version));
+        }
+        let metric = match read_u32(r)? {
+            0 => Metric::InnerProduct,
+            1 => Metric::L2,
+            other => return Err(LoadError::Corrupt(format!("unknown metric {other}"))),
+        };
+        let dim = read_u64(r)?;
+        let len = read_u64(r)?;
+        let m = read_u64(r)?;
+        let ef_construction = read_u64(r)?;
+        let upper_len = read_u64(r)?;
+        let entry_point = read_u32(r)?;
+        let max_level = read_u32(r)? as usize;
+        if dim == 0 || m < 2 || u32::try_from(len).is_err() {
+            return Err(LoadError::Corrupt("invalid header".into()));
+        }
+        let overflow = || LoadError::Corrupt("size overflow".into());
+        let l0_len = len.checked_mul(1 + 2 * m).ok_or_else(overflow)?;
+        let vec_len = len.checked_mul(dim).ok_or_else(overflow)?;
+
+        let mut levels = Vec::new();
+        levels
+            .try_reserve_exact(len)
+            .map_err(|_| LoadError::Corrupt("cannot allocate levels".into()))?;
+        r.take(len as u64).read_to_end(&mut levels)?;
+        if levels.len() != len {
+            return Err(LoadError::Corrupt("unexpected end of file".into()));
+        }
+        let upper_offsets = read_words(r, len, u32::from_le_bytes)?;
+        let upper = read_words(r, upper_len, u32::from_le_bytes)?;
+        let layer0 = read_words(r, l0_len, u32::from_le_bytes)?;
+        let vectors = read_words(r, vec_len, f32::from_le_bytes)?;
+
+        let index = Self {
+            dim,
+            len,
+            metric,
+            m,
+            ef_construction,
+            vectors: vectors.into_boxed_slice(),
+            layer0: layer0.into_boxed_slice(),
+            levels: levels.into_boxed_slice(),
+            upper_offsets: upper_offsets.into_boxed_slice(),
+            upper: upper.into_boxed_slice(),
+            entry_point,
+            max_level,
+        };
+        index.check_invariants().map_err(LoadError::Corrupt)?;
+        Ok(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Hnsw, HnswParams, LoadError, Metric};
+
+    fn sample() -> Hnsw {
+        let dim = 6;
+        let data: Vec<f32> = (0..600 * dim)
+            .map(|i| ((i * 37) % 101) as f32 / 101.0)
+            .collect();
+        let p = HnswParams {
+            metric: Metric::L2,
+            threads: 1,
+            m: 6,
+            ..HnswParams::default()
+        };
+        Hnsw::build(data, dim, &p).unwrap()
+    }
+
+    #[test]
+    fn round_trip_preserves_search_results() {
+        let idx = sample();
+        let mut buf = Vec::new();
+        idx.write_to(&mut buf).unwrap();
+        let back = Hnsw::read_from(&mut buf.as_slice()).unwrap();
+        for id in [0u32, 17, 599] {
+            let q = idx.vector(id);
+            assert_eq!(idx.search(q, 10, 50), back.search(q, 10, 50));
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_and_garbled_files() {
+        let idx = sample();
+        let mut buf = Vec::new();
+        idx.write_to(&mut buf).unwrap();
+        let truncated = &buf[..buf.len() - 3];
+        assert!(Hnsw::read_from(&mut &truncated[..]).is_err());
+        let mut bad = buf.clone();
+        bad[0] = b'X';
+        assert!(matches!(
+            Hnsw::read_from(&mut bad.as_slice()),
+            Err(LoadError::BadMagic)
+        ));
+        // Corrupt a neighbour id in the base layer: must be caught by validation.
+        let mut corrupt = buf.clone();
+        let vec_bytes = idx.len() * idx.dim() * 4;
+        let l0_start = buf.len() - vec_bytes - idx.len() * (1 + 2 * idx.m()) * 4;
+        corrupt[l0_start + 4..l0_start + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            Hnsw::read_from(&mut corrupt.as_slice()),
+            Err(LoadError::Corrupt(_))
+        ));
+    }
+}

@@ -1,0 +1,237 @@
+//! The graph-walk primitives shared by construction and querying.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+use std::ops::Deref;
+
+use crate::distance::Distance;
+
+/// A node id paired with its distance to the current query.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cand {
+    pub dist: f32,
+    pub id: u32,
+}
+
+impl PartialEq for Cand {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Cand {}
+impl PartialOrd for Cand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Cand {
+    /// Total order: distance (IEEE total order), ties broken by id so results
+    /// are deterministic.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then(self.id.cmp(&other.id))
+    }
+}
+
+/// Read access to adjacency lists. Implemented by the frozen index (plain
+/// slices) and by the construction-time graph (mutex guards).
+pub(crate) trait Layers {
+    type Links<'a>: Deref<Target = [u32]>
+    where
+        Self: 'a;
+    fn links(&self, node: u32, level: usize) -> Self::Links<'_>;
+}
+
+/// Row-major vector storage with a fixed stride.
+#[derive(Clone, Copy)]
+pub(crate) struct Vectors<'a> {
+    pub data: &'a [f32],
+    pub dim: usize,
+}
+
+impl<'a> Vectors<'a> {
+    #[inline(always)]
+    pub fn get(&self, id: u32) -> &'a [f32] {
+        let start = id as usize * self.dim;
+        &self.data[start..start + self.dim]
+    }
+}
+
+/// Generation-stamped visited set: clearing is O(1) except once every 2^32
+/// searches, so a search costs nothing proportional to the index size.
+#[derive(Debug, Default)]
+pub(crate) struct Visited {
+    marks: Vec<u32>,
+    epoch: u32,
+}
+
+impl Visited {
+    pub fn reset(&mut self, n: usize) {
+        if self.marks.len() < n {
+            self.marks.resize(n, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.marks.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    /// Marks `id` visited and returns whether it was already visited.
+    #[inline(always)]
+    pub fn check_and_mark(&mut self, id: u32) -> bool {
+        let slot = &mut self.marks[id as usize];
+        let seen = *slot == self.epoch;
+        *slot = self.epoch;
+        seen
+    }
+}
+
+/// Reusable per-thread buffers for a search. Holding one across queries avoids
+/// all allocation on the query path once the buffers have grown.
+#[derive(Debug, Default)]
+pub struct SearchScratch {
+    pub(crate) visited: Visited,
+    pub(crate) candidates: BinaryHeap<Reverse<Cand>>,
+    pub(crate) results: BinaryHeap<Cand>,
+}
+
+impl SearchScratch {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Greedy descent on one layer: move to the closest neighbour until no
+/// neighbour improves. Used on the sparse upper layers (ef = 1).
+#[inline]
+pub(crate) fn greedy<D: Distance, G: Layers>(
+    graph: &G,
+    vectors: Vectors<'_>,
+    query: &[f32],
+    mut cur: Cand,
+    level: usize,
+) -> Cand {
+    loop {
+        let mut improved = false;
+        let links = graph.links(cur.id, level);
+        for &nb in links.iter() {
+            let d = D::eval(query, vectors.get(nb));
+            if d < cur.dist {
+                cur = Cand { dist: d, id: nb };
+                improved = true;
+            }
+        }
+        drop(links);
+        if !improved {
+            return cur;
+        }
+    }
+}
+
+/// Best-first search on one layer (Malkov & Yashunin, Algorithm 2).
+///
+/// On return `scratch.results` holds up to `ef` nodes accepted by `filter`,
+/// as a max-heap keyed on distance. Nodes rejected by `filter` are still
+/// expanded, so filtering does not disconnect the graph; it only keeps them
+/// out of the result set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_layer<D: Distance, G: Layers, F: Fn(u32) -> bool>(
+    graph: &G,
+    vectors: Vectors<'_>,
+    query: &[f32],
+    entry: Cand,
+    ef: usize,
+    level: usize,
+    scratch: &mut SearchScratch,
+    filter: &F,
+) {
+    let SearchScratch {
+        visited,
+        candidates,
+        results,
+    } = scratch;
+    candidates.clear();
+    results.clear();
+    visited.reset(vectors.data.len() / vectors.dim);
+
+    visited.check_and_mark(entry.id);
+    candidates.push(Reverse(entry));
+    let mut bound = f32::INFINITY;
+    if filter(entry.id) {
+        results.push(entry);
+        bound = entry.dist;
+    }
+
+    while let Some(Reverse(c)) = candidates.pop() {
+        if c.dist > bound && results.len() >= ef {
+            break;
+        }
+        let links = graph.links(c.id, level);
+        for &nb in links.iter() {
+            if visited.check_and_mark(nb) {
+                continue;
+            }
+            let d = D::eval(query, vectors.get(nb));
+            if results.len() < ef || d < bound {
+                let cand = Cand { dist: d, id: nb };
+                candidates.push(Reverse(cand));
+                if filter(nb) {
+                    results.push(cand);
+                    if results.len() > ef {
+                        results.pop();
+                    }
+                    if let Some(worst) = results.peek() {
+                        bound = worst.dist;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Neighbour selection heuristic (Malkov & Yashunin, Algorithm 4). `sorted`
+/// must be in ascending distance to the base point. A candidate is kept only
+/// if it is closer to the base point than to every neighbour already kept;
+/// this favours links in diverse directions and keeps clustered data
+/// navigable.
+///
+/// With `keep_pruned`, slots left over after the heuristic are filled with
+/// the closest rejected candidates (the paper's `keepPrunedConnections`).
+/// Without it, near-duplicate points are pathological: a duplicate is always
+/// "closer to an existing neighbour", so lists shrink to one or two links and
+/// the graph fragments.
+pub(crate) fn select_neighbors<D: Distance>(
+    vectors: Vectors<'_>,
+    sorted: &[Cand],
+    m: usize,
+    keep_pruned: bool,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let mut pruned = 0usize;
+    for c in sorted {
+        if out.len() >= m {
+            break;
+        }
+        let cv = vectors.get(c.id);
+        if out.iter().all(|&s| D::eval(cv, vectors.get(s)) >= c.dist) {
+            out.push(c.id);
+        } else {
+            pruned += 1;
+        }
+    }
+    if keep_pruned && pruned > 0 && out.len() < m {
+        // `out` is small (<= m), so a linear membership test is cheapest.
+        for c in sorted {
+            if out.len() >= m {
+                break;
+            }
+            if !out.contains(&c.id) {
+                out.push(c.id);
+            }
+        }
+    }
+}

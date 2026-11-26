@@ -1,0 +1,731 @@
+//! Hierarchical Navigable Small World graphs (Malkov & Yashunin, 2016) for
+//! approximate nearest-neighbour search, written from scratch with no
+//! dependencies.
+//!
+//! ```
+//! use rankd_hnsw::{Hnsw, HnswParams, Metric};
+//!
+//! let dim = 8;
+//! let data: Vec<f32> = (0..1000 * dim).map(|i| ((i * 31) % 97) as f32 / 97.0).collect();
+//! let params = HnswParams { metric: Metric::L2, ..HnswParams::default() };
+//! let index = Hnsw::build(data, dim, &params).unwrap();
+//! let hits = index.search(index.vector(42), 5, 64);
+//! assert_eq!(hits[0].id, 42);
+//! ```
+//!
+//! # Memory layout
+//!
+//! The index is built with a mutable, lock-per-list graph and then *frozen*
+//! into four flat arrays:
+//!
+//! * `vectors`: `len * dim` f32, row-major;
+//! * `layer0`: fixed stride `1 + 2m` u32 per node, `[count, n_0, .., n_{2m-1}]`,
+//!   so a node's base-layer list is found by multiplication, with no pointer
+//!   chase;
+//! * `upper` / `upper_offsets`: the sparse upper layers (about `1/m` of nodes),
+//!   stride `1 + m`, located through a per-node offset.
+//!
+//! Queries read these arrays without locks, so one index is shared across
+//! threads behind an `Arc` with no synchronisation cost.
+
+mod brute;
+mod build;
+pub mod distance;
+mod io;
+mod rng;
+mod search;
+
+use std::cell::RefCell;
+use std::fmt;
+
+pub use brute::{exact_search, recall_at_k};
+pub use distance::{Metric, dot, l2_squared, normalize};
+pub use io::LoadError;
+pub use search::SearchScratch;
+
+use build::BuildGraph;
+use distance::{Distance, InnerProductDistance, L2Distance};
+use search::{Cand, Layers, Vectors, greedy, search_layer};
+
+const KEEP_PRUNED_DEFAULT: bool = true;
+
+/// Construction parameters.
+#[derive(Clone, Debug)]
+pub struct HnswParams {
+    /// Out-degree on the upper layers; the base layer allows `2 * m`.
+    pub m: usize,
+    /// Beam width while inserting. Higher builds a better graph, slower.
+    pub ef_construction: usize,
+    pub metric: Metric,
+    /// Seed for level assignment.
+    pub seed: u64,
+    /// Build threads; 0 means all available cores. 1 gives a deterministic build.
+    pub threads: usize,
+    /// Fill neighbour lists back up to capacity with candidates the diversity
+    /// heuristic rejected. Costs some search speed per hop; needed for data
+    /// with many near-duplicates (see `search::select_neighbors`).
+    pub keep_pruned: bool,
+}
+
+impl Default for HnswParams {
+    fn default() -> Self {
+        Self {
+            m: 16,
+            ef_construction: 200,
+            metric: Metric::InnerProduct,
+            seed: 0x5EED,
+            threads: 0,
+            keep_pruned: KEEP_PRUNED_DEFAULT,
+        }
+    }
+}
+
+/// One search result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Neighbor {
+    pub id: u32,
+    pub distance: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+    ZeroDimension,
+    LengthNotMultipleOfDim { len: usize, dim: usize },
+    TooManyVectors(usize),
+    InvalidParam(&'static str),
+    NonFinite { index: usize },
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroDimension => write!(f, "dimension must be positive"),
+            Self::LengthNotMultipleOfDim { len, dim } => {
+                write!(f, "data length {len} is not a multiple of dimension {dim}")
+            }
+            Self::TooManyVectors(n) => write!(f, "{n} vectors exceed the u32 id space"),
+            Self::InvalidParam(msg) => write!(f, "invalid parameter: {msg}"),
+            Self::NonFinite { index } => write!(f, "vector {index} contains a non-finite value"),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Summary of the graph's shape and memory use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphStats {
+    pub len: usize,
+    pub dim: usize,
+    pub max_level: usize,
+    /// `nodes_per_level[l]` = number of nodes present on layer `l`.
+    pub nodes_per_level: Vec<usize>,
+    pub mean_degree_layer0: f64,
+    /// Base-layer nodes not reachable from the entry point by following
+    /// base-layer edges. HNSW does not guarantee this is zero: pruning a full
+    /// neighbour list can remove a node's last incoming edge.
+    pub unreachable_layer0: usize,
+    pub vector_bytes: usize,
+    pub graph_bytes: usize,
+}
+
+/// A frozen HNSW index. Immutable and `Sync`; build a new one to change it.
+#[derive(Clone)]
+pub struct Hnsw {
+    dim: usize,
+    len: usize,
+    metric: Metric,
+    m: usize,
+    ef_construction: usize,
+    vectors: Box<[f32]>,
+    layer0: Box<[u32]>,
+    levels: Box<[u8]>,
+    upper_offsets: Box<[u32]>,
+    upper: Box<[u32]>,
+    entry_point: u32,
+    max_level: usize,
+}
+
+impl fmt::Debug for Hnsw {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hnsw")
+            .field("len", &self.len)
+            .field("dim", &self.dim)
+            .field("metric", &self.metric)
+            .field("m", &self.m)
+            .field("ef_construction", &self.ef_construction)
+            .field("max_level", &self.max_level)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Layers for Hnsw {
+    type Links<'a> = &'a [u32];
+
+    #[inline(always)]
+    fn links(&self, node: u32, level: usize) -> &[u32] {
+        let (data, base) = if level == 0 {
+            (&*self.layer0, node as usize * (1 + 2 * self.m))
+        } else {
+            let base = self.upper_offsets[node as usize] as usize + (level - 1) * (1 + self.m);
+            (&*self.upper, base)
+        };
+        let count = data[base] as usize;
+        &data[base + 1..base + 1 + count]
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
+}
+
+impl Hnsw {
+    /// Builds an index over `data`, `data.len() / dim` row-major vectors.
+    /// For [`Metric::InnerProduct`], normalise the vectors first if you want
+    /// cosine similarity.
+    pub fn build(data: Vec<f32>, dim: usize, params: &HnswParams) -> Result<Self, BuildError> {
+        if dim == 0 {
+            return Err(BuildError::ZeroDimension);
+        }
+        if !data.len().is_multiple_of(dim) {
+            return Err(BuildError::LengthNotMultipleOfDim {
+                len: data.len(),
+                dim,
+            });
+        }
+        if params.m < 2 {
+            return Err(BuildError::InvalidParam("m must be at least 2"));
+        }
+        if params.ef_construction == 0 {
+            return Err(BuildError::InvalidParam("ef_construction must be positive"));
+        }
+        let len = data.len() / dim;
+        if u32::try_from(len).is_err() {
+            return Err(BuildError::TooManyVectors(len));
+        }
+        if let Some(pos) = data.iter().position(|x| !x.is_finite()) {
+            return Err(BuildError::NonFinite { index: pos / dim });
+        }
+        let threads = match params.threads {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            t => t,
+        };
+
+        let levels = build::assign_levels(len, params.m, params.seed);
+        let vectors = Vectors { data: &data, dim };
+        let graph = BuildGraph::new(
+            vectors,
+            levels,
+            params.m,
+            params.ef_construction,
+            params.keep_pruned,
+        );
+        match params.metric {
+            Metric::InnerProduct => graph.insert_all::<InnerProductDistance>(threads),
+            Metric::L2 => graph.insert_all::<L2Distance>(threads),
+        }
+        let frozen = Frozen::from_graph(&graph);
+        drop(graph);
+        Ok(Self {
+            dim,
+            len,
+            metric: params.metric,
+            m: params.m,
+            ef_construction: params.ef_construction,
+            vectors: data.into_boxed_slice(),
+            layer0: frozen.layer0,
+            levels: frozen.levels,
+            upper_offsets: frozen.upper_offsets,
+            upper: frozen.upper,
+            entry_point: frozen.entry_point,
+            max_level: frozen.max_level,
+        })
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[must_use]
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+
+    #[must_use]
+    pub fn m(&self) -> usize {
+        self.m
+    }
+
+    #[must_use]
+    pub fn ef_construction(&self) -> usize {
+        self.ef_construction
+    }
+
+    /// The stored vector for `id`.
+    ///
+    /// # Panics
+    /// Panics if `id >= len`.
+    #[must_use]
+    pub fn vector(&self, id: u32) -> &[f32] {
+        self.view().get(id)
+    }
+
+    /// All stored vectors, row-major.
+    #[must_use]
+    pub fn vectors(&self) -> &[f32] {
+        &self.vectors
+    }
+
+    fn view(&self) -> Vectors<'_> {
+        Vectors {
+            data: &self.vectors,
+            dim: self.dim,
+        }
+    }
+
+    /// The `k` approximate nearest neighbours of `query`, closest first, using
+    /// a beam of `max(ef, k)` on the base layer. Uses a thread-local scratch.
+    ///
+    /// # Panics
+    /// Panics if `query.len() != self.dim()`.
+    #[must_use]
+    pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<Neighbor> {
+        self.search_filtered(query, k, ef, |_| true)
+    }
+
+    /// Like [`search`](Self::search), but only returns ids for which `filter`
+    /// is true. Rejected nodes are still traversed. If the filter rejects most
+    /// of the index, recall drops unless `ef` is raised accordingly.
+    #[must_use]
+    pub fn search_filtered<F: Fn(u32) -> bool>(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: F,
+    ) -> Vec<Neighbor> {
+        let mut out = Vec::with_capacity(k);
+        SCRATCH.with(|s| {
+            self.search_with(query, k, ef, &filter, &mut s.borrow_mut(), &mut out);
+        });
+        out
+    }
+
+    /// Allocation-free search: results are written to `out` (cleared first),
+    /// using caller-owned scratch buffers.
+    ///
+    /// # Panics
+    /// Panics if `query.len() != self.dim()`.
+    pub fn search_with<F: Fn(u32) -> bool>(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: &F,
+        scratch: &mut SearchScratch,
+        out: &mut Vec<Neighbor>,
+    ) {
+        assert_eq!(query.len(), self.dim, "query dimension mismatch");
+        out.clear();
+        if self.len == 0 || k == 0 {
+            return;
+        }
+        match self.metric {
+            Metric::InnerProduct => {
+                self.search_impl::<InnerProductDistance, F>(query, k, ef, filter, scratch, out);
+            }
+            Metric::L2 => self.search_impl::<L2Distance, F>(query, k, ef, filter, scratch, out),
+        }
+    }
+
+    fn search_impl<D: Distance, F: Fn(u32) -> bool>(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: &F,
+        scratch: &mut SearchScratch,
+        out: &mut Vec<Neighbor>,
+    ) {
+        let vectors = self.view();
+        let mut cur = Cand {
+            dist: D::eval(query, vectors.get(self.entry_point)),
+            id: self.entry_point,
+        };
+        for level in (1..=self.max_level).rev() {
+            cur = greedy::<D, _>(self, vectors, query, cur, level);
+        }
+        search_layer::<D, _, _>(self, vectors, query, cur, ef.max(k), 0, scratch, filter);
+        // Draining a max-heap yields arbitrary order; sort the (small) result set.
+        out.extend(scratch.results.drain().map(|c| Neighbor {
+            id: c.id,
+            distance: c.dist,
+        }));
+        out.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
+        out.truncate(k);
+    }
+
+    /// Exact top-k by linear scan over the stored vectors.
+    #[must_use]
+    pub fn exact_search(&self, query: &[f32], k: usize) -> Vec<Neighbor> {
+        exact_search(&self.vectors, self.dim, self.metric, query, k)
+    }
+
+    /// The neighbours of `id` on `level`, or `None` if the node is not on it.
+    #[must_use]
+    pub fn neighbors(&self, id: u32, level: usize) -> Option<&[u32]> {
+        let node_level = *self.levels.get(id as usize)? as usize;
+        (level <= node_level).then(|| self.links(id, level))
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> GraphStats {
+        let mut nodes_per_level = vec![0usize; self.max_level + 1];
+        for &l in &*self.levels {
+            for count in &mut nodes_per_level[..=l as usize] {
+                *count += 1;
+            }
+        }
+        let edges0: usize = (0..self.len as u32).map(|i| self.links(i, 0).len()).sum();
+        let unreachable_layer0 = if self.len == 0 {
+            0
+        } else {
+            let mut seen = vec![false; self.len];
+            let mut stack = vec![self.entry_point];
+            seen[self.entry_point as usize] = true;
+            let mut reached = 1;
+            while let Some(v) = stack.pop() {
+                for &w in self.links(v, 0) {
+                    if !std::mem::replace(&mut seen[w as usize], true) {
+                        reached += 1;
+                        stack.push(w);
+                    }
+                }
+            }
+            self.len - reached
+        };
+        GraphStats {
+            len: self.len,
+            dim: self.dim,
+            max_level: self.max_level,
+            nodes_per_level,
+            mean_degree_layer0: if self.len == 0 {
+                0.0
+            } else {
+                edges0 as f64 / self.len as f64
+            },
+            unreachable_layer0,
+            vector_bytes: std::mem::size_of_val(&*self.vectors),
+            graph_bytes: std::mem::size_of_val(&*self.layer0)
+                + std::mem::size_of_val(&*self.upper)
+                + std::mem::size_of_val(&*self.upper_offsets)
+                + std::mem::size_of_val(&*self.levels),
+        }
+    }
+
+    /// Checks every structural invariant of the graph. Used by tests and after
+    /// deserialising, so a corrupt file is rejected up front instead of
+    /// panicking later on the query path.
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let n = self.len;
+        if self.vectors.len() != n * self.dim
+            || self.levels.len() != n
+            || self.upper_offsets.len() != n
+            || self.layer0.len() != n * (1 + 2 * self.m)
+        {
+            return Err("array lengths are inconsistent".into());
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        if self.entry_point as usize >= n {
+            return Err("entry point out of range".into());
+        }
+        let top = self.levels.iter().copied().max().unwrap_or(0) as usize;
+        if top != self.max_level || self.levels[self.entry_point as usize] as usize != top {
+            return Err("entry point is not on the top layer".into());
+        }
+        let mut expected_upper = 0usize;
+        for (i, &l) in self.levels.iter().enumerate() {
+            if l > 0 {
+                if self.upper_offsets[i] as usize != expected_upper {
+                    return Err(format!("node {i}: bad upper offset"));
+                }
+                expected_upper += l as usize * (1 + self.m);
+            }
+        }
+        if expected_upper != self.upper.len() {
+            return Err("upper layer array has wrong length".into());
+        }
+        let mut seen = Vec::new();
+        for i in 0..n as u32 {
+            let node_level = self.levels[i as usize] as usize;
+            for level in 0..=node_level {
+                let cap = if level == 0 { 2 * self.m } else { self.m };
+                let base = if level == 0 {
+                    i as usize * (1 + cap)
+                } else {
+                    self.upper_offsets[i as usize] as usize + (level - 1) * (1 + cap)
+                };
+                let data = if level == 0 {
+                    &self.layer0
+                } else {
+                    &self.upper
+                };
+                if data[base] as usize > cap {
+                    return Err(format!("node {i} level {level}: degree exceeds {cap}"));
+                }
+                let links = self.links(i, level);
+                seen.clear();
+                seen.extend_from_slice(links);
+                seen.sort_unstable();
+                seen.dedup();
+                if seen.len() != links.len() {
+                    return Err(format!("node {i} level {level}: duplicate neighbour"));
+                }
+                for &nb in links {
+                    if nb == i {
+                        return Err(format!("node {i} level {level}: self loop"));
+                    }
+                    if nb as usize >= n {
+                        return Err(format!(
+                            "node {i} level {level}: neighbour {nb} out of range"
+                        ));
+                    }
+                    if (self.levels[nb as usize] as usize) < level {
+                        return Err(format!(
+                            "node {i} level {level}: neighbour {nb} not on layer"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The flat arrays produced from a finished [`BuildGraph`].
+struct Frozen {
+    layer0: Box<[u32]>,
+    levels: Box<[u8]>,
+    upper_offsets: Box<[u32]>,
+    upper: Box<[u32]>,
+    entry_point: u32,
+    max_level: usize,
+}
+
+impl Frozen {
+    fn from_graph(graph: &BuildGraph<'_>) -> Self {
+        let n = graph.levels.len();
+        let (m, m0) = (graph.m, graph.m0);
+        let mut layer0 = vec![0u32; n * (1 + m0)];
+        let mut upper_offsets = vec![0u32; n];
+        let mut upper = Vec::new();
+        for (i, lists) in graph.links.iter().enumerate() {
+            let row = &mut layer0[i * (1 + m0)..(i + 1) * (1 + m0)];
+            let l0 = graph.links(i as u32, 0);
+            row[0] = l0.len() as u32;
+            row[1..=l0.len()].copy_from_slice(&l0);
+            drop(l0);
+            if lists.len() > 1 {
+                upper_offsets[i] =
+                    u32::try_from(upper.len()).expect("upper layers exceed u32 offsets");
+                for level in 1..lists.len() {
+                    let links = graph.links(i as u32, level);
+                    upper.push(links.len() as u32);
+                    upper.extend_from_slice(&links);
+                    upper.resize(upper.len() + (m - links.len()), 0);
+                }
+            }
+        }
+        let entry = graph.entry();
+        Self {
+            layer0: layer0.into_boxed_slice(),
+            levels: graph.levels.clone().into_boxed_slice(),
+            upper_offsets: upper_offsets.into_boxed_slice(),
+            upper: upper.into_boxed_slice(),
+            entry_point: entry.map_or(0, |e| e.node),
+            max_level: entry.map_or(0, |e| e.level),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid(n: usize, dim: usize) -> Vec<f32> {
+        // Deterministic, well-spread points.
+        let mut r = rng::SplitMix64::new(3);
+        (0..n * dim).map(|_| r.next_f64() as f32).collect()
+    }
+
+    #[test]
+    fn empty_index_returns_nothing() {
+        let idx = Hnsw::build(Vec::new(), 4, &HnswParams::default()).unwrap();
+        assert!(idx.is_empty());
+        assert!(idx.search(&[0.0; 4], 10, 10).is_empty());
+        idx.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn single_vector() {
+        let idx = Hnsw::build(vec![1.0, 0.0], 2, &HnswParams::default()).unwrap();
+        let hits = idx.search(&[1.0, 0.0], 3, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, 0);
+        assert!(hits[0].distance.abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let p = HnswParams::default();
+        assert_eq!(
+            Hnsw::build(vec![1.0; 3], 0, &p).unwrap_err(),
+            BuildError::ZeroDimension
+        );
+        assert!(matches!(
+            Hnsw::build(vec![1.0; 5], 2, &p),
+            Err(BuildError::LengthNotMultipleOfDim { len: 5, dim: 2 })
+        ));
+        assert_eq!(
+            Hnsw::build(vec![1.0, f32::NAN, 0.0, 0.0], 2, &p).unwrap_err(),
+            BuildError::NonFinite { index: 0 }
+        );
+        let bad_m = HnswParams { m: 1, ..p };
+        assert!(matches!(
+            Hnsw::build(vec![1.0; 4], 2, &bad_m),
+            Err(BuildError::InvalidParam(_))
+        ));
+    }
+
+    #[test]
+    fn k_larger_than_len_returns_everything() {
+        let dim = 3;
+        let data = grid(20, dim);
+        let p = HnswParams {
+            metric: Metric::L2,
+            threads: 1,
+            ..HnswParams::default()
+        };
+        let idx = Hnsw::build(data, dim, &p).unwrap();
+        let hits = idx.search(idx.vector(0), 100, 100);
+        assert_eq!(hits.len(), 20);
+        assert!(hits.windows(2).all(|w| w[0].distance <= w[1].distance));
+    }
+
+    #[test]
+    fn high_recall_on_random_data() {
+        let dim = 16;
+        let n = 5_000;
+        let data = grid(n, dim);
+        let p = HnswParams {
+            metric: Metric::L2,
+            m: 12,
+            ef_construction: 100,
+            ..HnswParams::default()
+        };
+        let idx = Hnsw::build(data, dim, &p).unwrap();
+        idx.check_invariants().unwrap();
+        let queries = grid(200, dim);
+        let mut total = 0.0;
+        for q in queries.chunks_exact(dim) {
+            let approx = idx.search(q, 10, 100);
+            let exact = idx.exact_search(q, 10);
+            total += recall_at_k(&approx, &exact);
+        }
+        let recall = total / 200.0;
+        assert!(recall > 0.95, "recall {recall}");
+    }
+
+    #[test]
+    fn single_thread_build_is_deterministic() {
+        let dim = 8;
+        let data = grid(3_000, dim);
+        let p = HnswParams {
+            threads: 1,
+            ..HnswParams::default()
+        };
+        let a = Hnsw::build(data.clone(), dim, &p).unwrap();
+        let b = Hnsw::build(data, dim, &p).unwrap();
+        assert_eq!(a.layer0, b.layer0);
+        assert_eq!(a.upper, b.upper);
+        assert_eq!(a.entry_point, b.entry_point);
+    }
+
+    #[test]
+    fn parallel_build_is_valid_and_accurate() {
+        let dim = 16;
+        let n = 8_000;
+        let mut data = grid(n, dim);
+        for v in data.chunks_exact_mut(dim) {
+            normalize(v);
+        }
+        let p = HnswParams {
+            threads: 8,
+            ..HnswParams::default()
+        };
+        let idx = Hnsw::build(data, dim, &p).unwrap();
+        idx.check_invariants().unwrap();
+        let mut total = 0.0;
+        for id in (0..n as u32).step_by(40) {
+            let q = idx.vector(id).to_vec();
+            total += recall_at_k(&idx.search(&q, 10, 64), &idx.exact_search(&q, 10));
+        }
+        let recall = total / (n / 40) as f64;
+        assert!(recall > 0.95, "recall {recall}");
+    }
+
+    #[test]
+    fn filter_excludes_ids_and_still_fills_k() {
+        let dim = 8;
+        let data = grid(2_000, dim);
+        let p = HnswParams {
+            metric: Metric::L2,
+            threads: 1,
+            ..HnswParams::default()
+        };
+        let idx = Hnsw::build(data, dim, &p).unwrap();
+        let q = idx.vector(7).to_vec();
+        let hits = idx.search_filtered(&q, 10, 64, |id| id % 2 == 1);
+        assert_eq!(hits.len(), 10);
+        assert!(hits.iter().all(|h| h.id % 2 == 1));
+        let none = idx.search_filtered(&q, 10, 64, |_| false);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn stats_are_consistent() {
+        let dim = 4;
+        let data = grid(4_000, dim);
+        let p = HnswParams {
+            m: 8,
+            metric: Metric::L2,
+            ..HnswParams::default()
+        };
+        let idx = Hnsw::build(data, dim, &p).unwrap();
+        let s = idx.stats();
+        assert_eq!(s.nodes_per_level[0], 4_000);
+        assert!(s.nodes_per_level.windows(2).all(|w| w[0] >= w[1]));
+        // Expected share of nodes above layer 0 is 1/m.
+        let share = s.nodes_per_level[1] as f64 / 4_000.0;
+        assert!((share - 1.0 / 8.0).abs() < 0.03, "{share}");
+        // The heuristic prunes hard in low dimensions; the cap is 2m.
+        assert!(
+            s.mean_degree_layer0 > 2.0 && s.mean_degree_layer0 <= 16.0,
+            "{s:?}"
+        );
+        assert_eq!(s.vector_bytes, 4_000 * dim * 4);
+    }
+}
