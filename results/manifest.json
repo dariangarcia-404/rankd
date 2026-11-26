@@ -1,0 +1,77 @@
+{
+  "dataset": {
+    "n_impressions": 10000000,
+    "source": "synthetic"
+  },
+  "dense_features": [
+    "user_log_activity",
+    "item_log_popularity",
+    "item_age",
+    "retrieval_score",
+    "position"
+  ],
+  "features": {
+    "file": "features.safetensors"
+  },
+  "format_version": 1,
+  "item_embeddings": {
+    "dim": 64,
+    "file": "item_embeddings.safetensors"
+  },
+  "metrics": {
+    "device": "mps",
+    "ranking": {
+      "auc": 0.7493219441519574,
+      "auc_oracle": 0.8057186974319999,
+      "auc_popularity_only": 0.5851499493528142,
+      "auc_retrieval_score_only": 0.674300849147419,
+      "logloss": 0.30435100197792053,
+      "test_ctr": 0.10908199846744537,
+      "test_impressions": 500000
+    },
+    "retrieval": {
+      "popularity_recall@10": 0.02475,
+      "popularity_recall@100": 0.0875,
+      "popularity_relevance_recall@100": 0.046455,
+      "queries": 20000,
+      "recall@10": 0.0478,
+      "recall@100": 0.1693,
+      "relevance_recall@100": 0.213785,
+      "users": 2000
+    },
+    "train_seconds": {
+      "ranker": 8.3,
+      "two_tower": 7.2
+    }
+  },
+  "n_categories": 24,
+  "n_items": 100000,
+  "n_segments": 8,
+  "n_users": 50000,
+  "parity": {
+    "file": "parity.safetensors"
+  },
+  "ranker": {
+    "bottom": [
+      5,
+      64,
+      32
+    ],
+    "emb_dim": 32,
+    "file": "ranker.safetensors",
+    "top": [
+      42,
+      128,
+      64,
+      1
+    ]
+  },
+  "user_tower": {
+    "cat_dim": 16,
+    "dim": 64,
+    "file": "user_tower.safetensors",
+    "hidden": 128,
+    "id_dim": 64,
+    "temperature": 0.05
+  }
+}

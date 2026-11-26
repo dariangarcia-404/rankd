@@ -48,7 +48,7 @@ const TILE: usize = 16;
 ///
 /// Each weight vector loaded is used four times, and there is no horizontal
 /// reduction, so LLVM vectorises it without reassociating floating-point sums.
-/// This runs about 3x faster than one vectorised dot product per output
+/// This runs about 2.5x faster than one vectorised dot product per output
 /// (measured with `cargo bench -p rankd --bench ranker`).
 ///
 /// Layers with fewer than [`TILE`] outputs (the final logit) use plain

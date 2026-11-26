@@ -1,0 +1,4 @@
+== machine
+Darwin 25.6.0 arm64
+Apple M5 Max
+ 3:05  up 1 day,  5:53, 2 users, load averages: 5.47 9.43 12.69

@@ -1,0 +1,5 @@
+rows compared: 512
+output                    max |err|   mean |err|      max rel
+ranker logit               4.053e-6     1.739e-7     3.581e-6
+ranker probability         7.153e-7     9.811e-9     1.949e-6
+user tower embedding       5.960e-8     3.535e-9     2.408e-7

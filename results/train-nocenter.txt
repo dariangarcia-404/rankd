@@ -1,0 +1,8 @@
+device mps; 50000 users, 100000 items, 10000000 impressions
+two-tower epoch 1/2  loss 8.0980
+two-tower epoch 2/2  loss 7.4425
+retrieval {"recall@10": 0.053, "popularity_recall@10": 0.02475, "recall@100": 0.1764, "popularity_recall@100": 0.0875, "queries": 20000, "relevance_recall@100": 0.213285, "popularity_relevance_recall@100": 0.046455, "users": 2000}
+ranker epoch 1/2  bce 0.2865
+ranker epoch 2/2  bce 0.2722
+ranking {"auc": 0.7521942204466893, "auc_retrieval_score_only": 0.6535524608623072, "auc_popularity_only": 0.5851499493528142, "logloss": 0.3026561737060547, "test_impressions": 500000, "test_ctr": 0.10908199846744537, "auc_oracle": 0.8057186974319999}
+wrote ../artifacts-nocenter
