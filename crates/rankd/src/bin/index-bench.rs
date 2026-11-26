@@ -12,7 +12,9 @@ use clap::Parser;
 use rankd::artifacts::{Manifest, TensorFile};
 use rankd::features::FeatureStore;
 use rankd::model::UserTower;
-use rankd_hnsw::{Hnsw, HnswParams, Metric, Neighbor, SearchScratch, exact_search, recall_at_k};
+use rankd_hnsw::{
+    Hnsw, HnswParams, LayerConnectivity, Metric, Neighbor, SearchScratch, exact_search, recall_at_k,
+};
 
 #[derive(Parser)]
 #[command(about = "HNSW recall vs latency on the trained item embeddings")]
@@ -47,6 +49,10 @@ struct Cli {
     /// Also time a single-threaded build for comparison.
     #[arg(long)]
     serial_build: bool,
+    /// Print per-layer connectivity with and without repair, and recall with
+    /// a beam as wide as the index, then exit.
+    #[arg(long)]
+    diagnose: bool,
 }
 
 struct Data {
@@ -203,9 +209,149 @@ fn print_table(title: &str, k: usize, rows: &[(String, Row)]) {
     }
 }
 
+fn print_connectivity(title: &str, layers: &[LayerConnectivity]) {
+    println!("\n{title}");
+    println!(
+        "| {:>5} | {:>7} | {:>14} | {:>22} | {:>18} | {:>17} |",
+        "layer",
+        "nodes",
+        "in-degree 0",
+        "unreachable from entry",
+        "cannot reach entry",
+        "outside entry SCC"
+    );
+    println!(
+        "|{:->7}|{:->9}|{:->16}|{:->24}|{:->20}|{:->19}|",
+        ":", ":", ":", ":", ":", ":"
+    );
+    for c in layers {
+        println!(
+            "| {:>5} | {:>7} | {:>14} | {:>22} | {:>18} | {:>17} |",
+            c.level,
+            c.nodes,
+            c.zero_in_degree,
+            c.unreachable_from_entry,
+            c.cannot_reach_entry,
+            c.outside_entry_scc
+        );
+    }
+}
+
+/// Recall@k with a beam as wide as the index: whatever is missed is not
+/// reachable from where the base-layer search started.
+fn full_beam_recall(index: &Hnsw, data: &Data, truth: &[Vec<Neighbor>], k: usize) {
+    let n = index.len();
+    let mut scratch = SearchScratch::new();
+    let mut out = Vec::new();
+    let (mut total, mut imperfect, mut worst) = (0.0, 0usize, 1.0f64);
+    for (q, exact) in data.queries.chunks_exact(data.dim).zip(truth) {
+        index.search_with(q, k, n, &|_| true, &mut scratch, &mut out);
+        let r = recall_at_k(&out, &exact[..k]);
+        total += r;
+        imperfect += usize::from(r < 1.0);
+        worst = worst.min(r);
+    }
+    println!(
+        "full beam (ef = {n}), recall@{k}: mean {:.4}, {imperfect} of {} queries below 1, worst {worst:.3}",
+        total / truth.len() as f64,
+        truth.len()
+    );
+}
+
+/// Which items a beam of `ef` misses, and how they are linked into the graph.
+fn missed_items(index: &Hnsw, data: &Data, truth: &[Vec<Neighbor>], k: usize, ef: usize) {
+    let n = index.len();
+    let mut in_deg = vec![0u32; n];
+    for i in 0..n as u32 {
+        for &nb in index.neighbors(i, 0).unwrap() {
+            in_deg[nb as usize] += 1;
+        }
+    }
+    let links_back = |v: u32| {
+        let out = index.neighbors(v, 0).unwrap();
+        out.iter()
+            .filter(|&&w| index.neighbors(w, 0).unwrap().contains(&v))
+            .count()
+    };
+    let mut scratch = SearchScratch::new();
+    let mut out = Vec::new();
+    let mut missed = Vec::new();
+    for (q, exact) in data.queries.chunks_exact(data.dim).zip(truth) {
+        index.search_with(q, k, ef, &|_| true, &mut scratch, &mut out);
+        let kth = exact[k - 1].distance;
+        for e in &exact[..k] {
+            if e.distance < kth - 1e-5 && !out.iter().any(|o| o.id == e.id) {
+                missed.push(e.id);
+            }
+        }
+    }
+    let total = missed.len();
+    missed.sort_unstable();
+    missed.dedup();
+    let summary = |ids: &mut dyn Iterator<Item = u32>| {
+        let (mut c, mut deg, mut low, mut back) = (0usize, 0u64, 0usize, 0usize);
+        for v in ids {
+            c += 1;
+            deg += u64::from(in_deg[v as usize]);
+            low += usize::from(in_deg[v as usize] <= 2);
+            back += links_back(v);
+        }
+        format!(
+            "{c} items: mean in-degree {:.1}, in-degree <= 2: {:.1}%, out-neighbours linking back: {:.1} of {:.1}",
+            deg as f64 / c as f64,
+            100.0 * low as f64 / c as f64,
+            back as f64 / c as f64,
+            index.stats().mean_degree_layer0
+        )
+    };
+    println!(
+        "ef = {ef}: {total} misses over {} distinct items",
+        missed.len()
+    );
+    println!("  missed   {}", summary(&mut missed.iter().copied()));
+    println!("  all      {}", summary(&mut (0..n as u32)));
+}
+
+fn diagnose(cli: &Cli, data: &Data) -> Result<()> {
+    let norms: Vec<f32> = data
+        .items
+        .chunks_exact(data.dim)
+        .map(|v| v.iter().map(|x| x * x).sum::<f32>().sqrt())
+        .collect();
+    let (lo, hi) = norms.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &x| {
+        (lo.min(x), hi.max(x))
+    });
+    println!("item vector norms in [{lo:.4}, {hi:.4}]");
+    let k = cli.candidates;
+    let truth = ground_truth(data, k);
+    for repair in [false, true] {
+        let mut c = Cli::parse();
+        c.repair = repair;
+        let (index, t) = build(data, &c, cli.m, 0)?;
+        print_connectivity(
+            &format!(
+                "M={} repair={repair} (build {:.2} s):",
+                cli.m,
+                t.as_secs_f64()
+            ),
+            &index.connectivity(),
+        );
+        full_beam_recall(&index, data, &truth, k);
+        for ef in [600, 1000, 2000, 5000] {
+            let r = measure(&index, data, &truth, k, ef);
+            println!("ef = {ef}, recall@{k}: {:.4}", r.recall);
+        }
+        missed_items(&index, data, &truth, k, 600);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let data = load(&cli)?;
+    if cli.diagnose {
+        return diagnose(&cli, &data);
+    }
     let n = data.items.len() / data.dim;
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     println!(

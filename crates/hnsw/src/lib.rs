@@ -30,6 +30,7 @@
 
 mod brute;
 mod build;
+mod connectivity;
 pub mod distance;
 mod io;
 mod repair;
@@ -40,6 +41,7 @@ use std::cell::RefCell;
 use std::fmt;
 
 pub use brute::{exact_search, recall_at_k};
+pub use connectivity::LayerConnectivity;
 pub use distance::{Metric, dot, l2_squared, normalize};
 pub use io::LoadError;
 pub use search::SearchScratch;
