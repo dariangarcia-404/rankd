@@ -45,6 +45,7 @@ class Dataset:
     item_category: np.ndarray  # int64 [n_items]
     item_log_popularity: np.ndarray  # float32 [n_items]
     item_age: np.ndarray  # float32 [n_items], in [0, 1]
+    item_content: np.ndarray  # float32 [n_items, content_dim], e.g. a text/image embedding
     imp_user: np.ndarray  # int64 [n_imp]
     imp_item: np.ndarray  # int64 [n_imp]
     imp_position: np.ndarray  # int64 [n_imp], 0 = top slot
@@ -74,6 +75,8 @@ class Dataset:
             raise ValueError("segment id out of range")
         if self.item_category.max() >= self.n_categories:
             raise ValueError("category id out of range")
+        if self.item_content.shape[0] != self.n_items:
+            raise ValueError("item_content must have one row per item")
 
 
 @dataclass
@@ -90,6 +93,8 @@ class SyntheticConfig:
     user_noise: float = 0.5
     popularity_sigma: float = 1.4
     position_decay: float = 0.8
+    content_dim: int = 16
+    content_noise: float = 1.0
     seed: int = 0
 
     @classmethod
@@ -124,6 +129,13 @@ def generate_synthetic(cfg: SyntheticConfig) -> tuple[Dataset, dict[str, np.ndar
     )
     log_pop = rng.normal(0.0, cfg.popularity_sigma, size=cfg.n_items)
     item_age = rng.random(cfg.n_items)
+    # A content embedding (think: a pretrained text or image encoder): a fixed
+    # random projection of the true item vector plus noise. Informative, but
+    # far from an oracle.
+    projection = rng.standard_normal((d, cfg.content_dim)) / np.sqrt(d)
+    content = item_vec @ projection * np.sqrt(d) / 2 + cfg.content_noise * rng.standard_normal(
+        (cfg.n_items, cfg.content_dim)
+    )
 
     # Users: a segment-level topic prior, a personal topic mixture, an activity level.
     segment_prior = rng.dirichlet(np.full(t, 0.5), size=cfg.n_segments)
@@ -191,6 +203,7 @@ def generate_synthetic(cfg: SyntheticConfig) -> tuple[Dataset, dict[str, np.ndar
         item_category=item_topic.astype(np.int64),
         item_log_popularity=observed_pop.astype(np.float32),
         item_age=item_age.astype(np.float32),
+        item_content=content.astype(np.float32),
         imp_user=imp_user.astype(np.int64),
         imp_item=imp_item.astype(np.int64),
         imp_position=imp_position.astype(np.int64),

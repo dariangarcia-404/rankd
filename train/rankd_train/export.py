@@ -40,9 +40,10 @@ def item_embeddings(model: TwoTower, ds: Dataset, batch: int = 65_536) -> np.nda
     dev = next(model.parameters()).device
     out = []
     cats = torch.from_numpy(ds.item_category)
+    content = torch.from_numpy(ds.item_content)
     for start in range(0, ds.n_items, batch):
         ids = torch.arange(start, min(start + batch, ds.n_items))
-        out.append(model.item(ids.to(dev), cats[ids].to(dev)).cpu())
+        out.append(model.item(ids.to(dev), cats[ids].to(dev), content[ids].to(dev)).cpu())
     return torch.cat(out).numpy().astype(np.float32)
 
 

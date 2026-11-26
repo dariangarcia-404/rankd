@@ -29,6 +29,8 @@ class TrainConfig:
     tt_epochs: int = 2
     tt_batch: int = 4096
     tt_lr: float = 3e-3
+    tt_center_weight: float = 1.0
+    tt_item_bias: bool = True
     rk_epochs: int = 2
     rk_batch: int = 8192
     rk_lr: float = 1e-3
@@ -69,13 +71,22 @@ def auc(labels: np.ndarray, scores: np.ndarray) -> float:
 def train_two_tower(ds: Dataset, cfg: TrainConfig, dev: torch.device, log=print) -> TwoTower:
     torch.manual_seed(cfg.seed)
     users, items = ds.clicks(test=False)
-    model = TwoTower(ds.n_users, ds.n_items, ds.n_segments, ds.n_categories).to(dev)
+    model = TwoTower(
+        ds.n_users,
+        ds.n_items,
+        ds.n_segments,
+        ds.n_categories,
+        content_dim=ds.item_content.shape[1],
+        center_weight=cfg.tt_center_weight,
+        item_bias=cfg.tt_item_bias,
+    ).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=cfg.tt_lr, weight_decay=cfg.weight_decay)
 
     freq = np.bincount(items, minlength=ds.n_items).astype(np.float64) + 1.0
     log_q = torch.from_numpy(np.log(freq / freq.sum()).astype(np.float32)).to(dev)
     seg = torch.from_numpy(ds.user_segment).to(dev)
     cat = torch.from_numpy(ds.item_category).to(dev)
+    content = torch.from_numpy(ds.item_content).to(dev)
     u_all = torch.from_numpy(users).to(dev)
     i_all = torch.from_numpy(items).to(dev)
     g = torch.Generator().manual_seed(cfg.seed)
@@ -86,7 +97,7 @@ def train_two_tower(ds: Dataset, cfg: TrainConfig, dev: torch.device, log=print)
         for start in range(0, len(users) - cfg.tt_batch + 1, cfg.tt_batch):
             idx = perm[start : start + cfg.tt_batch]
             u, i = u_all[idx], i_all[idx]
-            loss = model.loss(u, seg[u], i, cat[i], log_q[i])
+            loss = model.loss(u, seg[u], i, cat[i], content[i], log_q[i])
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -291,6 +302,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--device", default="auto")
     ap.add_argument("--tt-epochs", type=int)
     ap.add_argument("--rk-epochs", type=int)
+    ap.add_argument("--center-weight", type=float, help="two-tower item-mean penalty (0 disables)")
+    ap.add_argument("--no-item-bias", action="store_true", help="two-tower without per-item bias")
     args = ap.parse_args(argv)
 
     cfg = TrainConfig(seed=args.seed, device=args.device)
@@ -300,6 +313,10 @@ def main(argv: list[str] | None = None) -> None:
         cfg.tt_epochs = args.tt_epochs
     if args.rk_epochs is not None:
         cfg.rk_epochs = args.rk_epochs
+    if args.center_weight is not None:
+        cfg.tt_center_weight = args.center_weight
+    if args.no_item_bias:
+        cfg.tt_item_bias = False
 
     truth = None
     if args.movielens:

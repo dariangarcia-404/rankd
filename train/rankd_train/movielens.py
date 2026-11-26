@@ -44,18 +44,18 @@ def _read_ratings(root: Path) -> np.ndarray:
     return values.reshape(-1, 4)
 
 
-def _read_genres(root: Path) -> dict[int, str]:
-    """Map movie id -> first listed genre."""
-    out: dict[int, str] = {}
+def _read_genres(root: Path) -> dict[int, list[str]]:
+    """Map movie id -> listed genres, in file order."""
+    out: dict[int, list[str]] = {}
     if (root / "movies.dat").exists():
         for line in (root / "movies.dat").read_text(encoding="latin-1").splitlines():
             parts = line.split("::")
             if len(parts) == 3:
-                out[int(parts[0])] = parts[2].split("|")[0]
+                out[int(parts[0])] = parts[2].split("|")
     elif (root / "movies.csv").exists():
         with open(root / "movies.csv", encoding="utf-8", newline="") as f:
             for row in csv.DictReader(f):
-                out[int(row["movieId"])] = row["genres"].split("|")[0]
+                out[int(row["movieId"])] = row["genres"].split("|")
     return out
 
 
@@ -91,9 +91,16 @@ def load_movielens(root: str | Path) -> Dataset:
     is_test = rank_in_user >= (counts - n_test)[user]
 
     genres = _read_genres(root)
-    names = sorted(set(genres.values())) or ["unknown"]
+    names = sorted({g[0] for g in genres.values()}) or ["unknown"]
     index = {g: k for k, g in enumerate(names)}
-    item_category = np.array([index.get(genres.get(int(m), names[0]), 0) for m in item_ids], dtype=np.int64)
+    item_category = np.array([index.get(genres.get(int(m), names)[0], 0) for m in item_ids], dtype=np.int64)
+    # Content vector: multi-hot over all listed genres.
+    all_genres = sorted({g for gs in genres.values() for g in gs}) or ["unknown"]
+    gindex = {g: k for k, g in enumerate(all_genres)}
+    item_content = np.zeros((n_items, len(all_genres)), dtype=np.float32)
+    for row, m in enumerate(item_ids):
+        for g in genres.get(int(m), []):
+            item_content[row, gindex[g]] = 1.0
 
     ages = _read_age_segments(root)
     if ages:
@@ -121,6 +128,7 @@ def load_movielens(root: str | Path) -> Dataset:
         item_category=item_category,
         item_log_popularity=item_log_pop,
         item_age=item_age,
+        item_content=item_content,
         imp_user=user.astype(np.int64),
         imp_item=item.astype(np.int64),
         imp_position=np.zeros(len(user), dtype=np.int64),

@@ -28,12 +28,15 @@ def test_dlrm_interaction_matches_manual():
 
 def test_towers_are_unit_norm_and_loss_is_finite():
     torch.manual_seed(0)
-    tt = TwoTower(10, 30, 2, 3, dim=16, id_dim=8, cat_dim=4, hidden=16)
+    tt = TwoTower(
+        10, 30, 2, 3, content_dim=5, dim=16, id_dim=8, cat_dim=4, hidden=16, center_weight=1.0, item_bias=True
+    )
+    content = torch.randn(12, 5)
     users, items = torch.randint(0, 10, (12,)), torch.randint(0, 30, (12,))
     items[1] = items[0]  # duplicate in batch must be masked, not crash
-    v = tt.item(items, torch.zeros_like(items))
+    v = tt.item(items, torch.zeros_like(items), content)
     torch.testing.assert_close(v.norm(dim=-1), torch.ones(12))
-    loss = tt.loss(users, torch.zeros_like(users), items, torch.zeros_like(items), torch.zeros(12))
+    loss = tt.loss(users, torch.zeros_like(users), items, torch.zeros_like(items), content, torch.zeros(12))
     assert torch.isfinite(loss)
     loss.backward()
 
