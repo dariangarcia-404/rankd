@@ -36,6 +36,7 @@ mod io;
 mod repair;
 mod rng;
 mod search;
+mod segments;
 
 use std::cell::RefCell;
 use std::fmt;
@@ -45,6 +46,7 @@ pub use connectivity::LayerConnectivity;
 pub use distance::{Metric, dot, l2_squared, normalize};
 pub use io::LoadError;
 pub use search::SearchScratch;
+pub use segments::{Chunked, Segments};
 
 use build::BuildGraph;
 use distance::{Distance, InnerProductDistance, L2Distance};
@@ -193,7 +195,7 @@ impl Layers for Hnsw {
 }
 
 thread_local! {
-    static SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
+    pub(crate) static SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
 }
 
 impl Hnsw {
@@ -207,27 +209,76 @@ impl Hnsw {
         check_params(params)?;
         let len = check_vectors(&data, dim, 0)?;
         let levels = build::assign_levels(len, params.m, params.seed);
-        Ok(Self::construct(data, dim, levels, params))
+        Ok(Self::construct(data, dim, levels, params, None))
     }
 
-    /// Inserts every node, freezes, and repairs.
-    fn construct(data: Vec<f32>, dim: usize, levels: Vec<u8>, params: &HnswParams) -> Self {
+    /// A new index holding this index's vectors followed by `data`
+    /// (row-major), which get ids `len()..`. Existing nodes keep their ids,
+    /// levels and links; the new nodes are inserted as during a build (on
+    /// `params.threads` threads), and the connectivity repair then runs over
+    /// the whole graph. `self` is not modified, so it can keep serving
+    /// queries meanwhile.
+    ///
+    /// `params.m` and `params.metric` must match this index; this index's
+    /// `ef_construction` is used. Extending an empty index is the same as
+    /// [`build`](Self::build).
+    pub fn extend(&self, data: &[f32], params: &HnswParams) -> Result<Self, BuildError> {
+        check_params(params)?;
+        if params.m != self.m || params.metric != self.metric {
+            return Err(BuildError::InvalidParam(
+                "m and metric must match the index being extended",
+            ));
+        }
+        let added = check_vectors(data, self.dim, self.len)?;
+        let mut vectors = Vec::with_capacity(self.vectors.len() + data.len());
+        vectors.extend_from_slice(&self.vectors);
+        vectors.extend_from_slice(data);
+        let mut levels = self.levels.to_vec();
+        // Draws for the new nodes depend on how many came before them, so
+        // successive extensions do not repeat each other's level sequence.
+        let seed = params.seed ^ (self.len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        levels.extend(build::assign_levels(added, self.m, seed));
+        let params = HnswParams {
+            ef_construction: self.ef_construction,
+            ..params.clone()
+        };
+        Ok(Self::construct(
+            vectors,
+            self.dim,
+            levels,
+            &params,
+            Some(self),
+        ))
+    }
+
+    /// Inserts every node not already in `base`, freezes, and repairs.
+    fn construct(
+        data: Vec<f32>,
+        dim: usize,
+        levels: Vec<u8>,
+        params: &HnswParams,
+        base: Option<&Self>,
+    ) -> Self {
         let len = data.len() / dim;
         let threads = match params.threads {
             0 => std::thread::available_parallelism().map_or(1, usize::from),
             t => t,
         };
         let vectors = Vectors { data: &data, dim };
-        let graph = BuildGraph::new(
-            vectors,
-            levels,
-            params.m,
-            params.ef_construction,
-            params.keep_pruned,
-        );
+        let graph = match base {
+            None => BuildGraph::new(
+                vectors,
+                levels,
+                params.m,
+                params.ef_construction,
+                params.keep_pruned,
+            ),
+            Some(b) => BuildGraph::from_frozen(b, vectors, levels, params.keep_pruned),
+        };
+        let start = base.map_or(0, Self::len);
         match params.metric {
-            Metric::InnerProduct => graph.insert_from::<InnerProductDistance>(0, threads),
-            Metric::L2 => graph.insert_from::<L2Distance>(0, threads),
+            Metric::InnerProduct => graph.insert_from::<InnerProductDistance>(start, threads),
+            Metric::L2 => graph.insert_from::<L2Distance>(start, threads),
         }
         let frozen = Frozen::from_graph(&graph);
         drop(graph);

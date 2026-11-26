@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::Hnsw;
 use crate::distance::Distance;
 use crate::rng::SplitMix64;
 use crate::search::{Cand, Layers, SearchScratch, Vectors, greedy, search_layer, select_neighbors};
@@ -118,6 +119,40 @@ impl<'v> BuildGraph<'v> {
 
     pub fn entry(&self) -> Option<Entry> {
         *lock(&self.entry)
+    }
+
+    /// Copies a frozen index's links into a fresh build graph whose first
+    /// `index.len()` nodes are that index's, so more nodes can be inserted.
+    /// `vectors` and `levels` cover the old nodes followed by the new ones.
+    pub fn from_frozen(
+        index: &Hnsw,
+        vectors: Vectors<'v>,
+        levels: Vec<u8>,
+        keep_pruned: bool,
+    ) -> Self {
+        let mut graph = Self::new(
+            vectors,
+            levels,
+            index.m(),
+            index.ef_construction(),
+            keep_pruned,
+        );
+        for (i, lists) in graph.links.iter_mut().take(index.len()).enumerate() {
+            for (level, list) in lists.iter_mut().enumerate() {
+                let list = list.get_mut().unwrap_or_else(PoisonError::into_inner);
+                list.extend_from_slice(index.links(i as u32, level));
+            }
+        }
+        if !index.is_empty() {
+            *graph
+                .entry
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Entry {
+                node: index.entry_point,
+                level: index.max_level,
+            });
+        }
+        graph
     }
 
     /// Inserts nodes `start..`, on `threads` OS threads; nodes `..start` must
