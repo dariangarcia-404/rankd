@@ -9,8 +9,11 @@ with known structure and exported to safetensors; the Rust side reimplements
 their forward passes and is tested for numerical parity against PyTorch.
 
 On an Apple M5 Max, one request (200 candidates, 100k items) takes about
-210 µs in-process on one thread, and the HTTP server holds 16,000 requests/s
-at a p99 of 0.72 ms measured from the client. Every number in this README
+215 µs in-process on one thread, and the HTTP server held 16,000
+requests/s at a p99 of 0.72 ms measured from the client (last measured
+before online inserts were added). Items can be added while it
+serves (`POST /items`); at 1,000 inserts/s the in-process p99 grows by about
+30 µs. Every number in this README
 comes from a run of `scripts/bench.sh` or `cargo bench` on that machine; see
 [Results](#results).
 
@@ -50,6 +53,10 @@ cargo run --release -- serve --artifacts artifacts --addr 127.0.0.1:8080
 curl -s localhost:8080/recommend -d '{"user_id": 42, "k": 5}'
 curl -s 'localhost:8080/recommend?user_id=42&k=5&diversity=0'
 curl -s localhost:8080/metrics | grep 'stage="total"'
+
+# 4. Add an item at runtime; it is retrievable by the next request.
+python3 -c 'import json; print(json.dumps({"items": [{"embedding": [0.1] * 64, "category": 3}]}))' \
+  | curl -s localhost:8080/items -d @-
 ```
 
 A request accepts `user_id` (required), `k` (10), `candidates` (200),
@@ -58,6 +65,15 @@ A request accepts `user_id` (required), `k` (10), `candidates` (200),
 `exclude` (item ids filtered out inside the graph walk). The response carries
 the items with ranker probability and retrieval score, and the time spent in
 each stage.
+
+`POST /items` takes `{"items": [{"embedding": [...], "category": 3,
+"log_popularity": 0.0, "age": 0.0}]}` (up to 1,000 items; the last two
+fields are optional) and returns the new ids. Embeddings are L2-normalised
+like the trained ones. New items are searched exactly until a background
+thread merges them into the graph (see [Online inserts](#online-inserts));
+the ranker scores them with their own features and a cold-start item
+embedding, the mean of the trained ones. The server refuses inserts with 503
+and `Retry-After` while too many items wait for a merge.
 
 ### MovieLens
 
@@ -84,16 +100,19 @@ crates/hnsw/     rankd-hnsw: the ANN index. No dependencies.
   src/distance.rs   vectorisable dot / L2 kernels
   src/build.rs      parallel construction (one mutex per adjacency list)
   src/search.rs     greedy descent, beam search, neighbour selection heuristic
-  src/repair.rs     post-build reachability repair
-  src/lib.rs        frozen read-only layout, search API, invariant checks
+  src/repair.rs     post-build repair: in-degree floor, strong connectivity
+  src/connectivity.rs per-layer reachability diagnostics
+  src/segments.rs   online inserts: frozen graph + exact delta snapshots
+  src/lib.rs        frozen read-only layout, search API, extend, invariant checks
   src/io.rs         versioned binary format, validated on load
   tests/            proptest properties
 crates/rankd/    serving engine
   src/model/        pure-Rust Linear / Embedding, DLRM ranker, user tower
   src/pipeline.rs   the five stages, request validation, per-stage timing
+  src/catalog.rs    live item catalog: lock-free snapshots, inserts, merges
   src/server.rs     axum handlers, inline and bounded-pool executors
   src/metrics.rs    lock-free Prometheus histograms
-  src/bin/          loadgen, index-bench
+  src/bin/          loadgen, index-bench, insert-bench
   tests/            parity, pipeline and HTTP tests on committed tiny fixtures
 train/           data generation, training, export (PyTorch)
 scripts/bench.sh reproduces the Results section
@@ -103,16 +122,20 @@ scripts/bench.sh reproduces the Results section
 
 Machine: Apple M5 Max (6 "super" + 12 "performance" cores), 128 GB, macOS.
 The machine was shared with other jobs during these runs; `scripts/bench.sh`
-records the load average (5.5 at the start of the final run). Data: the
+records the load average (5.2 at the start of the run reported here, after
+waiting out a period above 20 that inflated an earlier run's latencies by
+about 40%). Data: the
 default synthetic set, 50,000 users, 100,000 items, 10M impressions; 64-d
 retrieval embeddings, 32-d ranker embeddings.
 
 The raw output of the run reported here, and the manifest of the benchmarked
-model, are in [`results/`](results/). Reproduce everything below except the
-criterion section with:
+model, are in [`results/`](results/). The HTTP and criterion tables were not
+re-measured after the index and catalog changes described below (see the
+note under [HTTP, open loop](#http-open-loop)). Reproduce everything below
+except the criterion section with:
 
 ```sh
-GEOMETRY=1 scripts/bench.sh   # writes bench-results/; about 8 minutes
+GEOMETRY=1 scripts/bench.sh   # writes bench-results/; about 12 minutes
 cargo bench                   # criterion micro-benchmarks
 ```
 
@@ -150,31 +173,124 @@ above 1e-4.
 user-tower outputs, ground truth by exact search. Recall@k counts results
 within the true k-th distance (the ann-benchmarks definition). One thread.
 
-Build with M=16, ef_construction=200: 2.2 s on 18 threads, 15.3 s on one
-(7.0x). Vectors 25.6 MB, graph 14.2 MB, every node reachable after repair.
+Build with M=16, ef_construction=200: 1.3 s on 18 threads, 15.3 s on one
+(the same run's M sweep took 2.6 s for the same build, so parallel build time
+varies by about 2x between runs). Vectors 25.6 MB, graph 14.2 MB, every
+layer strongly connected.
 
 | ef_search | recall@10 | p50 µs | p99 µs | queries/s/thread |
 |---:|---:|---:|---:|---:|
-| 10 | 0.964 | 4.9 | 11.6 | 192,436 |
-| 16 | 0.979 | 6.8 | 13.6 | 143,250 |
-| 32 | 0.994 | 11.7 | 21.3 | 83,069 |
-| 64 | 0.998 | 21.0 | 34.4 | 46,493 |
-| 128 | 0.999 | 39.4 | 64.2 | 24,638 |
-| 256 | 0.999 | 84.2 | 129.8 | 11,505 |
-| exact scan | 1 | 711 | 1,198 | 1,323 |
+| 10 | 0.964 | 5.0 | 11.4 | 190,673 |
+| 16 | 0.979 | 6.8 | 13.4 | 141,420 |
+| 32 | 0.994 | 11.6 | 20.5 | 83,994 |
+| 64 | 0.999 | 21.0 | 32.3 | 46,727 |
+| 128 | 0.9999 | 39.6 | 64.7 | 24,442 |
+| 256 | 1.0000 | 77.6 | 120.5 | 12,429 |
+| exact scan | 1 | 713 | 1,142 | 1,339 |
 
-The serving path retrieves 200 candidates:
+The serving path retrieves 200 candidates. Before the connectivity fix
+(next section) recall@200 stopped at 0.997 from ef_search=400 on; now it
+keeps rising to 1:
 
-| ef_search | recall@200 | p50 µs | p99 µs |
-|---:|---:|---:|---:|
-| 200 | 0.995 | 68.5 | 106.9 |
-| 400 | 0.997 | 132.9 | 192.3 |
-| 600 | 0.997 | 185.9 | 283.9 |
-| exact scan | 1 | 757 | 1,194 |
+| ef_search | recall@200 before | recall@200 now | p50 µs | p99 µs |
+|---:|---:|---:|---:|---:|
+| 200 | 0.995 | 0.997 | 68.6 | 106.8 |
+| 300 | 0.997 | 0.9995 | 101.8 | 157.5 |
+| 400 | 0.997 | 0.9999 | 131.5 | 194.2 |
+| 600 | 0.997 | 1.0000 | 183.1 | 276.2 |
+| exact scan | 1 | 1 | 749 | 1,227 |
 
-M sweep at ef_search=64: M=8 gives recall@10 0.991 (7.8 MB graph, 1.2 s
-build), M=16 0.999 (14.2 MB, 2.5 s), M=32 0.999 (26.9 MB, 3.9 s, and slower
+("before" is the previous version of this table, same model and queries;
+latency is unchanged within run-to-run noise.)
+
+M sweep at ef_search=64: M=8 gives recall@10 0.991 (7.8 MB graph, 1.3 s
+build), M=16 0.999 (14.2 MB, 2.6 s), M=32 0.998 (26.9 MB, 4.0 s, and slower
 queries). M=16 is the default.
+
+### Index connectivity
+
+`index-bench --diagnose` builds the index three ways and reports, per
+layer, the nodes with no incoming edge, the nodes unreachable from the
+entry point, the nodes that cannot reach it, and recall with a beam as wide
+as the index (which finds everything reachable from where the search
+enters the base layer). On the previous code
+([`results/connectivity-before.txt`](results/connectivity-before.txt)):
+
+| build | layer 0: in-degree 0 / unreachable | layer 1: unreachable | full-beam recall@200 | recall@200, ef 600 to 5,000 |
+|---|---:|---:|---:|---:|
+| previous, no repair | 79 / 148 | 3 | 0.9996 | 0.9996 |
+| previous, with repair | 0 / 0 | 4 | 1.0000 | 0.9984 (flat) |
+| now, no repair | 0 / 0 | 0 | 1.0000 | 1.0000 |
+| now, with repair (default) | 0 / 0 | 0 | 1.0000 | 1.0000 |
+
+No node was ever unable to reach the entry point, so the README's earlier
+explanation of the plateau ("reachable but not strongly connected") was
+wrong: after the old repair the base layer *was* strongly connected, and a
+full-width beam found every true neighbour. The misses at ef_search 600 to
+5,000 were 15 items with a mean in-degree of 4.4 (80% at 2 or less, against
+25.6 on average), whose few incoming edges came from outside their own
+neighbourhood: a search near them never expands those nodes.
+
+They were produced by a race in the parallel build. An insert linked its
+layers top-down, so another insert could reach it on layer l while its
+lists below l were still empty, descend into it, find it as its only
+candidate and keep a single link; such nodes had out-degree 1 and almost no
+incoming edges. Inserts now search all layers first and link bottom-up, so
+a node becomes reachable on a layer only after its lists below are filled.
+With that change alone every layer is strongly connected on this data, the
+share of items with in-degree 2 or less rounds to 0.0% (0.1% before), and
+the 3 remaining misses at ef_search=600
+(of 400,000 results) are ordinary beam-search misses.
+
+The repair is kept as a guarantee for other data and for inserts: it gives
+every node at least four incoming edges from its nearest neighbours where
+the lists allow, then makes every layer strongly connected (local fixes,
+then linking the strongly connected components into a cycle, which always
+succeeds). On this index it changes a handful of upper-layer edges (8 in
+one build) and none on the base layer. Property tests assert strong
+connectivity on every layer, with duplicates and `m` down to 2.
+
+### Online inserts
+
+`insert-bench`: four threads call `recommend` in a closed loop (200
+candidates) while one thread inserts items in batches of 10 at a target
+rate, 10 s per rate, each rate on a fresh engine. New items are perturbed
+copies of random trained items (noise of norm about 0.2 on unit vectors,
+same category). Defaults: merge at 1,024 unmerged items on two threads,
+refuse inserts at 4,096 unmerged.
+
+| insert target (items/s) | achieved | insert call p50 / p99 µs | refused calls | merges (mean s) | most unmerged | req/s | retrieve p50 / p99 µs | total p50 / p99 µs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | | 0 | 0 | 0 | 12,487 | 108.9 / 183.0 | 316.7 / 421.1 |
+| 1,000 | 1,000 | 15.0 / 58.2 | 0 | 9 (0.36) | 1,400 | 11,654 | 130.0 / 209.4 | 340.2 / 450.3 |
+| 2,000 | 2,000 | 16.8 / 55.6 | 0 | 18 (0.37) | 1,840 | 10,730 | 149.6 / 231.4 | 372.2 / 479.7 |
+| 5,000 | 3,790 | 12.7 / 36.0 | 10,854 | 17 (0.57) | 4,090 | 9,273 | 198.5 / 283.9 | 427.5 / 548.4 |
+| as fast as accepted | 3,807 | 10.2 / 30.2 | 13,072 | 17 (0.57) | 4,090 | 9,165 | 199.8 / 283.9 | 429.8 / 553.0 |
+
+An insert call takes about 15 µs (validation, normalisation, a copy of at
+most one 16 KB chunk, a pointer swap). The sustained rate is set by the
+merge: inserting into a graph of 10^5 nodes costs a few hundred microseconds
+per item per thread, plus 0.15 to 0.2 s per merge to copy, freeze and
+repair the graph, so with two merge threads about 3,800 items/s get through and
+faster bursts are refused once 4,096 items wait. Query cost grows with the
+unmerged delta, which every request scans exactly, and with the merge
+threads taking cores: at 1,000 inserts/s the end-to-end p99 grows by 29 µs,
+at saturation by 132 µs.
+
+Recall@200 of 1,000 user queries against exact search over all items,
+after the "as fast as accepted" phase (138,070 items, 38,070 inserted):
+
+| index | recall@200, ef 200 | recall@200, ef 400 | inserted items in the true top 200 found, ef 200 |
+|---|---:|---:|---:|
+| before any insert (100,000 items) | 0.998 | 0.9999 | |
+| 1,150 still unmerged (exact delta) | 0.970 | 0.993 | 0.912 |
+| everything merged | 0.969 | 0.993 | 0.907 |
+| fresh build of the same 138,070 items | 0.969 | 0.993 | 0.908 |
+
+Merging loses nothing against building from scratch. The drop from 0.998 is
+the data: every inserted item is a near-copy of an existing one, so the
+true top 200 becomes a dense cluster of near-ties, which a beam of 200
+resolves worse; a fresh build has the same problem.
 
 ### Embedding geometry decides ANN recall
 
@@ -196,12 +312,16 @@ logits a per-item bias to carry global appeal instead) removes both. The
 
 | two-tower variant | true-relevance overlap@100 | ranker AUC | recall@10, ef=64 | recall@10, ef=1024 | recall@200, ef=200 |
 |---|---:|---:|---:|---:|---:|
-| without centering penalty / item bias | 0.213 | 0.752 | 0.301 | 0.866 | 0.400 |
-| default (with both) | 0.214 | 0.749 | 0.998 | n/a | 0.995 |
+| without centering penalty / item bias | 0.213 | 0.752 | 0.311 | 0.878 | 0.411 |
+| default (with both) | 0.214 | 0.749 | 0.999 | n/a | 0.997 |
+
+(The index columns were re-measured with the current index on the same two
+trained models; the connectivity fix moved them by about 0.01. The first two
+columns come from the training runs.)
 
 Model quality is unchanged, while the beam needed for a given recall shrinks
 by two orders of magnitude: the default model reaches recall@10 0.964 at
-ef_search=10, the other 0.866 at ef_search=1024. Before that, a third of the items had a near-duplicate
+ef_search=10, the other 0.878 at ef_search=1024. Before that, a third of the items had a near-duplicate
 (cosine > 0.999) because items with no training clicks collapsed onto one
 point per category, which fragmented the graph; the item tower now also reads
 a content vector.
@@ -211,16 +331,19 @@ a content vector.
 `loadgen inproc`: closed loop, random users, 200 candidates, k=10,
 diversity 0.2, 10 s after a 2 s warm-up.
 
-| stage (1 thread, 4,679 req/s) | p50 µs | p99 µs | p99.9 µs |
+| stage (1 thread, 4,536 req/s) | p50 µs | p99 µs | p99.9 µs |
 |---|---:|---:|---:|
-| user tower | 1.7 | 2.5 | 8.0 |
-| retrieve (HNSW, top-200) | 75.3 | 125.3 | 146.0 |
-| features | 2.4 | 6.3 | 10.2 |
-| rank (200 rows) | 114.4 | 151.9 | 162.2 |
-| re-rank (MMR) | 12.6 | 19.8 | 27.9 |
-| **total** | **208.9** | **288.8** | **318.2** |
+| user tower | 1.8 | 2.8 | 8.6 |
+| retrieve (HNSW, top-200) | 76.0 | 126.7 | 156.8 |
+| features | 2.8 | 7.5 | 11.4 |
+| rank (200 rows) | 119.4 | 156.5 | 181.8 |
+| re-rank (MMR) | 14.0 | 21.5 | 33.4 |
+| **total** | **215.0** | **300.8** | **357.1** |
 
-With 4 threads: 13,276 req/s, p99 392 µs. With 8: 17,358 req/s, p99 612 µs.
+With 4 threads: 12,810 req/s, p99 412 µs. With 8: 16,833 req/s, p99 633 µs.
+The request now loads a catalog snapshot and reads item features through it
+(so inserted items work); the features stage went from 2.4 to 2.8 µs at
+p50, and the other stages are within run-to-run noise of the previous run.
 Per-request time grows with thread count; likely causes are the threads
 sharing caches and memory bandwidth, and work beyond six threads landing on
 the slower core cluster.
@@ -233,6 +356,14 @@ time, so a stalled server cannot hide the stall by slowing the generator
 down. Server and client run on the same machine over loopback (server: 8 I/O
 threads; client: 4 runtime threads plus the pacer). 20 s per rate after 3 s
 of warm-up.
+
+This table is from the previous version and was not re-measured. Both
+attempts in this round ran while other jobs loaded the machine: server-side
+stage times at 12,000 req/s were about 1.7x the in-process ones (the ranker
+stage, whose code did not change, included), and at 16,000 req/s the load
+generator stalled with tens of thousands of open connections and had to be
+killed. The in-process table above, from the quieter run, is the
+comparison to trust for the request path.
 
 | executor | target req/s | achieved | e2e p50 µs | e2e p99 µs | e2e p99.9 µs | server p99 µs |
 |---|---:|---:|---:|---:|---:|---:|
@@ -266,7 +397,9 @@ at a round number. The default executor is inline.
 
 ### Kernels (criterion)
 
-`cargo bench`, run separately from the script above:
+`cargo bench`, run separately from the script above, on the previous version
+(not re-run; the HNSW build changed since, see
+[Index connectivity](#index-connectivity)):
 
 | benchmark | time |
 |---|---:|
@@ -287,13 +420,33 @@ GPU; here the full-precision index for 100k items is 40 MB. Brute force is
 the honest baseline: an exact scan of 100k 64-d vectors costs about 0.75 ms on
 one core, so HNSW at recall 0.998 is about 35x cheaper.
 
-The implementation follows the paper with three additions, each driven by a
+The implementation follows the paper with additions, each driven by a
 measurement: neighbour lists are refilled with heuristic-rejected candidates
-(`keep_pruned`, which keeps near-duplicate data navigable), a post-build pass
-links every base-layer node not reachable from the entry point (about 150 of
-100k nodes were unreachable without it; property-tested to reach zero), and
-construction runs on all cores with one mutex per adjacency list, after which
-the graph is frozen into flat arrays and queried without locks.
+(`keep_pruned`, which keeps near-duplicate data navigable); construction
+runs on all cores with one mutex per adjacency list, after which the graph is
+frozen into flat arrays and queried without locks; inserts link their layers
+bottom-up (see [Index connectivity](#index-connectivity) for the race this
+fixes); and a post-build repair guarantees that every layer is strongly
+connected and that every node has at least four incoming edges from its
+neighbourhood where the lists allow it. Strong connectivity is a proved
+property of the repair (local fixes first, then the strongly connected
+components linked into a cycle) and is property-tested on adversarial data
+down to `m = 2`.
+
+**Online inserts: delta plus merge, not a concurrent graph.** Inserting
+into the frozen graph in place would need atomics or locks on every
+adjacency list the query path reads, growable vector storage with safe
+reclamation, and would let readers see half-linked nodes. Instead new items
+go into a small append-only delta that every query scans exactly (so a new
+item is found from its first request, with recall 1), and a background
+thread inserts the delta into a copy of the graph with the normal build
+code, repairs it, and swaps it in. Readers load one immutable snapshot per
+request through `arc-swap` and never wait; the frozen layout and its search
+loop are untouched. The costs are a merge that copies the whole graph
+(cheap at 10^5 items, not at 10^8), a query cost proportional to the delta,
+and a sustained insert rate bounded by merge throughput; the defaults cap
+the delta at 4,096 items and refuse inserts beyond that rather than let
+query latency grow.
 
 **Memory layout.** The frozen index is four arrays: vectors (row-major f32),
 the base layer at a fixed stride of `1 + 2M` u32 (count then ids, so a
@@ -324,8 +477,12 @@ that every new op is mine to write and test. With attention, larger MLPs or
 GPU inference, I would switch to ONNX Runtime or TensorRT and keep the parity
 test as the contract.
 
-**Concurrency.** The `Engine` is immutable after load and shared behind an
-`Arc`; there are no locks on the request path. The pipeline is CPU-bound and
+**Concurrency.** The models and trained features are immutable after load
+and shared behind an `Arc`. The item catalog (index plus the features of
+inserted items) is an immutable snapshot behind an atomically swapped `Arc`
+(`arc-swap`): a request loads it without locking and keeps it for its whole
+run, and `POST /items` and the background merge publish new snapshots.
+There are no locks on the request path. The pipeline is CPU-bound and
 takes a few hundred microseconds, so by default it runs inline on the tokio
 worker that parsed the request. A bounded compute pool with load shedding is
 available; the HTTP table shows what it costs.
@@ -345,25 +502,44 @@ across candidates and do not inherit the logging policy's position effect.
 * Quantised embeddings: f16 or int8 vectors with an exact re-score of the
   final candidates would halve or quarter index memory and bandwidth; product
   quantisation beyond that.
-* Index updates: the index is immutable. Rebuild in the background and swap
-  an `Arc` atomically for bulk updates; a small brute-force delta index for
-  new items between rebuilds.
+* Index updates: inserts exist (delta plus background merge), deletes do
+  not; they would be a tombstone filter in the graph walk plus removal at
+  merge time. Merges copy the whole graph, which is fine at 10^5 items and
+  too slow at 10^7, where the graph would be split into segments merged
+  LSM-style.
 * Candidate generation from more than one source (ANN, trending, recently
   engaged), merged before ranking.
 * Model rollout: versioned artifacts, parity and shadow traffic before a
   model takes live traffic.
 
-## Caveats
+## Known gaps
 
 * All data is synthetic. The generator has topic structure, popularity skew
   and position bias, but real logs are messier, and the ranker's AUC gap to
   its ceiling here says nothing about real data.
-* Benchmarks ran on a laptop that other jobs were also using; repeated runs
-  move by 10-30%. Load generator and server shared the machine, and HTTP ran
-  over loopback, so network cost is not included.
-* Recall@200 plateaus at about 0.997 even with wide beams: the graph is
-  reachable from its entry point everywhere, but not strongly connected, so a
-  search that starts in the wrong region can miss a few items.
+* Benchmarks ran on a laptop that other jobs were also using (see the load
+  averages quoted with each table); repeated runs move by 10-30%, and more
+  when the load is high. Load generator and server shared the machine, and
+  HTTP ran over loopback, so network cost is not included.
+* Recall@200 no longer plateaus below 1 on the trained embeddings, but the
+  graph only guarantees that every item *can* be reached. Recall at a given
+  beam still depends on the data: after inserting 38% more items that are
+  near-copies of existing ones, recall@200 at ef_search=200 falls from 0.998
+  to 0.969, the same as a fresh build of the grown set, and needs
+  ef_search=400 to get back to 0.993.
+* The HTTP and criterion tables predate this round's index and catalog
+  changes (see [HTTP, open loop](#http-open-loop)).
+* Inserts only: no deletes or updates of items. Inserted items live in
+  memory; `--index-cache` holds only the trained items, and a restart loses
+  the inserts.
+* Every request scans the unmerged delta exactly, so retrieval gets slower
+  as it fills (capped by `--max-unmerged`, default 4,096). The sustained
+  insert rate is bounded by merge throughput, about 3,800 items/s with the
+  default two merge threads; faster bursts are refused with 503 once the
+  delta is full. Each merge copies the whole graph, which does not scale
+  past a few million items.
+* Inserted items have no learned ranker embedding: they are scored with the
+  mean item embedding plus their own features until the ranker is retrained.
 * MPS training is not bit-reproducible, so a retrained model will show
   slightly different quality and index numbers.
 * Single process, no authentication, no persistence of anything beyond an
@@ -379,12 +555,17 @@ cd train && ruff check . && ruff format --check . && python -m pytest -q
 ```
 
 The Rust tests include proptest properties for the index (graph invariants,
-sorted unique results with exact distances, exactness of a full-width beam on
-connected graphs, reachability after repair, filtered search, serialisation
-round trips) and for MMR, parity against committed PyTorch fixtures
+every layer strongly connected after repair even with duplicates and `m = 2`,
+sorted unique results with exact distances, exactness of a full-width beam,
+filtered search, serialisation round trips), for online inserts (repeated
+`extend` keeps the graph valid, strongly connected and exact at full width;
+search over graph plus delta is correct before and after merges and finds
+every inserted vector; filters apply to delta rows; recall near inserted
+items matches a fresh build) and for MMR, parity against committed PyTorch fixtures
 (`train/rankd_train/fixtures.py` regenerates them), and pipeline and HTTP
-tests on a tiny committed model. There is no `unsafe` code; the workspace
-sets `unsafe_code = "forbid"`.
+tests on a tiny committed model, including inserts, backpressure, merges and
+requests running concurrently with inserts and background merges. There is
+no `unsafe` code; the workspace sets `unsafe_code = "forbid"`.
 
 ## License
 

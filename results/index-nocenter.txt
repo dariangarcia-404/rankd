@@ -1,17 +1,17 @@
 100000 items x 64 dims, 2000 queries (user-tower outputs), metric = cosine
-build: M=16 ef_construction=200 keep_pruned=true repair=true on 18 threads: 1.24 s; layers 4; mean base-layer degree 25.6; unreachable from entry 0; vectors 25.6 MB + graph 14.2 MB
+build: M=16 ef_construction=200 keep_pruned=true repair=true min_in_degree=4 on 18 threads: 1.24 s; layers 4; mean base-layer degree 25.6; unreachable from entry 0; vectors 25.6 MB + graph 14.2 MB
 
 k = 10, single thread:
 | ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
 |--------------|----------:|----------:|----------:|----------:|-------------:|
-| 64           |    0.3008 |      43.3 |     111.4 |      47.1 |        21231 |
-| 256          |    0.4891 |     205.9 |     531.8 |     225.7 |         4431 |
-| 1024         |    0.8661 |     675.5 |    1333.4 |     699.1 |         1430 |
-| exact (scan) |    1.0000 |     820.5 |    1217.0 |     855.7 |         1169 |
+| 64           |    0.3108 |      42.5 |     110.5 |      47.2 |        21194 |
+| 256          |    0.5021 |     182.2 |     483.1 |     203.9 |         4905 |
+| 1024         |    0.8779 |     717.9 |    1470.3 |     757.5 |         1320 |
+| exact (scan) |    1.0000 |     808.9 |    1187.1 |     847.6 |         1180 |
 
 k = 200 (serving candidate set), single thread:
 | ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
 |--------------|----------:|----------:|----------:|----------:|-------------:|
-| 200          |    0.4003 |      83.2 |     216.4 |      97.7 |        10231 |
-| 1000         |    0.8096 |     591.9 |    1103.8 |     613.9 |         1629 |
-| exact (scan) |    1.0000 |     852.9 |    1229.7 |     877.7 |         1139 |
+| 200          |    0.4110 |      81.8 |     212.6 |      96.3 |        10383 |
+| 1000         |    0.8278 |     589.1 |    1093.8 |     612.2 |         1634 |
+| exact (scan) |    1.0000 |     905.5 |    1266.2 |     922.8 |         1084 |

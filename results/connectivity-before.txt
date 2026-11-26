@@ -1,0 +1,34 @@
+# index-bench --diagnose at commit 9de04bd (parallel build linking top-down, old repair), same artifacts
+item vector norms in [1.0000, 1.0000]
+
+M=16 repair=false (build 2.59 s):
+| layer |   nodes |    in-degree 0 | unreachable from entry | cannot reach entry | outside entry SCC |
+|------:|--------:|---------------:|-----------------------:|-------------------:|------------------:|
+|     0 |  100000 |             79 |                    148 |                  0 |               148 |
+|     1 |    6258 |              3 |                      3 |                  0 |                 3 |
+|     2 |     368 |              0 |                      0 |                  0 |                 0 |
+|     3 |      26 |              0 |                      0 |                  0 |                 0 |
+full beam (ef = 100000), recall@200: mean 0.9996, 137 of 2000 queries below 1, worst 0.990
+ef = 600, recall@200: 0.9996
+ef = 1000, recall@200: 0.9996
+ef = 2000, recall@200: 0.9996
+ef = 5000, recall@200: 0.9996
+ef = 600: 149 misses over 12 distinct items
+  missed   12 items: mean in-degree 4.4, in-degree <= 2: 75.0%, out-neighbours linking back: 4.4 of 25.6
+  all      100000 items: mean in-degree 25.6, in-degree <= 2: 0.1%, out-neighbours linking back: 22.1 of 25.6
+
+M=16 repair=true (build 1.54 s):
+| layer |   nodes |    in-degree 0 | unreachable from entry | cannot reach entry | outside entry SCC |
+|------:|--------:|---------------:|-----------------------:|-------------------:|------------------:|
+|     0 |  100000 |              0 |                      0 |                  0 |                 0 |
+|     1 |    6258 |              4 |                      4 |                  0 |                 4 |
+|     2 |     368 |              0 |                      0 |                  0 |                 0 |
+|     3 |      26 |              0 |                      0 |                  0 |                 0 |
+full beam (ef = 100000), recall@200: mean 1.0000, 0 of 2000 queries below 1, worst 1.000
+ef = 600, recall@200: 0.9984
+ef = 1000, recall@200: 0.9984
+ef = 2000, recall@200: 0.9984
+ef = 5000, recall@200: 0.9984
+ef = 600: 647 misses over 15 distinct items
+  missed   15 items: mean in-degree 4.4, in-degree <= 2: 80.0%, out-neighbours linking back: 3.6 of 25.6
+  all      100000 items: mean in-degree 25.6, in-degree <= 2: 0.1%, out-neighbours linking back: 22.1 of 25.6

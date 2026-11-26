@@ -1,0 +1,25 @@
+4 readers (closed loop, 200 candidates), inserts in batches of 10 from one thread, merge at 1024 unmerged items on 2 thread(s), inserts refused at 4096
+rate 0: 0 inserted, 125001 requests, 0 merges
+rate 1000: 10000 inserted, 116545 requests, 9 merges
+rate 2000: 20000 inserted, 107319 requests, 18 merges
+rate 5000: 37900 inserted, 92743 requests, 17 merges
+rate max: 38070 inserted, 91653 requests, 17 merges
+
+| insert target (items/s) | achieved | insert call p50 / p99 (µs) | refused calls | merges (mean s) | max unmerged | req/s | retrieve p50 / p99 (µs) | total p50 / p99 (µs) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | n/a | 0 | 0 (0.00) | 0 | 12487 | 108.9 / 183.0 | 316.7 / 421.1 |
+| 1000 | 1000 | 15.0 / 58.2 | 0 | 9 (0.36) | 1400 | 11654 | 130.0 / 209.4 | 340.2 / 450.3 |
+| 2000 | 2000 | 16.8 / 55.6 | 0 | 18 (0.37) | 1840 | 10730 | 149.6 / 231.4 | 372.2 / 479.7 |
+| 5000 | 3790 | 12.7 / 36.0 | 10854 | 17 (0.57) | 4090 | 9273 | 198.5 / 283.9 | 427.5 / 548.4 |
+| max | 3807 | 10.2 / 30.2 | 13072 | 17 (0.57) | 4090 | 9165 | 199.8 / 283.9 | 429.8 / 553.0 |
+
+recall after the first phase (100000 items):
+  ef=200: recall@200 0.9978
+  ef=400: recall@200 0.9999
+recall after the last phase: 138070 items (38070 inserted, 1150 unmerged)
+  with unmerged delta, ef=200: recall@200 0.9702; inserted items in the true top 200: 63211, found 0.9119
+  with unmerged delta, ef=400: recall@200 0.9927; inserted items in the true top 200: 63211, found 0.9771
+  all merged,          ef=200: recall@200 0.9686; inserted items in the true top 200: 63211, found 0.9069
+  all merged,          ef=400: recall@200 0.9927; inserted items in the true top 200: 63211, found 0.9771
+  fresh build,         ef=200: recall@200 0.9691; inserted items in the true top 200: 63211, found 0.9078
+  fresh build,         ef=400: recall@200 0.9928; inserted items in the true top 200: 63211, found 0.9773
