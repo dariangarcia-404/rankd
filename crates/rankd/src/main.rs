@@ -1,0 +1,263 @@
+//! `rankd`: serve recommendations, check model parity, inspect results.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use rankd::server::{AppState, ComputePool, Executor};
+use rankd::{Engine, EngineConfig, Request, Scratch};
+use rankd_hnsw::{HnswParams, Metric, dot};
+
+#[derive(Parser)]
+#[command(version, about = "Two-stage recommender serving engine")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the HTTP server.
+    Serve(ServeArgs),
+    /// Compare the Rust forward passes with the PyTorch parity fixture.
+    Parity {
+        #[arg(long, default_value = "artifacts")]
+        artifacts: PathBuf,
+    },
+    /// Print recommendations for one user.
+    Recommend {
+        #[command(flatten)]
+        engine: EngineArgs,
+        #[arg(long)]
+        user: u32,
+        #[arg(long, default_value_t = 10)]
+        k: usize,
+        #[arg(long, default_value_t = 0.2)]
+        diversity: f32,
+    },
+    /// Measure how the diversity setting trades relevance for dissimilarity.
+    Diversity {
+        #[command(flatten)]
+        engine: EngineArgs,
+        #[arg(long, default_value_t = 2000)]
+        users: u32,
+        #[arg(long, default_value_t = 10)]
+        k: usize,
+    },
+}
+
+#[derive(Args, Clone)]
+struct EngineArgs {
+    /// Directory written by `python -m rankd_train.train`.
+    #[arg(long, default_value = "artifacts")]
+    artifacts: PathBuf,
+    /// HNSW out-degree (base layer uses 2m).
+    #[arg(long, default_value_t = 16)]
+    m: usize,
+    #[arg(long, default_value_t = 200)]
+    ef_construction: usize,
+    /// Default HNSW beam width for requests that do not set one.
+    #[arg(long, default_value_t = 128)]
+    ef_search: usize,
+    /// Load the index from this file if present, otherwise build and save it.
+    #[arg(long)]
+    index_cache: Option<PathBuf>,
+    /// Threads for index construction (0 = all cores).
+    #[arg(long, default_value_t = 0)]
+    build_threads: usize,
+}
+
+impl EngineArgs {
+    fn load(&self) -> Result<Engine> {
+        let config = EngineConfig {
+            hnsw: HnswParams {
+                m: self.m,
+                ef_construction: self.ef_construction,
+                metric: Metric::InnerProduct,
+                threads: self.build_threads,
+                ..HnswParams::default()
+            },
+            default_ef_search: self.ef_search,
+            index_cache: self.index_cache.clone(),
+        };
+        let start = Instant::now();
+        let engine = Engine::load(&self.artifacts, config)
+            .with_context(|| format!("loading artifacts from {}", self.artifacts.display()))?;
+        let stats = engine.index().stats();
+        tracing::info!(
+            users = engine.n_users(),
+            items = engine.n_items(),
+            index_build_s = engine.index_build_time().map(|d| d.as_secs_f64()),
+            load_s = start.elapsed().as_secs_f64(),
+            index_levels = stats.max_level + 1,
+            index_mb = (stats.vector_bytes + stats.graph_bytes) as f64 / 1e6,
+            ranker_mb = engine.ranker().parameter_bytes() as f64 / 1e6,
+            "engine ready"
+        );
+        Ok(engine)
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ExecutorKind {
+    Inline,
+    Pool,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    #[command(flatten)]
+    engine: EngineArgs,
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    addr: SocketAddr,
+    /// Where the pipeline runs: on the tokio workers, or on a compute pool.
+    #[arg(long, value_enum, default_value = "inline")]
+    executor: ExecutorKind,
+    /// Tokio worker threads (0 = one per core).
+    #[arg(long, default_value_t = 0)]
+    io_threads: usize,
+    /// Compute threads for `--executor pool` (0 = one per core).
+    #[arg(long, default_value_t = 0)]
+    compute_threads: usize,
+    /// Requests that may wait for a compute thread before new ones get 503.
+    #[arg(long, default_value_t = 256)]
+    queue: usize,
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+fn serve(args: &ServeArgs) -> Result<()> {
+    let engine = Arc::new(args.engine.load()?);
+    let executor = match args.executor {
+        ExecutorKind::Inline => Executor::Inline,
+        ExecutorKind::Pool => {
+            let threads = if args.compute_threads == 0 {
+                cores()
+            } else {
+                args.compute_threads
+            };
+            Executor::Pool(ComputePool::new(Arc::clone(&engine), threads, args.queue))
+        }
+    };
+    let state = Arc::new(AppState::new(engine, executor));
+    let io_threads = if args.io_threads == 0 {
+        cores()
+    } else {
+        args.io_threads
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(io_threads)
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind(args.addr).await?;
+        tracing::info!(addr = %listener.local_addr()?, io_threads, "listening");
+        let shutdown = async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("shutting down");
+        };
+        rankd::server::serve(listener, state, shutdown).await?;
+        Ok(())
+    })
+}
+
+fn parity(artifacts: &Path) -> Result<()> {
+    let r = rankd::parity::check(artifacts)?;
+    println!("rows compared: {}", r.ranker.n);
+    println!(
+        "{:<22} {:>12} {:>12} {:>12}",
+        "output", "max |err|", "mean |err|", "max rel"
+    );
+    for (name, s) in [
+        ("ranker logit", r.ranker),
+        ("ranker probability", r.ranker_prob),
+        ("user tower embedding", r.user_tower),
+    ] {
+        println!(
+            "{name:<22} {:>12.3e} {:>12.3e} {:>12.3e}",
+            s.max_abs, s.mean_abs, s.max_rel
+        );
+    }
+    Ok(())
+}
+
+fn recommend(engine: &EngineArgs, user: u32, k: usize, diversity: f32) -> Result<()> {
+    let engine = engine.load()?;
+    let mut req = Request::for_user(user);
+    req.k = k;
+    req.diversity = diversity;
+    let resp = engine.recommend(&req, &mut Scratch::default())?;
+    println!("{}", serde_json::to_string_pretty(&resp)?);
+    Ok(())
+}
+
+fn diversity(engine: &EngineArgs, users: u32, k: usize) -> Result<()> {
+    let engine = engine.load()?;
+    let users = users.min(engine.n_users() as u32);
+    let mut scratch = Scratch::default();
+    println!(
+        "{:>9} {:>16} {:>18} {:>16}",
+        "diversity", "mean ranker p", "intra-list cosine", "categories/list"
+    );
+    for d in [0.0f32, 0.1, 0.2, 0.3, 0.5] {
+        let (mut p, mut sim, mut cats) = (0.0f64, 0.0f64, 0.0f64);
+        for u in 0..users {
+            let mut req = Request::for_user(u);
+            req.k = k;
+            req.diversity = d;
+            let resp = engine.recommend(&req, &mut scratch)?;
+            let items: Vec<u32> = resp.items.iter().map(|r| r.item_id).collect();
+            p += resp.items.iter().map(|r| f64::from(r.score)).sum::<f64>() / items.len() as f64;
+            let mut pairs = 0.0f64;
+            let mut total = 0.0;
+            for (a, &i) in items.iter().enumerate() {
+                for &j in &items[a + 1..] {
+                    total += f64::from(dot(engine.index().vector(i), engine.index().vector(j)));
+                    pairs += 1.0;
+                }
+            }
+            sim += total / pairs.max(1.0);
+            let mut c: Vec<u32> = items
+                .iter()
+                .map(|&i| engine.features().item_category[i as usize])
+                .collect();
+            c.sort_unstable();
+            c.dedup();
+            cats += c.len() as f64;
+        }
+        let n = f64::from(users);
+        println!(
+            "{d:>9.1} {:>16.4} {:>18.4} {:>16.2}",
+            p / n,
+            sim / n,
+            cats / n
+        );
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    match Cli::parse().cmd {
+        Cmd::Serve(args) => serve(&args),
+        Cmd::Parity { artifacts } => parity(&artifacts),
+        Cmd::Recommend {
+            engine,
+            user,
+            k,
+            diversity: d,
+        } => recommend(&engine, user, k, d),
+        Cmd::Diversity { engine, users, k } => diversity(&engine, users, k),
+    }
+}

@@ -1,0 +1,482 @@
+//! The request pipeline:
+//!
+//! 1. **user tower**: user id + segment -> unit-norm query vector;
+//! 2. **retrieve**: HNSW top-N over item embeddings (cosine);
+//! 3. **features**: join user and item features into the ranker's input;
+//! 4. **rank**: one batched DLRM forward pass over all N candidates;
+//! 5. **rerank**: MMR over the best-scored pool -> top-K.
+
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rankd_hnsw::{Hnsw, HnswParams, Metric, Neighbor, SearchScratch};
+use serde::{Deserialize, Serialize};
+
+use crate::artifacts::{ArtifactError, Manifest, TensorFile};
+use crate::features::FeatureStore;
+use crate::mmr::{mmr, top_k_indices};
+use crate::model::{RankError, Ranker, RankerBatch, RankerScratch, UserTower};
+
+/// Limits on request parameters; requests outside them are rejected rather
+/// than allowed to consume unbounded CPU.
+pub const MAX_K: usize = 500;
+pub const MAX_CANDIDATES: usize = 5_000;
+pub const MAX_EF_SEARCH: usize = 10_000;
+pub const MAX_EXCLUDE: usize = 10_000;
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub hnsw: HnswParams,
+    /// Beam width used when a request does not set `ef_search`.
+    pub default_ef_search: usize,
+    /// If set, load the index from this file when it exists, else build it
+    /// and write it here.
+    pub index_cache: Option<PathBuf>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            hnsw: HnswParams {
+                metric: Metric::InnerProduct,
+                ..HnswParams::default()
+            },
+            default_ef_search: 128,
+            index_cache: None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Artifact(#[from] ArtifactError),
+    #[error("building index: {0}")]
+    Index(#[from] rankd_hnsw::BuildError),
+    #[error("index cache {path}: {message}")]
+    IndexCache { path: PathBuf, message: String },
+    #[error("unknown user {0}")]
+    UnknownUser(u32),
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    #[error("ranker: {0}")]
+    Rank(#[from] RankError),
+}
+
+fn default_k() -> usize {
+    10
+}
+fn default_candidates() -> usize {
+    200
+}
+fn default_diversity() -> f32 {
+    0.2
+}
+fn default_rerank_pool() -> usize {
+    100
+}
+
+/// A recommendation request. Only `user_id` is required.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub user_id: u32,
+    /// Number of items to return.
+    #[serde(default = "default_k")]
+    pub k: usize,
+    /// Number of candidates retrieved from the index and scored by the ranker.
+    #[serde(default = "default_candidates")]
+    pub candidates: usize,
+    /// HNSW beam width; defaults to the engine's configured value.
+    #[serde(default)]
+    pub ef_search: Option<usize>,
+    /// 0 = rank purely by predicted relevance; larger values trade relevance
+    /// for less similar results (MMR with lambda = 1 - diversity).
+    #[serde(default = "default_diversity")]
+    pub diversity: f32,
+    /// MMR runs over this many of the best-scored candidates.
+    #[serde(default = "default_rerank_pool")]
+    pub rerank_pool: usize,
+    /// Item ids that must not be returned (e.g. already consumed).
+    #[serde(default)]
+    pub exclude: Vec<u32>,
+}
+
+impl Request {
+    #[must_use]
+    pub fn for_user(user_id: u32) -> Self {
+        Self {
+            user_id,
+            k: default_k(),
+            candidates: default_candidates(),
+            ef_search: None,
+            diversity: default_diversity(),
+            rerank_pool: default_rerank_pool(),
+            exclude: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Recommendation {
+    pub item_id: u32,
+    /// Ranker click probability.
+    pub score: f32,
+    /// Two-tower cosine similarity between user and item.
+    pub retrieval_score: f32,
+}
+
+/// Wall-clock time per pipeline stage, in nanoseconds.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageTimings {
+    pub user_tower_ns: u64,
+    pub retrieve_ns: u64,
+    pub features_ns: u64,
+    pub rank_ns: u64,
+    pub rerank_ns: u64,
+    pub total_ns: u64,
+}
+
+impl StageTimings {
+    /// Stage names and durations, in pipeline order (total last).
+    #[must_use]
+    pub fn stages(&self) -> [(&'static str, u64); 6] {
+        [
+            ("user_tower", self.user_tower_ns),
+            ("retrieve", self.retrieve_ns),
+            ("features", self.features_ns),
+            ("rank", self.rank_ns),
+            ("rerank", self.rerank_ns),
+            ("total", self.total_ns),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Response {
+    pub user_id: u32,
+    pub items: Vec<Recommendation>,
+    /// Candidates retrieved and scored.
+    pub candidates: usize,
+    pub timings: StageTimings,
+}
+
+/// Per-thread reusable buffers for [`Engine::recommend`].
+#[derive(Debug, Default)]
+pub struct Scratch {
+    user_vec: Vec<f32>,
+    search: SearchScratch,
+    hits: Vec<Neighbor>,
+    exclude: Vec<u32>,
+    dense: Vec<f32>,
+    user_ids: Vec<u32>,
+    item_ids: Vec<u32>,
+    segments: Vec<u32>,
+    categories: Vec<u32>,
+    logits: Vec<f32>,
+    ranker: RankerScratch,
+    relevance: Vec<f32>,
+    picked: Vec<usize>,
+}
+
+/// Everything needed to serve requests. Immutable after construction; share
+/// it with `Arc<Engine>`.
+#[derive(Debug)]
+pub struct Engine {
+    manifest: Manifest,
+    user_tower: UserTower,
+    ranker: Ranker,
+    features: FeatureStore,
+    index: Hnsw,
+    config: EngineConfig,
+    index_build_time: Option<Duration>,
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+impl Engine {
+    /// Loads all artifacts from `dir` and builds (or loads) the item index.
+    pub fn load(dir: &Path, config: EngineConfig) -> Result<Self, EngineError> {
+        let manifest = Manifest::load(dir)?;
+        let user_tower = UserTower::load(dir, &manifest)?;
+        let ranker = Ranker::load(dir, &manifest)?;
+        let features = FeatureStore::load(dir, &manifest)?;
+        let (n, dim) = (manifest.n_items, manifest.item_embeddings.dim);
+
+        let cached = match &config.index_cache {
+            Some(path) if path.exists() => Some(load_index(path, n, dim)?),
+            _ => None,
+        };
+        let (index, index_build_time) = match cached {
+            Some(index) => (index, None),
+            None => {
+                let mut f = TensorFile::load(dir, &manifest.item_embeddings.file)?;
+                let emb = f.take_f32("item_embeddings", &[n, dim])?;
+                let start = Instant::now();
+                let index = Hnsw::build(emb, dim, &config.hnsw)?;
+                let elapsed = start.elapsed();
+                if let Some(path) = &config.index_cache {
+                    save_index(&index, path)?;
+                }
+                (index, Some(elapsed))
+            }
+        };
+        Ok(Self {
+            manifest,
+            user_tower,
+            ranker,
+            features,
+            index,
+            config,
+            index_build_time,
+        })
+    }
+
+    #[must_use]
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    #[must_use]
+    pub fn index(&self) -> &Hnsw {
+        &self.index
+    }
+
+    #[must_use]
+    pub fn ranker(&self) -> &Ranker {
+        &self.ranker
+    }
+
+    #[must_use]
+    pub fn user_tower(&self) -> &UserTower {
+        &self.user_tower
+    }
+
+    #[must_use]
+    pub fn features(&self) -> &FeatureStore {
+        &self.features
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Time spent building the index at load, or `None` if it came from cache.
+    #[must_use]
+    pub fn index_build_time(&self) -> Option<Duration> {
+        self.index_build_time
+    }
+
+    #[must_use]
+    pub fn n_users(&self) -> usize {
+        self.features.n_users()
+    }
+
+    #[must_use]
+    pub fn n_items(&self) -> usize {
+        self.features.n_items()
+    }
+
+    /// The user tower's query vector for `user`.
+    pub fn user_embedding(&self, user: u32) -> Result<Vec<f32>, EngineError> {
+        let segment = *self
+            .features
+            .user_segment
+            .get(user as usize)
+            .ok_or(EngineError::UnknownUser(user))?;
+        let mut v = vec![0.0; self.user_tower.dim()];
+        self.user_tower.embed(user, segment, &mut v);
+        Ok(v)
+    }
+
+    fn validate(&self, req: &Request) -> Result<(), EngineError> {
+        let bad = |msg: String| Err(EngineError::InvalidRequest(msg));
+        if req.user_id as usize >= self.n_users() {
+            return Err(EngineError::UnknownUser(req.user_id));
+        }
+        if req.k == 0 || req.k > MAX_K {
+            return bad(format!("k must be in 1..={MAX_K}"));
+        }
+        if req.candidates < req.k || req.candidates > MAX_CANDIDATES {
+            return bad(format!("candidates must be in k..={MAX_CANDIDATES}"));
+        }
+        if req
+            .ef_search
+            .is_some_and(|ef| ef == 0 || ef > MAX_EF_SEARCH)
+        {
+            return bad(format!("ef_search must be in 1..={MAX_EF_SEARCH}"));
+        }
+        if !(0.0..=1.0).contains(&req.diversity) {
+            return bad("diversity must be in [0, 1]".into());
+        }
+        if req.rerank_pool < req.k {
+            return bad("rerank_pool must be at least k".into());
+        }
+        if req.exclude.len() > MAX_EXCLUDE {
+            return bad(format!("at most {MAX_EXCLUDE} excluded items"));
+        }
+        Ok(())
+    }
+
+    /// Runs the full pipeline for one request.
+    pub fn recommend(&self, req: &Request, s: &mut Scratch) -> Result<Response, EngineError> {
+        self.validate(req)?;
+        let t0 = Instant::now();
+        let user = req.user_id;
+        let f = &self.features;
+
+        // 1. User tower.
+        let segment = f.user_segment[user as usize];
+        s.user_vec.resize(self.user_tower.dim(), 0.0);
+        self.user_tower.embed(user, segment, &mut s.user_vec);
+        let t1 = Instant::now();
+
+        // 2. Retrieval. Excluded ids are filtered inside the graph walk, so
+        //    they do not use up candidate slots.
+        s.exclude.clone_from(&req.exclude);
+        s.exclude.sort_unstable();
+        let ef = req.ef_search.unwrap_or(self.config.default_ef_search);
+        let exclude = &s.exclude;
+        let filter = |id: u32| exclude.binary_search(&id).is_err();
+        self.index.search_with(
+            &s.user_vec,
+            req.candidates,
+            ef,
+            &filter,
+            &mut s.search,
+            &mut s.hits,
+        );
+        let t2 = Instant::now();
+
+        // 3. Feature join. Position is fixed at the top slot at serving time,
+        //    so scores are comparable and free of the logged position bias.
+        let n = s.hits.len();
+        let n_dense = self.ranker.n_dense();
+        s.dense.clear();
+        s.dense.reserve(n * n_dense);
+        s.item_ids.clear();
+        s.categories.clear();
+        let activity = f.user_log_activity[user as usize];
+        for hit in &s.hits {
+            let i = hit.id as usize;
+            s.item_ids.push(hit.id);
+            s.categories.push(f.item_category[i]);
+            s.dense.extend_from_slice(&[
+                activity,
+                f.item_log_popularity[i],
+                f.item_age[i],
+                1.0 - hit.distance, // cosine similarity
+                0.0,
+            ]);
+        }
+        s.user_ids.clear();
+        s.user_ids.resize(n, user);
+        s.segments.clear();
+        s.segments.resize(n, segment);
+        let t3 = Instant::now();
+
+        // 4. Ranking: one batched forward pass.
+        let batch = RankerBatch {
+            dense: &s.dense,
+            user_id: &s.user_ids,
+            item_id: &s.item_ids,
+            user_segment: &s.segments,
+            item_category: &s.categories,
+        };
+        self.ranker.forward(&batch, &mut s.ranker, &mut s.logits)?;
+        let t4 = Instant::now();
+
+        // 5. Re-rank: MMR over the best `rerank_pool` candidates, with
+        //    relevance min-max scaled to [0, 1] within the pool so that
+        //    `diversity` means the same thing whatever the score range.
+        let pool = top_k_indices(&s.logits, req.rerank_pool);
+        s.relevance.clear();
+        s.relevance
+            .extend(pool.iter().map(|&p| sigmoid(s.logits[p])));
+        let (lo, hi) = s
+            .relevance
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &r| {
+                (lo.min(r), hi.max(r))
+            });
+        let scaled: Vec<f32> = if hi > lo {
+            s.relevance.iter().map(|r| (r - lo) / (hi - lo)).collect()
+        } else {
+            vec![1.0; s.relevance.len()]
+        };
+        let index = &self.index;
+        let item_ids = &s.item_ids;
+        mmr(
+            &scaled,
+            |p| index.vector(item_ids[pool[p]]),
+            req.k,
+            1.0 - req.diversity,
+            &mut s.picked,
+        );
+        let items = s
+            .picked
+            .iter()
+            .map(|&p| {
+                let c = pool[p];
+                Recommendation {
+                    item_id: s.item_ids[c],
+                    score: s.relevance[p],
+                    retrieval_score: 1.0 - s.hits[c].distance,
+                }
+            })
+            .collect();
+        let t5 = Instant::now();
+
+        Ok(Response {
+            user_id: user,
+            items,
+            candidates: n,
+            timings: StageTimings {
+                user_tower_ns: nanos(t1 - t0),
+                retrieve_ns: nanos(t2 - t1),
+                features_ns: nanos(t3 - t2),
+                rank_ns: nanos(t4 - t3),
+                rerank_ns: nanos(t5 - t4),
+                total_ns: nanos(t5 - t0),
+            },
+        })
+    }
+}
+
+fn load_index(path: &Path, n: usize, dim: usize) -> Result<Hnsw, EngineError> {
+    let err = |message: String| EngineError::IndexCache {
+        path: path.to_owned(),
+        message,
+    };
+    let file = File::open(path).map_err(|e| err(e.to_string()))?;
+    let index = Hnsw::read_from(&mut BufReader::new(file)).map_err(|e| err(e.to_string()))?;
+    if index.len() != n || index.dim() != dim {
+        return Err(err(format!(
+            "index has {} x {} vectors, artifacts have {n} x {dim}",
+            index.len(),
+            index.dim()
+        )));
+    }
+    Ok(index)
+}
+
+fn save_index(index: &Hnsw, path: &Path) -> Result<(), EngineError> {
+    let err = |e: std::io::Error| EngineError::IndexCache {
+        path: path.to_owned(),
+        message: e.to_string(),
+    };
+    let file = File::create(path).map_err(err)?;
+    let mut w = BufWriter::new(file);
+    index.write_to(&mut w).map_err(err)?;
+    std::io::Write::flush(&mut w).map_err(err)
+}
