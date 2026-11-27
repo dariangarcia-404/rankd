@@ -15,9 +15,12 @@ saturates between 40,000 and 44,000. Items can be added while it serves
 (`POST /items`); at 1,000 inserts/s the in-process p99 grows by about 14 µs.
 Items can be deleted (`DELETE /items/{id}`): tombstones filtered inside the
 graph walk, removed from the graph at the next merge. The catalog is
-snapshotted to a versioned, checksummed file and reloaded on start-up, and
-the graph walk can run on int8 or product-quantised codes with an exact
-re-score. Every number in this README
+snapshotted to a versioned, checksummed file, changes since the snapshot go
+to a write-ahead log, and both are replayed on start-up, so a `kill -9`
+loses no acknowledged write. The write and admin routes need a bearer
+token. The graph walk can run on int8 or product-quantised codes with an
+exact re-score, and the codes are learned again at merge time when the
+inserted data drifts away from them. Every number in this README
 comes from a run of `scripts/bench.sh` or `cargo bench` on that machine; see
 [Results](#results).
 
@@ -58,14 +61,19 @@ curl -s localhost:8080/recommend -d '{"user_id": 42, "k": 5}'
 curl -s 'localhost:8080/recommend?user_id=42&k=5&diversity=0'
 curl -s localhost:8080/metrics | grep 'stage="total"'
 
-# 4. Add an item at runtime; it is retrievable by the next request. Delete one.
+# 4. Writes need a bearer token, read from a file (or RANKD_AUTH_TOKEN),
+#    never from the command line. Add an item at runtime; it is retrievable
+#    by the next request. Delete one.
+head -c 32 /dev/urandom | base64 > token && chmod 600 token
+cargo run --release -- serve --artifacts artifacts --auth-token-file token
 python3 -c 'import json; print(json.dumps({"items": [{"embedding": [0.1] * 64, "category": 3}]}))' \
-  | curl -s localhost:8080/items -d @-
-curl -s -X DELETE localhost:8080/items/17
+  | curl -s -H "Authorization: Bearer $(cat token)" localhost:8080/items -d @-
+curl -s -H "Authorization: Bearer $(cat token)" -X DELETE localhost:8080/items/17
 
-# 5. Keep the catalog (inserts, deletes, the built graph) across restarts,
-#    and walk the graph on int8 codes.
-cargo run --release -- serve --artifacts artifacts --snapshot catalog.snap --quantization sq8
+# 5. Keep the catalog (inserts, deletes, the built graph) across restarts and
+#    crashes (snapshot plus write-ahead log), and walk the graph on int8 codes.
+cargo run --release -- serve --artifacts artifacts --auth-token-file token \
+  --snapshot catalog.snap --quantization sq8
 ```
 
 A request accepts `user_id` (required), `k` (10), `candidates` (200),
@@ -92,9 +100,27 @@ ids; see [Deletes](#deletes).
 With `--snapshot PATH` the server loads the catalog from `PATH` if it exists
 (skipping the index build) and writes it at start-up, every
 `--snapshot-interval-s` (60) if it changed, on `POST /snapshot`, and on
-shutdown (SIGINT or SIGTERM); see [Snapshots](#snapshots).
+shutdown (SIGINT or SIGTERM); see [Snapshots](#snapshots). Every insert and
+delete is also appended to a write-ahead log (`PATH.wal`, or `--wal`), which
+is replayed on top of the snapshot at start-up and cut back after each
+snapshot; `--wal-fsync always|interval|none` (default `always`, with
+`--wal-fsync-interval-ms`, 10) sets when a record reaches stable storage,
+and `--no-wal` turns it off; see [Write-ahead log](#write-ahead-log).
 `--quantization sq8|pq` (with `--pq-subspaces`) makes the graph walk read
-compressed codes; see [Compressed embeddings](#compressed-embeddings).
+compressed codes; see [Compressed embeddings](#compressed-embeddings);
+merges learn the codes again when inserts drift (`--retrain-ratio`, 2;
+`--retrain-min-items`, 1,000; see [Codebook drift](#codebook-drift)).
+
+`POST /items`, `DELETE /items/{id}` and `POST /snapshot` need
+`Authorization: Bearer <token>`. The token (at least 16 printable bytes) is
+read from the file named by `--auth-token-file` or `RANKD_AUTH_TOKEN_FILE`,
+or from `RANKD_AUTH_TOKEN`; there is deliberately no flag that takes the
+token itself, because other local users can read a command line with `ps`.
+`--auth-reads` requires it on `/recommend`, `/health` and `/metrics` too.
+Without a token the write routes answer 403 (`--insecure-open-writes` opens
+them, for local experiments). A missing, malformed or wrong token gets the
+same `401` with `WWW-Authenticate: Bearer` and the body
+`{"error":"unauthorized"}`; the comparison runs in constant time.
 
 ### MovieLens
 
@@ -123,7 +149,7 @@ crates/hnsw/     rankd-hnsw: the ANN index. No dependencies.
   src/search.rs     greedy descent, beam search, neighbour selection heuristic
   src/repair.rs     post-build repair: in-degree floor, strong connectivity
   src/connectivity.rs per-layer reachability diagnostics
-  src/quant.rs      SQ8 and PQ codebooks, asymmetric code distances
+  src/quant.rs      SQ8 and PQ codebooks, asymmetric code distances, drift measure
   src/compact.rs    removal of deleted nodes, re-linking their neighbourhoods
   src/segments.rs   inserts and deletes: frozen graph + exact delta + tombstones
   src/lib.rs        frozen read-only layout, labels, search API, extend, invariants
@@ -134,10 +160,13 @@ crates/rankd/    serving engine
   src/pipeline.rs   the five stages, request validation, per-stage timing
   src/catalog.rs    live item catalog: lock-free snapshots, inserts, deletes, merges
   src/snapshot.rs   durable catalog snapshots: format, CRC-32, atomic replace
+  src/wal.rs        write-ahead log: framing, torn-tail detection, fsync policies
+  src/auth.rs       bearer-token check, constant-time comparison
   src/server.rs     axum handlers, inline and bounded-pool executors
   src/metrics.rs    lock-free Prometheus histograms
-  src/bin/          loadgen, index-bench, insert-bench, ablation
-  tests/            parity, pipeline and HTTP tests on committed tiny fixtures
+  src/bin/          loadgen, index-bench, insert-bench, wal-bench, ablation
+  tests/            parity, pipeline, HTTP, snapshot and write-ahead log tests
+                    on committed tiny fixtures; kill -9 tests on the binary
 train/           data generation, training, export (PyTorch), ground truth export
 scripts/         bench.sh and bench-storage.sh reproduce the Results section
 ```
@@ -163,7 +192,7 @@ criterion section with:
 
 ```sh
 GEOMETRY=1 scripts/bench.sh   # writes bench-results/; about 15 minutes
-scripts/bench-storage.sh      # quantisation, deletes, snapshots, ablation; about 8 minutes
+scripts/bench-storage.sh      # quantisation, deletes, snapshots, ablation, WAL, drift; about 13 minutes
 cargo bench                   # criterion micro-benchmarks
 ```
 
@@ -178,6 +207,13 @@ index benchmark built before and after these changes
 ([`results/f32-regression.txt`](results/f32-regression.txt)) show no
 measurable change in the f32 search path (12.9 to 14.0 µs p50 at
 ef_search=64 for both).
+
+[Write-ahead log](#write-ahead-log), [Codebook drift](#codebook-drift) and
+the compaction fix in [Deletes](#deletes) come from a third run of the same
+script at commit `fd6895b` (`ONLY="wal drift deletes snapshots"`; parts
+started at load 2.3 to 2.9). On that day the same f32 index search took
+26.8 µs p50 at ef_search=64 instead of 12.9 to 14.0, so its latencies
+are only comparable within a table; recall is unaffected.
 
 ### Model quality
 
@@ -420,7 +456,8 @@ tombstones only (deleted nodes still walked, never returned), after the
 merge that compacts them out, and a fresh build of the survivors. Ground
 truth is exact search over the survivors; one thread; compaction and the
 fresh build use 18 threads
-([`results/deletes.txt`](results/deletes.txt)).
+([`results/deletes.txt`](results/deletes.txt); commit `40936c6`, before
+the compaction fix below, which changes only the compacted rows' recall).
 
 | deleted | index | recall@10, ef 64 | p50 / p99 µs | recall@200, ef 200 | p50 / p99 µs | build time |
 |---:|---|---:|---:|---:|---:|---:|
@@ -441,12 +478,45 @@ Every compacted graph was strongly connected on every layer. Tombstones
 keep recall (the dead nodes are still walked, so a beam effectively covers
 more of the graph) but cost latency in proportion to the share deleted:
 +8% at 10%, +32% at 30%, +68% at 50% against the fresh build. Compaction restores fresh-build
-latency and recall in 0.05 to 0.08 s, 4 to 12 times faster than
-rebuilding, with one exception I cannot explain yet: at 10% deleted,
-compacted recall@10 at ef=64 is 0.9928, half a point below the fresh
-build, while recall@200 and the other fractions match. With the default
-`--merge-threshold` of 1,024, a merge starts long before tombstones cost
-anything measurable.
+latency in 0.05 to 0.08 s, 4 to 12 times faster than rebuilding. With the
+default `--merge-threshold` of 1,024, a merge starts long before tombstones
+cost anything measurable.
+
+**The 10% anomaly was a compaction bug.** In that run, compacted recall@10
+at ef=64 was 0.9928 at 10% deleted against 0.9986 for a fresh build. A
+finer sweep showed it was not a one-off: 0.9955 at 5% and 0.9960 at 15%,
+back to the fresh build's level at 30% and 50%. Compaction re-chose the whole neighbour list of every node that
+linked to a removed node, from its surviving neighbours plus the removed
+neighbours' neighbours, and that re-selection dropped 7 to 13% of the
+links those nodes had to *live* neighbours (links the build had placed,
+many of them reverse edges added when later nodes were inserted). The
+number of nodes touched peaks near 10% deleted (82,713 of 89,979
+survivors; 22,883 at 1%). The missed neighbours were not short of
+in-edges (mean in-degree 27.7, against 26.6 for found ones), so it is
+the walk's routes that suffered, not reachability, and only for narrow
+beams: recall@200 at ef=200 never moved. Keeping every live link and filling only the
+slots of removed neighbours (heuristic seeded with the kept links, then by
+distance) fixes it. I have not established
+why 30% and 50% were unaffected by the old rule, although it dropped a
+similar share of links there. Recall from one run with both rules on the
+same graph ([`results/deletes-relink-diagnosis.txt`](results/deletes-relink-diagnosis.txt))
+and from the fixed build alone
+([`results/deletes-relink.txt`](results/deletes-relink.txt); that run's
+latencies were about twice those above, the machine being slower that day
+even at load below 3, so only its recall is comparable):
+
+| deleted | compacted recall@10 ef=64, old rule | new rule | fixed build, separate run | fresh build | compacted recall@200 ef=200, old / new |
+|---:|---:|---:|---:|---:|---:|
+| 1% | 0.9984 | 0.9988 | 0.9988 | 0.9980 | 0.9973 / 0.9977 |
+| 5% | 0.9955 | 0.9992 | | 0.9990 | 0.9977 / 0.9981 |
+| 10% | 0.9928 | 0.9988 | 0.9988 | 0.9986 | 0.9974 / 0.9980 |
+| 15% | 0.9960 | 0.9975 | | 0.9989 | 0.9974 / 0.9978 |
+| 30% | 0.9984 | 0.9979 | 0.9979 | 0.9985 | 0.9976 / 0.9979 |
+| 50% | 0.9993 | 0.9996 | 0.9996 | 0.9988 | 0.9981 / 0.9982 |
+
+At 15% the new rule is still 0.0014 below a fresh build, and at 30%
+0.0005 below the old rule (10 of 20,000 neighbours), within what I would
+expect from run-to-run variation but not measured as such.
 
 ### Snapshots
 
@@ -466,7 +536,112 @@ one more batch, stops it with SIGTERM, and starts it again from the file
 A restart from a snapshot is 11 times faster than building the index, and
 keeps everything inserted and deleted up to the last snapshot.
 
+### Write-ahead log
 
+`wal-bench`: a fresh engine on the 100,000 trained items, with its snapshot
+and log on the internal SSD, and 1, 4 or 16 threads calling `insert_items`
+in a closed loop for 5 s with 1 or 10 items per call, under each fsync
+policy and without a log. Merges are switched off (threshold and delta limit
+infinite) so that neither merge work nor backpressure is measured; the
+delta therefore grows to a few hundred thousand items during a run, which
+makes the no-log insert itself slower than in the serving configuration
+(its cost grows with the delta's chunk table). In-process, so no HTTP cost
+([`results/wal.txt`](results/wal.txt); load 2.3 before, 4.9 after):
+
+| policy | writers | items/call | calls/s | items/s | p50 µs | p99 µs | flushes in 5 s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| no log | 1 | 1 | 22,075 | 22,075 | 44 | 94 | |
+| no log | 16 | 1 | 20,671 | 20,671 | 50 | 101 | |
+| no log | 1 | 10 | 5,124 | 51,241 | 123 | 558 | |
+| `none` | 1 | 1 | 19,760 | 19,760 | 51 | 99 | 0 |
+| `none` | 1 | 10 | 4,760 | 47,600 | 142 | 629 | 0 |
+| `interval` (10 ms) | 1 | 1 | 16,158 | 16,158 | 56 | 95 | 301 |
+| `interval` (10 ms) | 1 | 10 | 3,853 | 38,529 | 187 | 2,964 | 302 |
+| `always` | 1 | 1 | 325 | 325 | 3,088 | 4,090 | 1,629 |
+| `always` | 4 | 1 | 786 | 786 | 5,960 | 7,528 | 1,617 |
+| `always` | 16 | 1 | 1,143 | 1,143 | 12,050 | 42,140 | 1,584 |
+| `always` | 1 | 10 | 316 | 3,162 | 3,140 | 4,231 | 1,584 |
+| `always` | 16 | 10 | 822 | 8,219 | 23,904 | 40,960 | 1,579 |
+
+What this says:
+
+* **A flush costs about 3 ms here, and it is the whole price of `always`.**
+  One writer gets 325 acknowledged calls/s, one per `F_FULLFSYNC`
+  (1,629 flushes in 5 s). Group commit works but only so far: 16 writers
+  share each flush between them (1,143 calls/s from about 320 flushes/s,
+  3.6 calls per flush), so throughput grows 3.5x while each call waits 4x
+  longer. Batching is the real lever: 10 items per call carry 10x the
+  items at the same call rate (3,162 items/s with one writer, 8,219 with
+  16).
+* **Without a flush per write the log costs 10 to 27% of throughput.** Appending (one
+  `write` of about 300 bytes per item, encoded under the writer lock)
+  takes 51 against 44 µs p50 for single inserts under `none`; `interval`
+  adds the background flushes, which stall writes that land during one
+  (p99 of 10-item calls 3.0 ms, about one flush). p99.9 values (in the raw
+  file) reach hundreds of milliseconds with 16 writers under every policy,
+  the no-log case included, so they come from the growing delta and
+  thread scheduling, not the log.
+* `always` caps a single writer at about 300 acknowledged inserts per
+  second, below the 1,000/s the online-insert section measures; a client
+  that needs more has to batch, or choose `interval` and accept losing up
+  to 10 ms of acknowledged writes on a power loss (a killed process loses
+  nothing under any policy). Real SSDs on Linux with `fdatasync` and no
+  `F_FULLFSYNC` flush much faster; this is a laptop's internal drive.
+
+### Codebook drift
+
+`index-bench --drift 10000`: 10,000 items are inserted into the 100,000-item
+graph built with a quantised walk (SQ8, PQ32, PQ16), with the build-time
+codebook, as a merge does. Each new item mixes a random trained item with a
+random direction in the 8 dimensions where the trained embeddings vary
+least (std 0.062 to 0.071 against a median of 0.097), in proportion `mix`:
+0 is in-distribution (a perturbed copy), 1 lies entirely in those
+dimensions. Queries: the 2,000 user queries, and 2,000 queries near new
+items; recall against exact search over all 110,000 items, one thread
+([`results/drift.txt`](results/drift.txt); load 2.8 before):
+
+| mix | codec | drift ratio | new-item q. recall@10 ef=64: build-time / retrained / f32 walk | recall@200 ef=200: build-time / retrained / f32 | user q. recall@10 ef=64: build-time / retrained / f32 | retrain s (2 threads) |
+|---:|---|---:|---:|---:|---:|---:|
+| 0 | SQ8 | 1.00 | 0.9995 / 0.9995 / 0.9995 | 0.979 / 0.979 / 0.999 | 0.997 / 0.997 / 0.997 | 0.01 |
+| 0 | PQ32 | 1.00 | 0.985 / 0.988 / 0.9995 | 0.824 / 0.825 / 0.999 | 0.970 / 0.972 / 0.997 | 5.4 |
+| 0.25 | SQ8 | 7.69 | 0.998 / 0.998 / 0.998 | 0.978 / 0.978 / 0.997 | 0.945 / 0.946 / 0.946 | 0.00 |
+| 0.25 | PQ32 | 2.28 | 0.976 / 0.986 / 0.998 | 0.824 / 0.825 / 0.997 | 0.927 / 0.934 / 0.946 | 5.4 |
+| 0.25 | PQ16 | 1.58 | 0.757 / 0.773 / 0.998 | 0.582 / 0.581 / 0.997 | 0.584 / 0.614 / 0.946 | 3.5 |
+| 0.5 | SQ8 | 853 | 0.780 / 0.995 / 0.995 | 0.725 / 0.968 / 0.985 | 0.649 / 0.790 / 0.787 | 0.00 |
+| 0.5 | PQ32 | 24.1 | 0.288 / 0.992 / 0.995 | 0.576 / 0.822 / 0.985 | 0.452 / 0.790 / 0.788 | 5.6 |
+| 0.5 | PQ16 | 5.35 | 0.122 / 0.962 / 0.995 | 0.386 / 0.595 / 0.985 | 0.253 / 0.642 / 0.788 | 4.1 |
+| 1 | SQ8 | 3,833 | 0.786 / 0.9985 / 0.999 | 0.611 / 0.991 / 1.000 | 0.327 / 0.572 / 0.569 | 0.01 |
+| 1 | PQ32 | 69.3 | 0.732 / 0.992 / 0.999 | 0.552 / 0.889 / 1.000 | 0.109 / 0.556 / 0.570 | 5.4 |
+| 1 | PQ16 | 11.9 | 0.673 / 0.954 / 0.999 | 0.533 / 0.826 / 1.000 | 0.044 / 0.579 / 0.570 | 3.8 |
+
+(The f32 column is the same graph walked on f32 vectors; PQ16 at mix 0 is
+in the raw file.) What this says:
+
+* **Drift that leaves the codebook's range breaks the walk, and
+  retraining restores it.** At mix 0.5, the build-time codes give
+  recall@10 of 0.78 (SQ8), 0.29 (PQ32) and 0.12 (PQ16) near the new items;
+  after retraining, 0.995, 0.992 and 0.962, against 0.995 on f32 vectors.
+  SQ8 clamps every value outside the trained per-dimension range, so the
+  new items collapse onto the range's edge in exactly the dimensions that
+  tell them apart; PQ maps them to centroids learned from other data.
+* **The error ratio separates the cases.** In-distribution inserts give
+  1.00 to 1.01 for every codec; every case where retraining recovers more
+  than 0.02 of recall has a ratio of 5 or more. The default threshold of 2
+  also catches PQ32 at mix 0.25 (ratio 2.28, +0.010 recall@10 near the new
+  items) and leaves PQ16 at mix 0.25 (1.58, where retraining would buy
+  0.016). SQ8 at mix 0.25 has a ratio of 7.7 but loses nothing:
+  its baseline error is so small that a little clamping multiplies it,
+  and retraining SQ8 costs 10 ms, so retraining there is harmless.
+* **Retraining costs 0.01 s for SQ8 and 3.5 to 5.6 s for PQ** on the two
+  merge threads (k-means on a 32,768-vector sample), which delays that
+  merge's install by as much; queries keep using the previous graph
+  meanwhile.
+* The user-query column drops with drift even on f32 (0.997 to 0.57 at mix
+  1): items in the quiet dimensions enter many users' exact top 10 but sit
+  in a region of the graph the walk from the users' side rarely reaches.
+  That is graph navigability, not the codebook, and retraining cannot fix it.
+
+### Embedding geometry decides ANN recall
 
 Earlier versions of the two-tower model gave recall@10 between 0.2 and 0.4
 at ef_search=64, with the index itself fine: on the same graph, queries built
@@ -720,8 +895,62 @@ the structure (graph invariants, id ranges, feature ranges) and refuses a
 snapshot taken with different artifacts (the manifest's CRC is stored). A
 corrupt snapshot stops start-up rather than silently falling back to the
 artifacts and dropping the inserts. The writer reads an immutable catalog
-version, so serving is not paused. There is no write-ahead log: changes
-since the last snapshot are lost if the process dies (see Known gaps).
+version, so serving is not paused.
+
+**Write-ahead log: one record per change, numbered by the catalog.** Each
+insert batch or delete gets the next sequence number and is appended to the
+log under the catalog's writer lock, before the new catalog version is
+published, so the log's order is the order changes were applied in and a
+change is never visible without its record (unless the write itself fails,
+in which case the change is refused). A record is `length, sequence number,
+CRC-32, payload`, written with one `write` call; the payload carries the
+normalised vectors and features and the ids the insert got, so replay can
+check that it reproduces the same ids. Every snapshot stores the sequence
+number of the last change it contains; start-up loads the snapshot, applies
+the log's records from the next number on (merging whenever the delta fills
+up, since backpressure does not apply), and refuses to start if numbers are
+missing in between, for example because an older snapshot was put back. A
+successful snapshot then cuts the log: back to its header if nothing was
+logged meanwhile, otherwise by copying the later records to a new file that
+replaces it atomically. A crash between the snapshot's rename and the cut
+is harmless, because replay skips records the snapshot already holds.
+
+Torn writes are told apart from corruption by position: a record that runs
+past the end of the file, or fails its checksum with only zero bytes after
+it, is the incomplete last append, and is dropped and cut off before
+anything else is written; a checksum failure with data after it, a
+sequence gap or an undecodable record stops start-up, since skipping it
+would silently lose the changes after it. With `--wal-fsync always`, the
+writer flushes before answering, outside the writer lock, so concurrent
+writers share one flush (group commit). On macOS a flush is
+`fcntl(F_FULLFSYNC)`, which also empties the drive's cache and costs about
+3 ms; that, not the write, sets the price (see
+[Write-ahead log](#write-ahead-log)). If a flush fails, the log refuses all
+further writes until restart: after a failed `fsync` the kernel may have
+dropped the dirty pages, so a retry that succeeds proves nothing.
+
+**Auth: one bearer token, checked in a route layer.** The read and write
+routes are two axum routers, each with a middleware that asks one
+[`Auth`](crates/rankd/src/auth.rs) value whether the request may proceed,
+so a new route cannot be added without picking a side. The comparison
+touches every byte of the configured token whatever the presented one
+holds (its time depends only on the token's length), and every refusal
+has the same body, so neither timing nor responses tell a client how close
+it was. Snapshot failures no longer echo the I/O error to the client.
+
+**Codebook drift: measured by quantisation error, retrained at merge.**
+The index remembers the label below which nodes were in the data its SQ8
+ranges or PQ centroids were learned from. After each merge, the mean
+squared quantisation error `|v - decode(code(v))|^2` of the nodes added
+since is compared with that of the nodes it was learned from (each over
+at most 8,192 evenly spaced nodes, from the stored codes, so the check
+costs a decode per sampled node); once the ratio exceeds `--retrain-ratio`
+(2) with at least `--retrain-min-items` (1,000) new nodes, the merge learns
+the codebook again from every vector in the merged graph, re-encodes them
+all, and installs the result with the merge. Retraining happens on the
+merge thread, off the request path. The error ratio is a proxy: it says
+the codes describe the new items worse, not by how much recall dropped;
+the [measurement](#codebook-drift) below relates the two.
 
 **Memory layout.** The frozen index is four arrays: vectors (row-major f32),
 the base layer at a fixed stride of `1 + 2M` u32 (count then ids, so a
@@ -779,8 +1008,11 @@ across candidates and do not inherit the logging policy's position effect.
   forbidden here that means `pread`, not `mmap`.
 * Index updates: merges copy the whole graph, which is fine at 10^5 items
   and too slow at 10^7, where the graph would be split into segments merged
-  LSM-style. Durability between snapshots needs a write-ahead log of
-  inserts and deletes replayed on start-up.
+  LSM-style, each with its own snapshot, so the write-ahead log could be
+  cut per segment.
+* Auth: TLS in front (the token travels in clear over plain HTTP), tokens
+  from a secret store with rotation, per-client tokens with scopes, and rate
+  limiting of failed attempts.
 * Candidate generation from more than one source (ANN, trending, recently
   engaged), merged before ranking.
 * Model rollout: versioned artifacts, parity and shadow traffic before a
@@ -806,22 +1038,46 @@ across candidates and do not inherit the logging policy's position effect.
   Deleted items keep their ranker features (12 bytes each) and a bit in the
   tombstone set for good; their vectors and graph rows go at the next merge.
 * Snapshots rewrite the whole catalog (about 0.5 KB per item with SQ8
-  codes) and there is no write-ahead log, so inserts and deletes since the
-  last snapshot are lost if the process is killed (a clean SIGINT/SIGTERM
-  writes a final snapshot). The crash-safety argument (temp file, `fsync`,
-  rename, directory `fsync`) is tested by failing writes and leftover temp
-  files, not by pulling power.
+  codes). The crash-safety argument for them (temp file, `fsync`, rename,
+  directory `fsync`) is tested by failing writes and leftover temp files.
+* The write-ahead log is tested by `kill -9` of the real server (no
+  acknowledged insert or delete lost, with concurrent writers and periodic
+  snapshots cutting the log meanwhile), by every truncation offset of a log
+  file and by corruption, but not by pulling power. A killed process loses
+  nothing under any fsync policy, since its records are already in the page
+  cache; only a power loss or kernel crash tells `always` from `interval`
+  or `none`, and that was not tested. Under `interval`, up to one interval
+  of acknowledged changes can be lost that way, under `none` whatever the
+  OS has not written back.
+* A change is visible to readers as soon as it is logged, before the flush
+  that makes it durable (the writer is answered only after the flush). If
+  the flush then fails, the request gets a 500 but the change stays
+  visible until a restart, which may lose it; the log refuses further
+  writes meanwhile.
+* A record whose length field is corrupted so that it points past the end
+  of the file looks exactly like an incomplete last append, and is dropped
+  with everything after it rather than reported. A per-record header
+  checksum would tell the two apart; there is none.
+* The log is replayed in full at start-up, and between snapshots it grows
+  by about 270 bytes per inserted item and 21 per delete; with the default
+  60 s snapshot interval and the measured insert rates it stays small, but
+  nothing bounds it if snapshots keep failing.
+* Auth is one shared token over plain HTTP: no TLS (the token crosses the
+  network in clear unless something in front terminates TLS), no rotation
+  without a restart, no per-client identity or scopes, and no rate limit
+  on failed attempts. The token in `RANKD_AUTH_TOKEN` is visible to the
+  same user through the process environment; the file is the better source.
 * Quantisation keeps the f32 vectors resident (see Design decisions), so it
-  adds memory rather than saving it here. The SQ8 ranges and PQ centroids
-  are learned once at build; later inserts are encoded with them (values
-  outside the range are clamped), and nothing re-trains them as the catalog
-  drifts.
+  adds memory rather than saving it here. Codebooks are retrained only at
+  merges, and only when the quantisation-error ratio crosses a fixed
+  threshold, which was chosen from one synthetic drift pattern (items pulled
+  toward the least-varying dimensions); other kinds of drift may degrade
+  recall at a lower ratio or not at all at a higher one. A PQ retrain takes
+  seconds on the two merge threads and delays that merge's install.
 * PQ, as implemented (plain PQ on the raw vectors, used for graph
   navigation), is not competitive on this data; OPQ rotations or residual
-  coding were not tried. The quantisation and delete numbers come from one
-  run each, with no repeated trials or confidence intervals, and one
-  delete result (compacted recall@10 at 10% deleted, half a point below a
-  fresh build) is unexplained.
+  coding were not tried. The quantisation, drift and delete numbers come
+  from one run each, with no repeated trials or confidence intervals.
 * The ablation scores against the generator's ground truth, which has no
   notion of diversity or novelty, so it can only show what MMR costs, not
   what it buys.
@@ -835,8 +1091,7 @@ across candidates and do not inherit the logging policy's position effect.
   mean item embedding plus their own features until the ranker is retrained.
 * MPS training is not bit-reproducible, so a retrained model will show
   slightly different quality and index numbers.
-* Single process, no authentication (`DELETE /items` and `POST /snapshot`
-  are open to anyone who can reach the port).
+* Single process.
 
 ## Testing
 
@@ -862,7 +1117,23 @@ on every layer; a stale merge cannot be installed), for quantised search
 (exact re-scored distances, filters, exactness of a full beam, round trips),
 for snapshots (every truncation of a sample file and random byte
 corruption are rejected; a write failing half-way and a temp file left by a
-crash leave the previous snapshot loadable) and for MMR, parity against committed PyTorch fixtures
+crash leave the previous snapshot loadable), for the write-ahead log
+(replay restores exactly the changes made after the snapshot under each
+fsync policy; records a snapshot covers are skipped, records after it kept
+when the log is cut; a real log file cut at every byte offset replays
+exactly its complete records and accepts appends afterwards; a corrupt
+record before the end, a log from other artifacts and a log that starts
+after the snapshot ends stop start-up), `kill -9` tests that start the
+`rankd` binary, write over HTTP (sequentially, and from four threads while
+periodic snapshots cut the log), kill it with SIGKILL three times and check
+every acknowledged insert and delete after each restart, auth tests
+(missing, malformed and wrong tokens get identical 401s and change nothing,
+reads can be protected, a server without a token refuses writes with 403,
+the token is not in `ps` output), codebook drift (drifted inserts raise the
+error ratio and are retrained at the next merge, in-distribution ones are
+not, the codebook's age survives a snapshot; retraining restores recall
+on a synthetic set where the build-time codes lose it), compaction keeping
+every live link, and for MMR, parity against committed PyTorch fixtures
 (`train/rankd_train/fixtures.py` regenerates them), and pipeline and HTTP
 tests on a tiny committed model, including inserts, backpressure, merges and
 requests running concurrently with inserts and background merges. There is

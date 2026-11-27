@@ -1,0 +1,81 @@
+== drift
+before: 13:37  up 2 days, 16:25, 2 users, load averages: 2.75 3.06 3.74
+100000 items x 64 dims, 2000 queries (user-tower outputs), metric = cosine
+build: M=16 ef_construction=200 keep_pruned=true repair=true min_in_degree=4 on 18 threads: 0.90 s; layers 4; mean base-layer degree 25.6; unreachable from entry 0; vectors 25.6 MB + graph 14.2 MB
+
+=== walk on Sq8: codes 6.4 MB (64 B/item), codebook 0.5 KB, trained+encoded in 0.01 s; walk working set 206 B/item (graph 142 + codes), resident 462 B/item (f32 256 + graph + codes)
+
+k = 10, single thread, Sq8:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 64           |    0.9986 |      30.8 |      68.0 |      33.2 |        30093 |
+
+k = 200 (serving candidate set), single thread, Sq8:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.9876 |      88.6 |     160.3 |      93.1 |        10736 |
+
+=== walk on Pq { subspaces: 32 }: codes 3.2 MB (32 B/item), codebook 65.5 KB, trained+encoded in 3.68 s; walk working set 174 B/item (graph 142 + codes), resident 430 B/item (f32 256 + graph + codes)
+
+k = 10, single thread, Pq { subspaces: 32 }:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 64           |    0.9737 |      34.5 |      58.8 |      36.5 |        27410 |
+
+k = 200 (serving candidate set), single thread, Pq { subspaces: 32 }:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.8052 |      83.1 |     122.2 |      85.7 |        11667 |
+
+=== walk on Pq { subspaces: 16 }: codes 1.6 MB (16 B/item), codebook 65.5 KB, trained+encoded in 1.94 s; walk working set 158 B/item (graph 142 + codes), resident 414 B/item (f32 256 + graph + codes)
+
+k = 10, single thread, Pq { subspaces: 16 }:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 64           |    0.6414 |      34.0 |      47.2 |      34.5 |        28956 |
+
+k = 200 (serving candidate set), single thread, Pq { subspaces: 16 }:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.5494 |      84.0 |     109.5 |      84.6 |        11822 |
+
+Drift: 10000 inserted items; quiet dimensions [38, 5, 28, 23, 21, 24, 42, 58] (std 0.062 to 0.071; median std 0.097); merges and retraining on 2 threads (the serving default); recall against exact search over all items, one thread.
+| mix | codec | drift ratio | codebook | user q. recall@10 ef=64 | new-item q. recall@10 ef=32 | ef=64 | recall@200 ef=200 | retrain (s) |
+|---:|---|---:|---|---:|---:|---:|---:|---:|
+| 0 | Sq8 | 1.00 | build-time | 0.9968 | 0.9960 | 0.9995 | 0.9793 |  |
+| 0 | Sq8 |  | retrained | 0.9969 | 0.9965 | 0.9995 | 0.9793 | 0.01 |
+| 0 | Sq8 |  | (f32 walk) | 0.9969 | 0.9960 | 0.9995 | 0.9987 |  |
+| 0 | Pq { subspaces: 32 } | 1.00 | build-time | 0.9698 | 0.9397 | 0.9851 | 0.8238 |  |
+| 0 | Pq { subspaces: 32 } |  | retrained | 0.9721 | 0.9401 | 0.9876 | 0.8245 | 5.44 |
+| 0 | Pq { subspaces: 32 } |  | (f32 walk) | 0.9969 | 0.9960 | 0.9995 | 0.9987 |  |
+| 0 | Pq { subspaces: 16 } | 1.01 | build-time | 0.6323 | 0.6466 | 0.7763 | 0.5882 |  |
+| 0 | Pq { subspaces: 16 } |  | retrained | 0.6092 | 0.6404 | 0.7701 | 0.5841 | 3.60 |
+| 0 | Pq { subspaces: 16 } |  | (f32 walk) | 0.9969 | 0.9960 | 0.9995 | 0.9987 |  |
+| 0.25 | Sq8 | 7.69 | build-time | 0.9448 | 0.9931 | 0.9976 | 0.9780 |  |
+| 0.25 | Sq8 |  | retrained | 0.9460 | 0.9938 | 0.9978 | 0.9782 | 0.00 |
+| 0.25 | Sq8 |  | (f32 walk) | 0.9456 | 0.9948 | 0.9978 | 0.9974 |  |
+| 0.25 | Pq { subspaces: 32 } | 2.28 | build-time | 0.9266 | 0.9335 | 0.9762 | 0.8241 |  |
+| 0.25 | Pq { subspaces: 32 } |  | retrained | 0.9341 | 0.9434 | 0.9863 | 0.8254 | 5.44 |
+| 0.25 | Pq { subspaces: 32 } |  | (f32 walk) | 0.9456 | 0.9948 | 0.9978 | 0.9974 |  |
+| 0.25 | Pq { subspaces: 16 } | 1.58 | build-time | 0.5838 | 0.6343 | 0.7569 | 0.5819 |  |
+| 0.25 | Pq { subspaces: 16 } |  | retrained | 0.6136 | 0.6485 | 0.7730 | 0.5811 | 3.45 |
+| 0.25 | Pq { subspaces: 16 } |  | (f32 walk) | 0.9456 | 0.9948 | 0.9978 | 0.9974 |  |
+| 0.5 | Sq8 | 853.47 | build-time | 0.6494 | 0.7165 | 0.7803 | 0.7250 |  |
+| 0.5 | Sq8 |  | retrained | 0.7895 | 0.9904 | 0.9951 | 0.9680 | 0.00 |
+| 0.5 | Sq8 |  | (f32 walk) | 0.7874 | 0.9908 | 0.9951 | 0.9854 |  |
+| 0.5 | Pq { subspaces: 32 } | 24.08 | build-time | 0.4519 | 0.2429 | 0.2879 | 0.5763 |  |
+| 0.5 | Pq { subspaces: 32 } |  | retrained | 0.7899 | 0.9822 | 0.9921 | 0.8219 | 5.60 |
+| 0.5 | Pq { subspaces: 32 } |  | (f32 walk) | 0.7883 | 0.9908 | 0.9953 | 0.9854 |  |
+| 0.5 | Pq { subspaces: 16 } | 5.35 | build-time | 0.2531 | 0.0999 | 0.1220 | 0.3864 |  |
+| 0.5 | Pq { subspaces: 16 } |  | retrained | 0.6424 | 0.9018 | 0.9621 | 0.5951 | 4.08 |
+| 0.5 | Pq { subspaces: 16 } |  | (f32 walk) | 0.7882 | 0.9909 | 0.9953 | 0.9855 |  |
+| 1 | Sq8 | 3832.58 | build-time | 0.3265 | 0.6143 | 0.7858 | 0.6109 |  |
+| 1 | Sq8 |  | retrained | 0.5719 | 0.9945 | 0.9985 | 0.9907 | 0.01 |
+| 1 | Sq8 |  | (f32 walk) | 0.5692 | 0.9960 | 0.9990 | 1.0000 |  |
+| 1 | Pq { subspaces: 32 } | 69.33 | build-time | 0.1093 | 0.5455 | 0.7319 | 0.5522 |  |
+| 1 | Pq { subspaces: 32 } |  | retrained | 0.5556 | 0.9662 | 0.9921 | 0.8892 | 5.39 |
+| 1 | Pq { subspaces: 32 } |  | (f32 walk) | 0.5699 | 0.9960 | 0.9990 | 1.0000 |  |
+| 1 | Pq { subspaces: 16 } | 11.86 | build-time | 0.0441 | 0.4742 | 0.6727 | 0.5329 |  |
+| 1 | Pq { subspaces: 16 } |  | retrained | 0.5788 | 0.8654 | 0.9543 | 0.8256 | 3.80 |
+| 1 | Pq { subspaces: 16 } |  | (f32 walk) | 0.5704 | 0.9965 | 0.9990 | 1.0000 |  |
+after: 13:39  up 2 days, 16:26, 2 users, load averages: 6.20 4.33 4.17
