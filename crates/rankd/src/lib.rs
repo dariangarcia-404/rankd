@@ -24,5 +24,5 @@ pub mod wal;
 pub use catalog::{InsertError, NewItem};
 pub use pipeline::{
     Engine, EngineConfig, EngineError, Recommendation, ReplayReport, Request, Response, Scratch,
-    StageTimings, WalConfig,
+    StageTimings, VectorStorage, WalConfig,
 };

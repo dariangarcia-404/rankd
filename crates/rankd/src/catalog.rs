@@ -160,11 +160,29 @@ impl Catalog {
     /// This catalog with its graph walk switched to `quantization` (see
     /// [`Hnsw::with_quantization`]); the graph is copied if it is shared.
     pub fn with_quantization(self, quantization: Quantization) -> Result<Self, BuildError> {
-        let base = self.index.base();
-        if base.quantization() == quantization {
+        if self.index.base().quantization() == quantization {
             return Ok(self);
         }
-        let graph = Arc::unwrap_or_clone(Arc::clone(base)).with_quantization(quantization)?;
+        self.map_graph(|g| g.with_quantization(quantization))
+    }
+
+    /// This catalog with the graph's f32 vectors moved to a temporary file
+    /// in `dir` (see [`Hnsw::offload_to_dir`]); the graph must be quantised.
+    /// The delta's vectors stay in memory.
+    pub fn with_vectors_offloaded(self, dir: &std::path::Path) -> Result<Self, BuildError> {
+        if self.index.base().is_offloaded() {
+            return Ok(self);
+        }
+        self.map_graph(|g| g.offload_to_dir(dir))
+    }
+
+    /// This catalog with its graph replaced by `f(graph)` (the graph is
+    /// copied if it is shared).
+    fn map_graph(
+        self,
+        f: impl FnOnce(Hnsw) -> Result<Hnsw, BuildError>,
+    ) -> Result<Self, BuildError> {
+        let graph = f(Arc::unwrap_or_clone(Arc::clone(self.index.base())))?;
         let deleted: Vec<u32> = self.index.deleted_ids().collect();
         let index = Segments::from_parts(
             Arc::new(graph),
@@ -347,6 +365,9 @@ pub struct LiveCatalog {
     merge: MergeConfig,
     n_categories: usize,
     wal: OnceLock<Arc<Wal>>,
+    /// With the graph's f32 vectors kept in a file: the directory each
+    /// merged graph's vector file is written to.
+    vector_dir: Option<std::path::PathBuf>,
     pub stats: CatalogStats,
 }
 
@@ -385,8 +406,27 @@ impl LiveCatalog {
             merge,
             n_categories,
             wal: OnceLock::new(),
+            vector_dir: None,
             stats: CatalogStats::default(),
         }
+    }
+
+    /// This catalog with every merged graph's f32 vectors moved to a new
+    /// temporary file in `dir` before it is installed (see
+    /// [`Catalog::with_vectors_offloaded`]); a merge reads the current
+    /// graph's vectors into memory for its duration.
+    #[must_use]
+    pub fn offloading_vectors_to(self, dir: std::path::PathBuf) -> Self {
+        Self {
+            vector_dir: Some(dir),
+            ..self
+        }
+    }
+
+    /// Where merged graphs' vector files go, if the vectors are offloaded.
+    #[must_use]
+    pub fn vector_dir(&self) -> Option<&std::path::Path> {
+        self.vector_dir.as_deref()
     }
 
     /// The write-ahead log, if one is attached.
@@ -712,6 +752,17 @@ impl LiveCatalog {
             self.stats
                 .drift_ratio_milli
                 .store((f64::from(now) * 1e3) as u64, Ordering::Relaxed);
+        }
+        if let Some(dir) = &self.vector_dir {
+            // The merge ran on a resident copy; free it again. The previous
+            // graph's file goes when the last request holding it ends.
+            merged.index = match merged.index.offload_to_dir(dir) {
+                Ok(index) => index,
+                Err(e) => {
+                    self.stats.merge_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            };
         }
         {
             let _w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);

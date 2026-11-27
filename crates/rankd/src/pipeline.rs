@@ -50,6 +50,25 @@ pub struct EngineConfig {
     /// Write-ahead log of inserts and deletes, replayed on top of the
     /// snapshot at load and cut back after every snapshot.
     pub wal: Option<WalConfig>,
+    /// Where the graph's f32 vectors live while serving.
+    pub vectors: VectorStorage,
+}
+
+/// Where the item index keeps its f32 vectors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum VectorStorage {
+    /// In memory, beside the graph (and the codes, with quantisation).
+    #[default]
+    Memory,
+    /// In a temporary file in `dir`, unlinked as soon as it is open (see
+    /// [`rankd_hnsw::VectorFile::create_temporary`]); only the graph and
+    /// the codes stay in memory. Needs quantisation: the graph walk runs on
+    /// the codes and the whole beam is re-scored with rows read from the
+    /// file, so results are the same as with the vectors in memory. MMR
+    /// reads the re-rank pool's rows from the file; merges read every
+    /// vector into memory for their duration and write a new file;
+    /// snapshots stream the rows from the file.
+    OnDisk { dir: PathBuf },
 }
 
 /// Where the write-ahead log lives and when it is flushed.
@@ -87,6 +106,7 @@ impl Default for EngineConfig {
             merge: MergeConfig::default(),
             snapshot: None,
             wal: None,
+            vectors: VectorStorage::Memory,
         }
     }
 }
@@ -114,6 +134,10 @@ pub enum EngineError {
     InvalidRequest(String),
     #[error("ranker: {0}")]
     Rank(#[from] RankError),
+    #[error("invalid configuration: {0}")]
+    Config(String),
+    #[error("reading the vector file: {0}")]
+    VectorFile(std::io::Error),
 }
 
 fn default_k() -> usize {
@@ -233,6 +257,9 @@ pub struct Scratch {
     ranker: RankerScratch,
     relevance: Vec<f32>,
     picked: Vec<usize>,
+    /// The re-rank pool's vectors, when they have to be read from a file.
+    pool_vectors: Vec<f32>,
+    row_bytes: Vec<u8>,
 }
 
 /// Everything needed to serve requests; share it with `Arc<Engine>`. The
@@ -332,6 +359,21 @@ impl Engine {
                 source,
             }
         })?);
+        if let VectorStorage::OnDisk { dir } = &config.vectors {
+            if config.hnsw.quantization == rankd_hnsw::Quantization::None {
+                return Err(EngineError::Config(
+                    "keeping the vectors on disk needs a quantised graph walk \
+                     (sq8, pq or opq): the walk runs on the codes"
+                        .into(),
+                ));
+            }
+            if !dir.is_dir() {
+                return Err(EngineError::Config(format!(
+                    "the vector directory {} does not exist",
+                    dir.display()
+                )));
+            }
+        }
         let user_tower = UserTower::load(dir, &manifest)?;
         let ranker = Ranker::load(dir, &manifest)?;
         let features = FeatureStore::load(dir, &manifest)?;
@@ -382,12 +424,22 @@ impl Engine {
                 // unchanged, so the next start skips the build.
                 (Catalog::new(index), index_build_time, None)
             };
-        let catalog = Arc::new(LiveCatalog::with_catalog(
+        let (catalog, vector_dir) = match &config.vectors {
+            VectorStorage::Memory => (catalog, None),
+            VectorStorage::OnDisk { dir } => {
+                (catalog.with_vectors_offloaded(dir)?, Some(dir.clone()))
+            }
+        };
+        let mut live = LiveCatalog::with_catalog(
             catalog,
             config.hnsw.clone(),
             config.merge.clone(),
             manifest.n_categories,
-        ));
+        );
+        if let Some(dir) = vector_dir {
+            live = live.offloading_vectors_to(dir);
+        }
+        let catalog = Arc::new(live);
         let replay = match &config.wal {
             Some(w) => Some(replay_wal(&catalog, w, manifest_crc, dim)?),
             None => None,
@@ -674,13 +726,34 @@ impl Engine {
         };
         let index = items.index();
         let item_ids = &s.item_ids;
-        mmr(
-            &scaled,
-            |p| index.vector(item_ids[pool[p]]),
-            req.k,
-            1.0 - req.diversity,
-            &mut s.picked,
-        );
+        let lambda = 1.0 - req.diversity;
+        if index.base().is_offloaded() && lambda < 1.0 {
+            // The pool's rows come from the vector file (the delta's from
+            // memory); read each once.
+            let dim = index.dim();
+            s.pool_vectors.resize(pool.len() * dim, 0.0);
+            for (p, row) in pool.iter().zip(s.pool_vectors.chunks_exact_mut(dim)) {
+                index
+                    .read_vector(item_ids[*p], &mut s.row_bytes, row)
+                    .map_err(EngineError::VectorFile)?;
+            }
+            let rows = &s.pool_vectors;
+            mmr(
+                &scaled,
+                |p| &rows[p * dim..(p + 1) * dim],
+                req.k,
+                lambda,
+                &mut s.picked,
+            );
+        } else {
+            mmr(
+                &scaled,
+                |p| index.vector(item_ids[pool[p]]),
+                req.k,
+                lambda,
+                &mut s.picked,
+            );
+        }
         let items = s
             .picked
             .iter()

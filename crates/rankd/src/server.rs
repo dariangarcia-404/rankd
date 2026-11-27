@@ -517,6 +517,15 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             "unmerged_items": items.index().delta_len(),
             "pending_deletes": items.index().pending_deletes(),
             "merging": e.catalog().merging(),
+            "vectors": match graph.vector_file() {
+                None => json!({"storage": "memory"}),
+                Some(f) => json!({
+                    "storage": "on-disk",
+                    "file_bytes": f.data_bytes(),
+                    "reads": f.reads.load(Ordering::Relaxed),
+                    "read_errors": f.read_errors.load(Ordering::Relaxed),
+                }),
+            },
         },
         "wal": e.wal().map(|w| json!({
             "fsync": format!("{:?}", w.policy()),
@@ -633,6 +642,23 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             load(&stats.replayed),
         ),
     ];
+    if let Some(f) = items.index().base().vector_file() {
+        // Counted per vector file; a merge starts a new one.
+        extra.extend([
+            (
+                "rankd_vector_file_reads",
+                "gauge",
+                "Rows read from the current graph's vector file (re-scores and MMR).",
+                f.reads.load(Ordering::Relaxed),
+            ),
+            (
+                "rankd_vector_file_read_errors",
+                "gauge",
+                "Failed reads from the current graph's vector file.",
+                f.read_errors.load(Ordering::Relaxed),
+            ),
+        ]);
+    }
     if let Auth::Token { tokens, .. } = &state.auth {
         extra.extend([
             (

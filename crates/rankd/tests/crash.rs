@@ -521,3 +521,80 @@ fn a_failing_test_does_not_leak_its_server() {
     assert!(!alive.success(), "server {pid} still running");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// With the f32 vectors in a file (`--vectors on-disk`), merges run during
+/// the writes, and a kill -9 still loses nothing; the restart rebuilds the
+/// vector file from the snapshot.
+#[test]
+fn kill9_with_vectors_on_disk() {
+    let dir = temp_dir("crash-ondisk");
+    let vdir = dir.join("vectors");
+    std::fs::create_dir_all(&vdir).unwrap();
+    let vdir_arg = vdir.to_str().unwrap();
+    let args = [
+        "--snapshot-interval-s",
+        "0",
+        "--quantization",
+        "sq8",
+        "--vectors",
+        "on-disk",
+        "--vector-dir",
+        vdir_arg,
+        "--merge-threshold",
+        "16",
+    ];
+    let server = Server::start(&dir, &args);
+    let h = health(server.addr);
+    assert_eq!(h["index"]["vectors"]["storage"], "on-disk", "{h}");
+    let mut acked = Acked::default();
+    for batch in 0..12 {
+        let (status, body) = http(server.addr, "POST", "/items", &insert_body(5, batch)).unwrap();
+        assert_eq!(status, 200, "{body}");
+        acked.inserted.extend(ids(&body));
+        let id = batch * 11;
+        let (status, _) = http(server.addr, "DELETE", &format!("/items/{id}"), "").unwrap();
+        assert_eq!(status, 200);
+        acked.deleted.push(id);
+    }
+    let (status, body) = http(server.addr, "GET", "/recommend?user_id=3&k=5", "").unwrap();
+    assert_eq!(status, 200, "{body}");
+    server.kill9();
+    let server = Server::start(&dir, &args);
+    let h = health(server.addr);
+    assert_eq!(h["inserted_items"], 60);
+    assert_eq!(h["index"]["vectors"]["storage"], "on-disk");
+    acked.verify(server.addr);
+    let (status, _) = http(server.addr, "POST", "/snapshot", "").unwrap();
+    assert_eq!(status, 200);
+    server.kill9();
+    // Only the snapshot and the log remain; vector files are unlinked.
+    assert_eq!(std::fs::read_dir(&vdir).unwrap().count(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--vectors on-disk` without codes to walk on is refused at start-up
+/// with a message naming the missing flag.
+#[test]
+fn vectors_on_disk_without_quantization_is_refused() {
+    let out = Command::new(env!("CARGO_BIN_EXE_rankd"))
+        .args(["serve", "--artifacts"])
+        .arg(fixture())
+        .args(["--addr", "127.0.0.1:0", "--vectors", "on-disk"])
+        .env_remove("RANKD_AUTH_TOKEN")
+        .env_remove("RANKD_AUTH_TOKEN_FILE")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--quantization"), "{err}");
+    let out = Command::new(env!("CARGO_BIN_EXE_rankd"))
+        .args(["serve", "--artifacts"])
+        .arg(fixture())
+        .args(["--addr", "127.0.0.1:0", "--vector-dir", "/nonexistent"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--vectors on-disk"));
+}

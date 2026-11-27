@@ -11,7 +11,7 @@ use rankd::auth::{Auth, FailureLimiter, LimiterConfig, Reload, Token, TokenSet};
 use rankd::catalog::MergeConfig;
 use rankd::server::{AppState, ComputePool, Executor};
 use rankd::wal::FsyncPolicy;
-use rankd::{Engine, EngineConfig, Request, Scratch, WalConfig};
+use rankd::{Engine, EngineConfig, Request, Scratch, VectorStorage, WalConfig};
 use rankd_hnsw::{HnswParams, Metric, Quantization, dot};
 
 #[derive(Parser)]
@@ -103,6 +103,22 @@ struct EngineArgs {
     /// ... and at least this many items were inserted since.
     #[arg(long, default_value_t = MergeConfig::default().retrain_min_items)]
     retrain_min_items: usize,
+    /// Where the graph's f32 vectors live: in memory, or in a file (needs
+    /// --quantization; the walk runs on the codes and the beam is re-scored
+    /// with rows read from the file, so only graph and codes stay in RAM).
+    #[arg(long, value_enum, default_value = "memory")]
+    vectors: VectorsKind,
+    /// With `--vectors on-disk`: directory for the vector file (a
+    /// temporary file, unlinked once open). Default: the snapshot's
+    /// directory, else the system temporary directory.
+    #[arg(long)]
+    vector_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum VectorsKind {
+    Memory,
+    OnDisk,
 }
 
 #[derive(Args, Clone)]
@@ -163,7 +179,36 @@ impl EngineArgs {
         self.load_with_wal(None)
     }
 
+    fn vector_storage(&self) -> Result<VectorStorage> {
+        match self.vectors {
+            VectorsKind::Memory => {
+                anyhow::ensure!(
+                    self.vector_dir.is_none(),
+                    "--vector-dir needs --vectors on-disk"
+                );
+                Ok(VectorStorage::Memory)
+            }
+            VectorsKind::OnDisk => {
+                anyhow::ensure!(
+                    !matches!(self.quantization, QuantKind::None),
+                    "--vectors on-disk needs --quantization sq8, pq or opq: the graph walk runs \
+                     on the codes and only the beam is re-scored from the file"
+                );
+                let dir = match (&self.vector_dir, &self.snapshot) {
+                    (Some(d), _) => d.clone(),
+                    (None, Some(snap)) => match snap.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
+                        _ => PathBuf::from("."),
+                    },
+                    (None, None) => std::env::temp_dir(),
+                };
+                Ok(VectorStorage::OnDisk { dir })
+            }
+        }
+    }
+
     fn load_with_wal(&self, wal: Option<WalConfig>) -> Result<Engine> {
+        let vectors = self.vector_storage()?;
         let config = EngineConfig {
             hnsw: HnswParams {
                 m: self.m,
@@ -193,6 +238,7 @@ impl EngineArgs {
                 retrain_min_items: self.retrain_min_items,
             },
             wal,
+            vectors,
         };
         let start = Instant::now();
         let engine = Engine::load(&self.artifacts, config)
@@ -205,6 +251,7 @@ impl EngineArgs {
             load_s = start.elapsed().as_secs_f64(),
             index_levels = stats.max_level + 1,
             index_mb = (stats.vector_bytes + stats.graph_bytes + stats.code_bytes) as f64 / 1e6,
+            vector_file_mb = stats.offloaded_vector_bytes as f64 / 1e6,
             quantization = ?engine.items().index().base().quantization(),
             ranker_mb = engine.ranker().parameter_bytes() as f64 / 1e6,
             "engine ready"
@@ -562,11 +609,17 @@ fn diversity(engine: &EngineArgs, users: u32, k: usize) -> Result<()> {
             p += resp.items.iter().map(|r| f64::from(r.score)).sum::<f64>() / items.len() as f64;
             let mut pairs = 0.0f64;
             let mut total = 0.0;
-            for (a, &i) in items.iter().enumerate() {
-                for &j in &items[a + 1..] {
-                    let index = engine.items();
-                    let index = index.index();
-                    total += f64::from(dot(index.vector(i), index.vector(j)));
+            let catalog = engine.items();
+            let dim = catalog.index().dim();
+            let mut rows = vec![0.0f32; items.len() * dim];
+            let mut bytes = Vec::new();
+            for (&i, row) in items.iter().zip(rows.chunks_exact_mut(dim)) {
+                catalog.index().read_vector(i, &mut bytes, row)?;
+            }
+            for a in 0..items.len() {
+                for b in a + 1..items.len() {
+                    let row = |x: usize| &rows[x * dim..(x + 1) * dim];
+                    total += f64::from(dot(row(a), row(b)));
                     pairs += 1.0;
                 }
             }
