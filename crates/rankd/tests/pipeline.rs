@@ -185,7 +185,11 @@ fn rejects_bad_requests() {
 fn quantized_retrieval_with_a_full_beam_matches_f32() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
     let reference = engine();
-    for q in [Quantization::Sq8, Quantization::Pq { subspaces: 16 }] {
+    for q in [
+        Quantization::Sq8,
+        Quantization::Pq { subspaces: 16 },
+        Quantization::Opq { subspaces: 16 },
+    ] {
         let mut config = EngineConfig::default();
         config.hnsw.quantization = q;
         let e = Engine::load(&dir, config).unwrap();

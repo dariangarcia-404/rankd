@@ -70,8 +70,8 @@ struct Cli {
     /// a beam as wide as the index, then exit.
     #[arg(long)]
     diagnose: bool,
-    /// Graph-walk vector formats to compare on the same graph: f32, sq8, or
-    /// pq<bytes> (e.g. pq16).
+    /// Graph-walk vector formats to compare on the same graph: f32, sq8,
+    /// pq<bytes> (e.g. pq16) or opq<bytes> (PQ after a learned rotation).
     #[arg(long, value_delimiter = ',', default_value = "f32")]
     quantization: Vec<String>,
     /// Delete this share of the items (chosen pseudo-randomly) and compare
@@ -141,11 +141,18 @@ fn parse_quantization(s: &str) -> Result<Quantization> {
         "f32" | "none" => Quantization::None,
         "sq8" => Quantization::Sq8,
         _ => {
-            let n = s
-                .strip_prefix("pq")
+            let (opq, rest) = match s.strip_prefix("opq") {
+                Some(rest) => (true, Some(rest)),
+                None => (false, s.strip_prefix("pq")),
+            };
+            let n = rest
                 .and_then(|n| n.parse().ok())
                 .with_context(|| format!("unknown quantization {s:?}"))?;
-            Quantization::Pq { subspaces: n }
+            if opq {
+                Quantization::Opq { subspaces: n }
+            } else {
+                Quantization::Pq { subspaces: n }
+            }
         }
     })
 }
@@ -963,6 +970,7 @@ mod memory {
             Quantization::None => "f32".into(),
             Quantization::Sq8 => "sq8".into(),
             Quantization::Pq { subspaces } => format!("pq{subspaces}"),
+            Quantization::Opq { subspaces } => format!("opq{subspaces}"),
         }
     }
 

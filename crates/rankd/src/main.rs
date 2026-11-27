@@ -176,6 +176,9 @@ impl EngineArgs {
                     QuantKind::Pq => Quantization::Pq {
                         subspaces: self.pq_subspaces,
                     },
+                    QuantKind::Opq => Quantization::Opq {
+                        subspaces: self.pq_subspaces,
+                    },
                 },
                 ..HnswParams::default()
             },
@@ -225,6 +228,8 @@ enum QuantKind {
     None,
     Sq8,
     Pq,
+    /// PQ after a learned rotation (OPQ).
+    Opq,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

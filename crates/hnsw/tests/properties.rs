@@ -29,13 +29,14 @@ fn params(m: usize, ef_construction: usize, metric: Metric, threads: usize) -> H
     }
 }
 
-/// SQ8, or PQ with one or two dimensions per subspace.
+/// SQ8, or PQ or OPQ with one or two dimensions per subspace.
 fn quantization(dim: usize) -> impl Strategy<Value = Quantization> {
     let pq = if dim.is_multiple_of(2) { dim / 2 } else { dim };
     prop_oneof![
         Just(Quantization::Sq8),
         Just(Quantization::Pq { subspaces: pq }),
         Just(Quantization::Pq { subspaces: dim }),
+        Just(Quantization::Opq { subspaces: pq }),
     ]
 }
 

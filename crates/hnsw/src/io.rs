@@ -11,7 +11,9 @@
 //! labels follow). Version 3 adds, after the codes, the `u32` label below
 //! which nodes were in the data the codebook was learned from (version 2
 //! files are read as if every node was). Version 1 files (no quantiser,
-//! identity labels) are still read.
+//! identity labels) are still read. Quantiser kind 3 is OPQ: like PQ, with
+//! the `dim x dim` f32 rotation between the subspace count and the
+//! centroids.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -144,17 +146,27 @@ fn read_quantizer<R: Read>(
                 step: step.into_boxed_slice(),
             }
         }
-        2 => {
+        kind @ (2 | 3) => {
             let subspaces = read_u64(r)?;
             if subspaces == 0 || !dim.is_multiple_of(subspaces) {
                 return Err(LoadError::Corrupt("invalid PQ subspace count".into()));
             }
             let sub_dim = dim / subspaces;
+            let rotation = if kind == 3 {
+                let rot = read_words(r, dim * dim, f32::from_le_bytes)?;
+                if !rot.iter().all(|x| x.is_finite()) {
+                    return Err(LoadError::Corrupt("invalid OPQ rotation".into()));
+                }
+                Some(rot.into_boxed_slice())
+            } else {
+                None
+            };
             let centroids = read_words(r, subspaces * PQ_CENTROIDS * sub_dim, f32::from_le_bytes)?;
             Codebook::Pq {
                 subspaces,
                 sub_dim,
                 centroids: centroids.into_boxed_slice(),
+                rotation,
             }
         }
         other => return Err(LoadError::Corrupt(format!("unknown quantiser {other}"))),
@@ -210,10 +222,16 @@ impl Hnsw {
                     Codebook::Pq {
                         subspaces,
                         centroids,
+                        rotation,
                         ..
                     } => {
-                        w.write_all(&2u32.to_le_bytes())?;
+                        // Kind 3 (OPQ) adds the rotation before the centroids.
+                        let kind: u32 = if rotation.is_some() { 3 } else { 2 };
+                        w.write_all(&kind.to_le_bytes())?;
                         w.write_all(&(*subspaces as u64).to_le_bytes())?;
+                        if let Some(r) = rotation {
+                            put_f32s(w, r)?;
+                        }
                         put_f32s(w, centroids)?;
                     }
                 }
@@ -370,7 +388,11 @@ mod tests {
     #[test]
     fn quantized_round_trip_and_truncation() {
         use crate::Quantization;
-        for q in [Quantization::Sq8, Quantization::Pq { subspaces: 3 }] {
+        for q in [
+            Quantization::Sq8,
+            Quantization::Pq { subspaces: 3 },
+            Quantization::Opq { subspaces: 3 },
+        ] {
             let idx = sample().with_quantization(q).unwrap();
             let mut buf = Vec::new();
             idx.write_to(&mut buf).unwrap();

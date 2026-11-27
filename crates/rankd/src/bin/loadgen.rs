@@ -82,7 +82,8 @@ struct InprocArgs {
     ef_construction: usize,
     #[arg(long, default_value_t = 128)]
     default_ef_search: usize,
-    /// Graph-walk vectors: none (f32), sq8, or pq<bytes> such as pq16.
+    /// Graph-walk vectors: none (f32), sq8, pq<bytes> such as pq16, or
+    /// opq<bytes>.
     #[arg(long, default_value = "none")]
     quantization: String,
     #[command(flatten)]
@@ -93,6 +94,12 @@ fn parse_quantization(s: &str) -> Result<Quantization> {
     Ok(match s {
         "none" | "f32" => Quantization::None,
         "sq8" => Quantization::Sq8,
+        _ if s.starts_with("opq") => Quantization::Opq {
+            subspaces: s
+                .strip_prefix("opq")
+                .and_then(|n| n.parse().ok())
+                .with_context(|| format!("unknown quantization {s:?}"))?,
+        },
         _ => Quantization::Pq {
             subspaces: s
                 .strip_prefix("pq")

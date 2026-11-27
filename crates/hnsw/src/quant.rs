@@ -22,6 +22,13 @@
 //!   `subspaces` bytes. Distances use asymmetric lookup tables: one table of
 //!   256 partial distances per subspace is computed per query, and a node's
 //!   distance is the sum of `subspaces` table lookups.
+//! * **OPQ**: PQ after a learned orthogonal rotation `R` (Ge et al., 2013,
+//!   the non-parametric variant): alternately train PQ on `R x` and set `R`
+//!   to the rotation that best maps the vectors onto their reconstructions
+//!   (orthogonal Procrustes, solved as the polar factor of `sum y x^T` by
+//!   Newton-Schulz iteration). Since `R` is orthogonal, inner products and
+//!   L2 distances are unchanged by it, so a query is rotated once and then
+//!   scored with ordinary PQ tables.
 
 use std::sync::Arc;
 
@@ -40,6 +47,8 @@ pub enum Quantization {
     Sq8,
     /// `subspaces` bytes per vector; `dim` must be a multiple of `subspaces`.
     Pq { subspaces: usize },
+    /// PQ after a learned rotation; same code size as `Pq`.
+    Opq { subspaces: usize },
 }
 
 impl Quantization {
@@ -49,7 +58,7 @@ impl Quantization {
         match self {
             Self::None => 0,
             Self::Sq8 => dim,
-            Self::Pq { subspaces } => subspaces,
+            Self::Pq { subspaces } | Self::Opq { subspaces } => subspaces,
         }
     }
 }
@@ -59,6 +68,8 @@ pub(crate) const PQ_CENTROIDS: usize = 256;
 /// Most vectors k-means sees per subspace.
 const PQ_TRAIN_SAMPLE: usize = 32_768;
 const PQ_ITERATIONS: usize = 20;
+/// Alternations of PQ training and rotation update for OPQ.
+const OPQ_ROUNDS: usize = 8;
 
 /// Parameters learned from the data at build time.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,7 +83,16 @@ pub(crate) enum Codebook {
         sub_dim: usize,
         /// `[subspace][centroid][sub_dim]`, row-major.
         centroids: Box<[f32]>,
+        /// OPQ: `dim x dim` orthogonal matrix, row-major; vectors are
+        /// encoded and queries scored as `R x`.
+        rotation: Option<Box<[f32]>>,
     },
+}
+
+/// `R x` for a row-major `dim x dim` matrix.
+pub(crate) fn rotate(r: &[f32], x: &[f32], out: &mut Vec<f32>) {
+    out.clear();
+    out.extend(r.chunks_exact(x.len()).map(|row| dot(row, x)));
 }
 
 /// The codebook plus one code per vector.
@@ -124,14 +144,92 @@ impl Codebook {
         match kind {
             Quantization::None => Ok(None),
             Quantization::Sq8 => Ok(Some(Self::train_sq8(data, dim))),
-            Quantization::Pq { subspaces } => {
+            Quantization::Pq { subspaces } | Quantization::Opq { subspaces } => {
                 if subspaces == 0 || !dim.is_multiple_of(subspaces) {
                     return Err(BuildError::InvalidParam(
                         "PQ subspaces must be positive and divide the dimension",
                     ));
                 }
+                if matches!(kind, Quantization::Opq { .. }) {
+                    return Ok(Some(Self::train_opq(data, dim, subspaces, seed, threads)));
+                }
                 Ok(Some(Self::train_pq(data, dim, subspaces, seed, threads)))
             }
+        }
+    }
+
+    /// OPQ: alternate PQ training on the rotated sample and the Procrustes
+    /// update of the rotation, starting from the identity.
+    fn train_opq(data: &[f32], dim: usize, subspaces: usize, seed: u64, threads: usize) -> Self {
+        let n = data.len() / dim;
+        let mut rng = SplitMix64::new(seed ^ 0x4F50_515F_524F_5441);
+        let sample: Vec<f32> = if n <= PQ_TRAIN_SAMPLE {
+            data.to_vec()
+        } else {
+            (0..PQ_TRAIN_SAMPLE)
+                .flat_map(|_| {
+                    let i = (rng.next_u64() % n as u64) as usize;
+                    data[i * dim..(i + 1) * dim].iter().copied()
+                })
+                .collect()
+        };
+        let mut r: Vec<f32> = (0..dim * dim)
+            .map(|i| if i / dim == i % dim { 1.0 } else { 0.0 })
+            .collect();
+        let mut rotated = vec![0.0f32; sample.len()];
+        let mut buf = Vec::with_capacity(dim);
+        let rotate_all = |r: &[f32], rotated: &mut [f32], buf: &mut Vec<f32>| {
+            for (x, out) in sample.chunks_exact(dim).zip(rotated.chunks_exact_mut(dim)) {
+                rotate(r, x, buf);
+                out.copy_from_slice(buf);
+            }
+        };
+        for round in 0..OPQ_ROUNDS {
+            rotate_all(&r, &mut rotated, &mut buf);
+            let pq = Self::train_pq(
+                &rotated,
+                dim,
+                subspaces,
+                seed.wrapping_add(round as u64),
+                threads,
+            );
+            // M = sum_i y_i x_i^T, with y_i the reconstruction of R x_i.
+            let mut m = vec![0.0f64; dim * dim];
+            let mut code = vec![0u8; subspaces];
+            let mut y = Vec::with_capacity(dim);
+            for (x, xr) in sample.chunks_exact(dim).zip(rotated.chunks_exact(dim)) {
+                pq.encode(xr, &mut code);
+                pq.decode(&code, &mut y);
+                for (row, &yi) in m.chunks_exact_mut(dim).zip(&y) {
+                    for (mij, &xj) in row.iter_mut().zip(x) {
+                        *mij += f64::from(yi) * f64::from(xj);
+                    }
+                }
+            }
+            if let Some(next) = polar(&m, dim) {
+                r = next.iter().map(|&v| v as f32).collect();
+            } else {
+                break;
+            }
+        }
+        rotate_all(&r, &mut rotated, &mut buf);
+        let Self::Pq {
+            sub_dim, centroids, ..
+        } = Self::train_pq(
+            &rotated,
+            dim,
+            subspaces,
+            seed.wrapping_add(OPQ_ROUNDS as u64),
+            threads,
+        )
+        else {
+            unreachable!("train_pq returns PQ")
+        };
+        Self::Pq {
+            subspaces,
+            sub_dim,
+            centroids,
+            rotation: Some(r.into_boxed_slice()),
         }
     }
 
@@ -203,13 +301,21 @@ impl Codebook {
             subspaces,
             sub_dim,
             centroids: centroids.into_boxed_slice(),
+            rotation: None,
         }
     }
 
     pub fn kind(&self) -> Quantization {
         match self {
             Self::Sq8 { .. } => Quantization::Sq8,
-            Self::Pq { subspaces, .. } => Quantization::Pq {
+            Self::Pq {
+                subspaces,
+                rotation: None,
+                ..
+            } => Quantization::Pq {
+                subspaces: *subspaces,
+            },
+            Self::Pq { subspaces, .. } => Quantization::Opq {
                 subspaces: *subspaces,
             },
         }
@@ -227,7 +333,11 @@ impl Codebook {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Sq8 { lo, step } => 4 * (lo.len() + step.len()),
-            Self::Pq { centroids, .. } => 4 * centroids.len(),
+            Self::Pq {
+                centroids,
+                rotation,
+                ..
+            } => 4 * (centroids.len() + rotation.as_ref().map_or(0, |r| r.len())),
         }
     }
 
@@ -240,8 +350,19 @@ impl Codebook {
                 }
             }
             Self::Pq {
-                sub_dim, centroids, ..
+                sub_dim,
+                centroids,
+                rotation,
+                ..
             } => {
+                let mut buf = Vec::new();
+                let v = match rotation {
+                    Some(r) => {
+                        rotate(r, v, &mut buf);
+                        &buf[..]
+                    }
+                    None => v,
+                };
                 for ((o, x), cents) in out
                     .iter_mut()
                     .zip(v.chunks_exact(*sub_dim))
@@ -278,21 +399,34 @@ impl Codebook {
                 })
                 .sum(),
             Self::Pq {
-                sub_dim, centroids, ..
-            } => v
-                .chunks_exact(*sub_dim)
-                .zip(code)
-                .enumerate()
-                .map(|(s, (x, &c))| {
-                    let start = (s * PQ_CENTROIDS + c as usize) * sub_dim;
-                    l2_squared(x, &centroids[start..start + sub_dim])
-                })
-                .sum(),
+                sub_dim,
+                centroids,
+                rotation,
+                ..
+            } => {
+                // `R` is orthogonal: |v - R^T y| = |R v - y|.
+                let mut buf = Vec::new();
+                let v = match rotation {
+                    Some(r) => {
+                        rotate(r, v, &mut buf);
+                        &buf[..]
+                    }
+                    None => v,
+                };
+                v.chunks_exact(*sub_dim)
+                    .zip(code)
+                    .enumerate()
+                    .map(|(s, (x, &c))| {
+                        let start = (s * PQ_CENTROIDS + c as usize) * sub_dim;
+                        l2_squared(x, &centroids[start..start + sub_dim])
+                    })
+                    .sum()
+            }
         }
     }
 
-    /// The approximate vector a code stands for.
-    #[cfg(test)]
+    /// The approximate vector a code stands for (for OPQ, in the rotated
+    /// space: `R` times it).
     pub fn decode(&self, code: &[u8], out: &mut Vec<f32>) {
         out.clear();
         match self {
@@ -337,10 +471,21 @@ impl Codebook {
             }
             (
                 Self::Pq {
-                    sub_dim, centroids, ..
+                    sub_dim,
+                    centroids,
+                    rotation,
+                    ..
                 },
                 metric,
             ) => {
+                let mut rotated = Vec::new();
+                let query = match rotation {
+                    Some(r) => {
+                        rotate(r, query, &mut rotated);
+                        &rotated[..]
+                    }
+                    None => query,
+                };
                 for (q, cents) in query
                     .chunks_exact(*sub_dim)
                     .zip(centroids.chunks_exact(PQ_CENTROIDS * sub_dim))
@@ -430,6 +575,61 @@ fn kmeans(points: &[f32], d: usize, out: &mut [f32], seed: u64) {
             break;
         }
     }
+}
+
+/// The orthogonal polar factor `U V^T` of `m` (`dim x dim`, row-major,
+/// `m = U S V^T`), by Newton-Schulz iteration `A <- A (3I - A^T A) / 2`
+/// from `m / |m|_F` (singular values in (0, 1], so it converges). A small
+/// ridge keeps a rank-deficient `m` invertible. `None` if it does not
+/// converge to an orthogonal matrix.
+fn polar(m: &[f64], dim: usize) -> Option<Vec<f64>> {
+    let mut a = m.to_vec();
+    let trace: f64 = (0..dim).map(|i| a[i * dim + i].abs()).sum();
+    let ridge = 1e-6 * trace.max(1e-12) / dim as f64;
+    for i in 0..dim {
+        a[i * dim + i] += ridge;
+    }
+    let norm = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm == 0.0 {
+        return None;
+    }
+    for x in &mut a {
+        *x /= norm;
+    }
+    let mut ata = vec![0.0f64; dim * dim];
+    let mut next = vec![0.0f64; dim * dim];
+    for _ in 0..500 {
+        // ata = A^T A
+        for i in 0..dim {
+            for j in 0..dim {
+                ata[i * dim + j] = (0..dim).map(|k| a[k * dim + i] * a[k * dim + j]).sum();
+            }
+        }
+        let err: f64 = (0..dim * dim)
+            .map(|ij| {
+                let e = ata[ij] - if ij / dim == ij % dim { 1.0 } else { 0.0 };
+                e * e
+            })
+            .sum::<f64>()
+            .sqrt();
+        if err < 1e-10 {
+            return Some(a);
+        }
+        // next = A (3I - ata) / 2
+        for i in 0..dim {
+            for j in 0..dim {
+                next[i * dim + j] = 0.5
+                    * (0..dim)
+                        .map(|k| {
+                            let t = if k == j { 3.0 } else { 0.0 } - ata[k * dim + j];
+                            a[i * dim + k] * t
+                        })
+                        .sum::<f64>();
+            }
+        }
+        std::mem::swap(&mut a, &mut next);
+    }
+    None
 }
 
 /// SQ8 distance for [`Metric::InnerProduct`]: `offset + <w, code>`.
@@ -549,13 +749,29 @@ mod tests {
         let dim = 16;
         let data = unit_vectors(400, dim, 2);
         let queries = unit_vectors(5, dim, 3);
-        for kind in [Quantization::Sq8, Quantization::Pq { subspaces: 4 }] {
+        for kind in [
+            Quantization::Sq8,
+            Quantization::Pq { subspaces: 4 },
+            Quantization::Opq { subspaces: 4 },
+        ] {
             let cb = Codebook::train(kind, &data, dim, 7, 2).unwrap().unwrap();
+            assert_eq!(cb.kind(), kind);
             let codes = cb.encode_all(&data, dim);
             for metric in [Metric::InnerProduct, Metric::L2] {
                 for q in queries.chunks_exact(dim) {
                     let mut buf = Vec::new();
                     let offset = cb.prepare(metric, q, &mut buf);
+                    // OPQ decodes into the rotated space.
+                    let mut rq = Vec::new();
+                    let q = match &cb {
+                        Codebook::Pq {
+                            rotation: Some(r), ..
+                        } => {
+                            rotate(r, q, &mut rq);
+                            &rq[..]
+                        }
+                        _ => q,
+                    };
                     let mut decoded = Vec::new();
                     for id in 0..400u32 {
                         let len = cb.code_len();
@@ -590,6 +806,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn polar_factor_is_orthogonal_and_recovers_a_rotation() {
+        let dim = 6;
+        // A random orthogonal matrix (Gram-Schmidt), scaled per column.
+        let mut r = SplitMix64::new(9);
+        let mut q: Vec<Vec<f64>> = Vec::new();
+        while q.len() < dim {
+            let mut v: Vec<f64> = (0..dim).map(|_| r.next_f64() - 0.5).collect();
+            for u in &q {
+                let d: f64 = v.iter().zip(u).map(|(a, b)| a * b).sum();
+                for (x, y) in v.iter_mut().zip(u) {
+                    *x -= d * y;
+                }
+            }
+            let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            q.push(v.iter().map(|x| x / n).collect());
+        }
+        // m = Q S with S = diag(1..dim): its polar factor is Q.
+        let m: Vec<f64> = (0..dim * dim)
+            .map(|ij| q[ij / dim][ij % dim] * (1 + ij % dim) as f64)
+            .collect();
+        let p = polar(&m, dim).unwrap();
+        for ij in 0..dim * dim {
+            assert!((p[ij] - q[ij / dim][ij % dim]).abs() < 1e-5, "{ij}");
+        }
+    }
+
+    /// On data whose variance sits in a few correlated directions spread
+    /// over every subspace, the learned rotation lowers PQ's error.
+    #[test]
+    fn opq_lowers_the_error_on_correlated_data() {
+        let dim = 16;
+        let n = 4_000;
+        let mut r = SplitMix64::new(5);
+        let basis: Vec<f32> = (0..2 * dim).map(|_| r.next_f64() as f32 - 0.5).collect();
+        let data: Vec<f32> = (0..n)
+            .flat_map(|_| {
+                let a = (r.next_f64() as f32 - 0.5) * 4.0;
+                let b = (r.next_f64() as f32 - 0.5) * 2.0;
+                let noise: Vec<f32> = (0..dim)
+                    .map(|_| (r.next_f64() as f32 - 0.5) * 0.05)
+                    .collect();
+                (0..dim)
+                    .map(|d| a * basis[d] + b * basis[dim + d] + noise[d])
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mse = |kind| {
+            let cb = Codebook::train(kind, &data, dim, 3, 4).unwrap().unwrap();
+            let codes = cb.encode_all(&data, dim);
+            data.chunks_exact(dim)
+                .zip(codes.chunks_exact(cb.code_len()))
+                .map(|(v, c)| f64::from(cb.error(v, c)))
+                .sum::<f64>()
+                / n as f64
+        };
+        let pq = mse(Quantization::Pq { subspaces: 8 });
+        let opq = mse(Quantization::Opq { subspaces: 8 });
+        assert!(opq < pq, "OPQ {opq} vs PQ {pq}");
     }
 
     #[test]
