@@ -7,11 +7,16 @@
 //!
 //! 1. Every surviving node keeps its level and label and is renumbered
 //!    densely; vectors, codes and labels of removed nodes are dropped.
-//! 2. A surviving node that linked to a removed node on some layer gets a new
-//!    list on that layer, chosen with the construction heuristic from its
-//!    surviving neighbours plus the surviving neighbours of each removed
-//!    neighbour (the paths that went through the removed node). This is the
-//!    local repair of FreshDiskANN (Singh et al., 2021), here on every layer.
+//! 2. A surviving node that linked to a removed node on some layer keeps all
+//!    its links to surviving nodes, and the freed slots are filled from the
+//!    surviving neighbours of each removed neighbour (the paths that went
+//!    through the removed node), chosen with the construction heuristic
+//!    against the links it kept, then by distance. This is the local repair
+//!    of FreshDiskANN (Singh et al., 2021), on every layer, except that the
+//!    kept links are not re-pruned: re-choosing the whole list dropped about
+//!    a tenth of the live links of the nodes it touched (links the build
+//!    placed, many of them reverse edges) and cost up to 0.6 points of
+//!    recall@10 at ef=64 (see `results/deletes-relink-diagnosis.txt`).
 //! 3. If the entry point was removed, the surviving node with the highest
 //!    level becomes the entry point.
 //! 4. The connectivity repair (`crate::repair`) runs over the result, so
@@ -19,7 +24,7 @@
 
 use crate::distance::{Distance, InnerProductDistance, L2Distance};
 use crate::quant::Quantized;
-use crate::search::{Cand, Layers, Vectors, select_neighbors};
+use crate::search::{Cand, Layers, Vectors};
 use crate::{Hnsw, HnswParams, Metric, build_threads};
 
 impl Hnsw {
@@ -173,20 +178,23 @@ impl Hnsw {
         if links.iter().all(|&nb| !is_dead[nb as usize]) {
             return links.to_vec();
         }
+        // Kept links first; candidates are the removed neighbours' live
+        // neighbours that are not linked already.
+        let mut out: Vec<u32> = links
+            .iter()
+            .copied()
+            .filter(|&nb| !is_dead[nb as usize])
+            .collect();
         s.ids.clear();
-        for &nb in links {
-            if is_dead[nb as usize] {
-                // A removed neighbour is on this layer (it was linked on
-                // it), so its own list on the layer exists.
-                s.ids.extend(
-                    self.links(nb, level)
-                        .iter()
-                        .copied()
-                        .filter(|&x| x != i && !is_dead[x as usize]),
-                );
-            } else {
-                s.ids.push(nb);
-            }
+        for &nb in links.iter().filter(|&&nb| is_dead[nb as usize]) {
+            // A removed neighbour is on this layer (it was linked on it), so
+            // its own list on the layer exists.
+            s.ids.extend(
+                self.links(nb, level)
+                    .iter()
+                    .copied()
+                    .filter(|&x| x != i && !is_dead[x as usize] && !out.contains(&x)),
+            );
         }
         s.ids.sort_unstable();
         s.ids.dedup();
@@ -199,8 +207,32 @@ impl Hnsw {
         }));
         s.cands.sort_unstable();
         let cap = if level == 0 { 2 * self.m } else { self.m };
-        let mut out = Vec::with_capacity(cap);
-        select_neighbors::<D>(vectors, &s.cands, cap, params.keep_pruned, &mut out);
+        // The construction heuristic, seeded with the kept links: a
+        // candidate is taken if no link already chosen is closer to it than
+        // the node is; with `keep_pruned`, rejected candidates fill what is
+        // left by distance.
+        let mut pruned = false;
+        for c in &s.cands {
+            if out.len() >= cap {
+                break;
+            }
+            let cv = vectors.get(c.id);
+            if out.iter().all(|&x| D::eval(cv, vectors.get(x)) >= c.dist) {
+                out.push(c.id);
+            } else {
+                pruned = true;
+            }
+        }
+        if params.keep_pruned && pruned {
+            for c in &s.cands {
+                if out.len() >= cap {
+                    break;
+                }
+                if !out.contains(&c.id) {
+                    out.push(c.id);
+                }
+            }
+        }
         out
     }
 }
@@ -281,6 +313,53 @@ mod tests {
         }
         let (rc, rf) = (rc / 300.0, rf / 300.0);
         assert!(rc >= rf - 0.02, "compacted {rc} vs fresh {rf}");
+    }
+
+    /// A relinked node keeps every link to a surviving node, on every
+    /// layer; only the slots of removed neighbours are refilled. (This is
+    /// what fixed compacted recall@10 at 10% deleted on the trained
+    /// embeddings: 0.9928 before, 0.9988 after, fresh build 0.9986.)
+    #[test]
+    fn compaction_keeps_live_links() {
+        let dim = 16;
+        let data = clustered(4_000, dim, 5);
+        let p = HnswParams {
+            m: 8,
+            threads: 4,
+            ..HnswParams::default()
+        };
+        let idx = Hnsw::build(data, dim, &p).unwrap();
+        let dead = |id: u32| id % 10 == 3;
+        // Without the connectivity repair, which may swap links afterwards.
+        let compacted = idx.compact(
+            dead,
+            &HnswParams {
+                repair: false,
+                ..p.clone()
+            },
+        );
+        let mut refilled = 0;
+        for old in (0..idx.len() as u32).filter(|&i| !dead(idx.label(i))) {
+            let new = compacted.node(idx.label(old)).unwrap();
+            for level in 0..=idx.levels[old as usize] as usize {
+                let before: Vec<u32> = idx
+                    .links(old, level)
+                    .iter()
+                    .map(|&x| idx.label(x))
+                    .collect();
+                let after: Vec<u32> = compacted
+                    .links(new, level)
+                    .iter()
+                    .map(|&x| compacted.label(x))
+                    .collect();
+                for l in before.iter().filter(|&&l| !dead(l)) {
+                    assert!(after.contains(l), "node {old} level {level} lost link {l}");
+                }
+                refilled +=
+                    usize::from(before.iter().any(|&l| dead(l)) && after.len() >= before.len());
+            }
+        }
+        assert!(refilled > 0, "freed slots were refilled somewhere");
     }
 
     #[test]

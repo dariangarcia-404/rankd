@@ -1,0 +1,111 @@
+# Diagnosis of compacted recall@10 at 10% deleted (README: Deletes).
+# Two compaction relink rules on the same graph per run: 'default' = old rule (re-choose the whole list
+# from surviving neighbours + removed neighbours' neighbours), 'keep' = new rule (keep every live link,
+# fill only the freed slots). Temporary diagnostic lines: LINKS (live links of relinked nodes kept),
+# MISS (missed true neighbours: count, mean in-degree, mean in-edges lost, share in-degree<12), DIAG.
+# Recall columns are the result; latency columns are NOT comparable (machine busy: 12:40  up 2 days, 15:28, 2 users, load averages: 16.17 16.55 15.33)
+built from ed2f78b plus the RANKD_RELINK switch and diagnostic prints (not committed)
+== RANKD_RELINK=default
+Deletes (recall against exact search over the surviving items; one thread; compaction and fresh build on 18 threads):
+| deleted | index | recall@10 ef=64 | p50 / p99 µs | recall@200 ef=200 | p50 / p99 µs | time (s) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1% (1036) | tombstones | 0.9988 | 32.0 / 50.8 | 0.9976 | 82.6 / 132.2 | 0.01 |
+| 1% (1036) | compacted | 0.9984 | 26.9 / 37.8 | 0.9973 | 76.0 / 99.3 | 0.16 |
+| 1% (1036) | fresh build | 0.9980 | 28.7 / 42.2 | 0.9978 | 93.6 / 130.0 | 2.02 |
+|  | LINKS relinked nodes 22883, their live links kept 546883 of 588322 (0.930) | | | | | |
+|  | MISS missed (32, 26.03125, -0.28125, 0.0) found (19968, 24.87840544871795, -0.6619591346153846, 0.00040064102564102563) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 26.83, mean edge dist 0.0806, in-degree p1 12 p10 15 p50 23, in<8 0.0006, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.64, mean edge dist 0.0795, in-degree p1 12 p10 16 p50 22, in<8 0.0003, in<4 0.0000 | | | | | |
+|  | compacted graph: 98964 nodes, vectors 25.3 MB, graph 14.0 MB, all layers strongly connected: true | | | | | |
+| 5% (5038) | tombstones | 0.9990 | 33.6 / 48.9 | 0.9977 | 97.5 / 137.9 | 0.00 |
+| 5% (5038) | compacted | 0.9955 | 32.8 / 49.7 | 0.9977 | 96.6 / 140.8 | 0.21 |
+| 5% (5038) | fresh build | 0.9990 | 27.9 / 39.7 | 0.9976 | 93.8 / 137.1 | 1.95 |
+|  | LINKS relinked nodes 68512, their live links kept 1532996 of 1681418 (0.912) | | | | | |
+|  | MISS missed (90, 27.18888888888889, -4.033333333333333, 0.011111111111111112) found (19910, 26.038975389251632, -2.7844299347061776, 0.005374183827222501) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 29.71, mean edge dist 0.0827, in-degree p1 10 p10 15 p50 26, in<8 0.0016, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.64, mean edge dist 0.0800, in-degree p1 12 p10 16 p50 22, in<8 0.0003, in<4 0.0000 | | | | | |
+|  | compacted graph: 94962 nodes, vectors 24.3 MB, graph 13.4 MB, all layers strongly connected: true | | | | | |
+| 10% (10021) | tombstones | 0.9989 | 30.7 / 48.3 | 0.9978 | 89.6 / 143.7 | 0.01 |
+| 10% (10021) | compacted | 0.9928 | 27.8 / 44.4 | 0.9974 | 83.4 / 127.0 | 0.23 |
+| 10% (10021) | fresh build | 0.9986 | 27.9 / 41.5 | 0.9980 | 80.1 / 115.3 | 1.70 |
+|  | LINKS relinked nodes 82713, their live links kept 1709811 of 1915558 (0.893) | | | | | |
+|  | MISS missed (145, 27.744827586206895, -6.86896551724138, 0.006896551724137931) found (19855, 26.581616721228908, -4.673936036262906, 0.004683958700579199) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 31.16, mean edge dist 0.0831, in-degree p1 9 p10 15 p50 27, in<8 0.0028, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.64, mean edge dist 0.0807, in-degree p1 12 p10 16 p50 22, in<8 0.0004, in<4 0.0000 | | | | | |
+|  | compacted graph: 89979 nodes, vectors 23.0 MB, graph 12.7 MB, all layers strongly connected: true | | | | | |
+| 15% (15143) | tombstones | 0.9990 | 31.5 / 45.0 | 0.9980 | 93.4 / 149.7 | 0.01 |
+| 15% (15143) | compacted | 0.9960 | 27.4 / 41.1 | 0.9974 | 81.5 / 122.2 | 0.26 |
+| 15% (15143) | fresh build | 0.9989 | 28.2 / 39.1 | 0.9979 | 81.2 / 134.5 | 1.71 |
+|  | LINKS relinked nodes 82884, their live links kept 1586912 of 1805529 (0.879) | | | | | |
+|  | MISS missed (81, 25.234567901234566, -5.851851851851852, 0.0) found (19919, 26.69074752748632, -6.033033786836689, 0.005773382197901501) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 31.71, mean edge dist 0.0831, in-degree p1 9 p10 15 p50 28, in<8 0.0034, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.64, mean edge dist 0.0815, in-degree p1 12 p10 16 p50 22, in<8 0.0002, in<4 0.0000 | | | | | |
+|  | compacted graph: 84857 nodes, vectors 21.7 MB, graph 12.0 MB, all layers strongly connected: true | | | | | |
+| 30% (30106) | tombstones | 0.9992 | 43.0 / 61.0 | 0.9981 | 128.2 / 181.1 | 0.02 |
+| 30% (30106) | compacted | 0.9984 | 32.1 / 47.2 | 0.9976 | 93.3 / 138.8 | 0.26 |
+| 30% (30106) | fresh build | 0.9985 | 28.1 / 42.4 | 0.9978 | 78.7 / 107.0 | 1.29 |
+|  | LINKS relinked nodes 69854, their live links kept 1089357 of 1251262 (0.871) | | | | | |
+|  | MISS missed (32, 25.40625, -8.78125, 0.0) found (19968, 25.62715344551282, -8.337339743589743, 0.007912660256410256) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 31.99, mean edge dist 0.0842, in-degree p1 9 p10 14 p50 28, in<8 0.0044, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.63, mean edge dist 0.0843, in-degree p1 12 p10 16 p50 22, in<8 0.0003, in<4 0.0000 | | | | | |
+|  | compacted graph: 69894 nodes, vectors 17.9 MB, graph 9.9 MB, all layers strongly connected: true | | | | | |
+| 50% (50286) | tombstones | 0.9998 | 56.6 / 83.6 | 0.9987 | 178.8 / 247.1 | 0.03 |
+| 50% (50286) | compacted | 0.9993 | 32.5 / 45.5 | 0.9981 | 89.9 / 123.5 | 0.18 |
+| 50% (50286) | fresh build | 0.9988 | 31.3 / 47.2 | 0.9985 | 88.8 / 119.8 | 0.82 |
+|  | LINKS relinked nodes 49714, their live links kept 570991 of 631590 (0.904) | | | | | |
+|  | MISS missed (14, 23.285714285714285, -13.571428571428571, 0.0) found (19986, 24.35609926948864, -12.895326728710097, 0.00595416791754228) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 32.00, mean edge dist 0.0882, in-degree p1 8 p10 14 p50 28, in<8 0.0057, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.62, mean edge dist 0.0894, in-degree p1 12 p10 15 p50 22, in<8 0.0001, in<4 0.0000 | | | | | |
+|  | compacted graph: 49714 nodes, vectors 12.7 MB, graph 7.0 MB, all layers strongly connected: true | | | | | |
+== RANKD_RELINK=keep
+Deletes (recall against exact search over the surviving items; one thread; compaction and fresh build on 18 threads):
+| deleted | index | recall@10 ef=64 | p50 / p99 µs | recall@200 ef=200 | p50 / p99 µs | time (s) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1% (1036) | tombstones | 0.9988 | 27.5 / 39.0 | 0.9976 | 85.2 / 147.0 | 0.01 |
+| 1% (1036) | compacted | 0.9988 | 29.2 / 46.8 | 0.9977 | 82.7 / 121.5 | 0.15 |
+| 1% (1036) | fresh build | 0.9980 | 28.1 / 40.5 | 0.9978 | 80.8 / 117.9 | 2.07 |
+|  | LINKS relinked nodes 22886, their live links kept 588406 of 588406 (1.000) | | | | | |
+|  | MISS missed (23, 25.82608695652174, -0.8260869565217391, 0.0) found (19977, 25.1371076738249, -0.922210542123442, 0.0004004605296090504) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 26.83, mean edge dist 0.0809, in-degree p1 12 p10 16 p50 23, in<8 0.0004, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.64, mean edge dist 0.0795, in-degree p1 12 p10 16 p50 22, in<8 0.0003, in<4 0.0000 | | | | | |
+|  | compacted graph: 98964 nodes, vectors 25.3 MB, graph 14.0 MB, all layers strongly connected: true | | | | | |
+| 5% (5038) | tombstones | 0.9990 | 28.8 / 44.8 | 0.9977 | 84.2 / 124.7 | 0.01 |
+| 5% (5038) | compacted | 0.9992 | 31.0 / 46.2 | 0.9981 | 96.0 / 136.1 | 0.22 |
+| 5% (5038) | fresh build | 0.9990 | 27.6 / 40.5 | 0.9976 | 79.8 / 113.3 | 1.96 |
+|  | LINKS relinked nodes 68508, their live links kept 1681258 of 1681258 (1.000) | | | | | |
+|  | MISS missed (16, 28.3125, -4.4375, 0.0) found (19984, 27.193154523618894, -3.9428542834267413, 0.00040032025620496394) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 29.71, mean edge dist 0.0834, in-degree p1 12 p10 16 p50 26, in<8 0.0003, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.64, mean edge dist 0.0800, in-degree p1 12 p10 16 p50 22, in<8 0.0003, in<4 0.0000 | | | | | |
+|  | compacted graph: 94962 nodes, vectors 24.3 MB, graph 13.4 MB, all layers strongly connected: true | | | | | |
+| 10% (10021) | tombstones | 0.9989 | 30.6 / 45.6 | 0.9978 | 97.8 / 168.2 | 0.01 |
+| 10% (10021) | compacted | 0.9988 | 33.3 / 49.9 | 0.9980 | 97.2 / 138.0 | 0.25 |
+| 10% (10021) | fresh build | 0.9986 | 28.7 / 45.1 | 0.9980 | 80.5 / 114.2 | 1.82 |
+|  | LINKS relinked nodes 82717, their live links kept 1915667 of 1915667 (1.000) | | | | | |
+|  | MISS missed (24, 29.416666666666668, -7.833333333333333, 0.0) found (19976, 27.77563075690829, -5.876852222667201, 0.00040048057669203043) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 31.16, mean edge dist 0.0840, in-degree p1 12 p10 16 p50 27, in<8 0.0004, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.64, mean edge dist 0.0807, in-degree p1 12 p10 16 p50 22, in<8 0.0004, in<4 0.0000 | | | | | |
+|  | compacted graph: 89979 nodes, vectors 23.0 MB, graph 12.7 MB, all layers strongly connected: true | | | | | |
+| 15% (15143) | tombstones | 0.9990 | 31.2 / 47.0 | 0.9980 | 95.3 / 182.3 | 0.01 |
+| 15% (15143) | compacted | 0.9975 | 26.2 / 62.2 | 0.9978 | 73.6 / 112.3 | 0.27 |
+| 15% (15143) | fresh build | 0.9989 | 28.1 / 39.0 | 0.9979 | 79.7 / 113.4 | 1.60 |
+|  | LINKS relinked nodes 82885, their live links kept 1805527 of 1805527 (1.000) | | | | | |
+|  | MISS missed (51, 27.352941176470587, -7.686274509803922, 0.0) found (19949, 27.732618176349693, -7.078450047621435, 0.0005012782595618828) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 31.71, mean edge dist 0.0838, in-degree p1 12 p10 16 p50 28, in<8 0.0006, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.64, mean edge dist 0.0815, in-degree p1 12 p10 16 p50 22, in<8 0.0002, in<4 0.0000 | | | | | |
+|  | compacted graph: 84857 nodes, vectors 21.7 MB, graph 12.0 MB, all layers strongly connected: true | | | | | |
+| 30% (30106) | tombstones | 0.9992 | 43.0 / 63.4 | 0.9981 | 120.4 / 180.2 | 0.02 |
+| 30% (30106) | compacted | 0.9979 | 27.5 / 41.9 | 0.9979 | 75.1 / 110.9 | 0.26 |
+| 30% (30106) | fresh build | 0.9985 | 32.5 / 45.3 | 0.9977 | 90.8 / 121.1 | 1.40 |
+|  | LINKS relinked nodes 69854, their live links kept 1251268 of 1251268 (1.000) | | | | | |
+|  | MISS missed (42, 25.476190476190474, -9.30952380952381, 0.0) found (19958, 26.628068944784047, -9.33540434913318, 0.0037578915723018337) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 31.99, mean edge dist 0.0844, in-degree p1 10 p10 16 p50 28, in<8 0.0014, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.63, mean edge dist 0.0843, in-degree p1 12 p10 16 p50 22, in<8 0.0003, in<4 0.0000 | | | | | |
+|  | compacted graph: 69894 nodes, vectors 17.9 MB, graph 9.9 MB, all layers strongly connected: true | | | | | |
+| 50% (50286) | tombstones | 0.9998 | 56.9 / 84.5 | 0.9987 | 178.5 / 248.0 | 0.03 |
+| 50% (50286) | compacted | 0.9996 | 32.4 / 45.9 | 0.9982 | 89.9 / 125.5 | 0.17 |
+| 50% (50286) | fresh build | 0.9988 | 29.5 / 51.7 | 0.9984 | 89.2 / 125.1 | 0.81 |
+|  | LINKS relinked nodes 49714, their live links kept 631578 of 631578 (1.000) | | | | | |
+|  | MISS missed (8, 19.0, -9.125, 0.25) found (19992, 24.44392757102841, -12.9812424969988, 0.008303321328531413) (count, mean in-degree, mean in-edges lost from live nodes, share with in-degree < 12) | | | | | |
+|  | DIAG compacted: mean out 32.00, mean edge dist 0.0879, in-degree p1 9 p10 14 p50 28, in<8 0.0035, in<4 0.0000 | | | | | |
+|  | DIAG fresh: mean out 25.62, mean edge dist 0.0894, in-degree p1 12 p10 15 p50 22, in<8 0.0001, in<4 0.0000 | | | | | |
+|  | compacted graph: 49714 nodes, vectors 12.7 MB, graph 7.0 MB, all layers strongly connected: true | | | | | |
