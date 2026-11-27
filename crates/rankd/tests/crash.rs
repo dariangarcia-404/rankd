@@ -97,6 +97,17 @@ impl Server {
     }
 }
 
+/// A test that panics (a failed assertion, a timeout) never reaches
+/// `kill9`; without this the server it started would outlive the test run.
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// One HTTP/1.1 request on a fresh connection; returns status and body.
 fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> std::io::Result<(u16, String)> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
@@ -487,5 +498,26 @@ fn failed_attempts_are_rate_limited() {
     std::thread::sleep(Duration::from_millis(1100));
     assert_eq!(delete_with(addr, 1, TOKEN), 200);
     server.kill9();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A test that fails while its server runs does not leave the server
+/// behind: `Server` kills its child on drop.
+#[test]
+fn a_failing_test_does_not_leak_its_server() {
+    let dir = temp_dir("crash-leak");
+    let pid = Arc::new(Mutex::new(0u32));
+    let seen = Arc::clone(&pid);
+    let d = dir.clone();
+    let result = std::panic::catch_unwind(move || {
+        let server = Server::start(&d, &["--snapshot-interval-s", "0"]);
+        *seen.lock().unwrap() = server.child.id();
+        panic!("a failed assertion");
+    });
+    assert!(result.is_err());
+    let pid = pid.lock().unwrap().to_string();
+    assert_ne!(pid, "0");
+    let alive = Command::new("kill").args(["-0", &pid]).status().unwrap();
+    assert!(!alive.success(), "server {pid} still running");
     std::fs::remove_dir_all(&dir).unwrap();
 }
