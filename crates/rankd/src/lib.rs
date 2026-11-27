@@ -19,6 +19,7 @@ pub mod parity;
 pub mod pipeline;
 pub mod server;
 pub mod snapshot;
+pub mod tls;
 pub mod wal;
 
 pub use catalog::{InsertError, NewItem};

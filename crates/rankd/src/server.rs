@@ -827,6 +827,26 @@ pub async fn serve(
     .await
 }
 
+/// [`serve`] over TLS: every connection's handshake runs on its own task
+/// (see [`crate::tls::TlsListener`]), then the same routes are served.
+pub async fn serve_tls(
+    listener: tokio::net::TcpListener,
+    config: Arc<rustls::ServerConfig>,
+    state: Arc<AppState>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    use axum::serve::ListenerExt;
+    // `tap_io` makes axum's connect-info extraction (the peer address
+    // keys the failed-attempt limiter) apply to this listener type.
+    let listener = crate::tls::TlsListener::new(listener, config)?.tap_io(|_| {});
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

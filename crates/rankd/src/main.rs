@@ -340,6 +340,13 @@ struct ServeArgs {
     auth_max_failures: u32,
     #[arg(long, default_value_t = 300)]
     auth_lockout_max_s: u64,
+    /// Serve HTTPS with this PEM certificate chain (leaf first); needs
+    /// `--tls-key`. Read once at start-up.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key for `--tls-cert`.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
 }
 
 /// The route policy from the flags and environment. The token never comes
@@ -474,6 +481,17 @@ fn cores() -> usize {
 
 fn serve(args: &ServeArgs) -> Result<()> {
     let auth = auth_from(args)?;
+    let tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(rankd::tls::server_config(cert, key)?),
+        _ => None,
+    };
+    if tls.is_none() && matches!(auth, Auth::Token { .. }) && !args.addr.ip().is_loopback() {
+        tracing::warn!(
+            addr = %args.addr,
+            "bearer tokens will cross the network in clear; use --tls-cert/--tls-key \
+             or terminate TLS in front"
+        );
+    }
     let wal = args.wal.config(args.engine.snapshot.as_deref())?;
     let engine = Arc::new(args.engine.load_with_wal(wal)?);
     let snapshots = args.engine.snapshot.is_some();
@@ -544,7 +562,12 @@ fn serve(args: &ServeArgs) -> Result<()> {
             ));
         }
         let listener = tokio::net::TcpListener::bind(args.addr).await?;
-        tracing::info!(addr = %listener.local_addr()?, io_threads, "listening");
+        tracing::info!(
+            addr = %listener.local_addr()?,
+            io_threads,
+            tls = tls.is_some(),
+            "listening"
+        );
         // SIGINT or SIGTERM: stop accepting, drain, then (after the
         // runtime stops) write the final snapshot.
         let shutdown = async {
@@ -567,7 +590,10 @@ fn serve(args: &ServeArgs) -> Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             tracing::info!("shutting down");
         };
-        rankd::server::serve(listener, state, shutdown).await?;
+        match tls {
+            Some(config) => rankd::server::serve_tls(listener, config, state, shutdown).await?,
+            None => rankd::server::serve(listener, state, shutdown).await?,
+        }
         Ok::<_, anyhow::Error>(())
     })?;
     drop(stop_tx);
