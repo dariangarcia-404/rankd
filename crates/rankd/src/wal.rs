@@ -10,9 +10,12 @@
 //! # Format (little-endian)
 //!
 //! ```text
-//! header:  "RKDWAL\0\0"  u32 version  u32 manifest CRC-32
+//! header:  "RKDWAL\0\0"  u32 version (2)  u32 manifest CRC-32
 //! record:  u32 payload length  u64 sequence number
-//!          u32 CRC-32 of (length, sequence number, payload)  payload
+//!          u32 payload checksum: CRC-32 of the payload
+//!          u32 header checksum: CRC-32 of (length, sequence number,
+//!              payload checksum)
+//!          payload
 //! payload: u8 1 (insert)  u32 first id  u32 items  u32 dim
 //!              items * dim f32 (normalised embeddings)
 //!              items u32 categories  items f32 log-popularity  items f32 age
@@ -22,12 +25,31 @@
 //! # Torn writes
 //!
 //! A crash can leave the last record incomplete. While reading, a record
-//! whose header or payload runs past the end of the file, or whose checksum
-//! fails while nothing but zero bytes follows it, is a torn write: it is
-//! dropped (never applied) and cut off the file before anything is
-//! appended. A checksum failure with data after it, a gap in the sequence
-//! numbers or a record that does not decode is corruption, and start-up
-//! stops rather than silently losing the changes after it.
+//! is a torn write, dropped (never applied) and cut off the file before
+//! anything is appended, when
+//!
+//! * fewer than [`RECORD_HEADER_LEN`] bytes are left;
+//! * its header checksum fails and nothing but zero bytes follows the
+//!   header (a payload always starts with a non-zero kind byte, so a whole
+//!   record never looks like this);
+//! * its header checksum holds but the payload it announces runs past the
+//!   end of the file;
+//! * its payload checksum fails and nothing but zero bytes follows it.
+//!
+//! Anything else that fails is corruption, and start-up stops rather than
+//! silently losing the changes after it: a header checksum failure with
+//! data after the header (in particular a corrupted length field, which
+//! version 1 could not tell from a torn append), a payload checksum failure
+//! with data after it, a gap in the sequence numbers, or a record that does
+//! not decode.
+//!
+//! # Versions
+//!
+//! Version 1 records had one checksum over header and payload, so a length
+//! field corrupted to point past the end of the file looked like a torn
+//! final append. [`Wal::open`] still reads version 1 logs (with the old
+//! rules) and rewrites them as version 2 before appending; logs with a
+//! newer version are refused.
 //!
 //! # Durability ([`FsyncPolicy`])
 //!
@@ -52,11 +74,15 @@ use std::time::{Duration, Instant};
 use crate::snapshot::{Crc32, sync_dir};
 
 const MAGIC: &[u8; 8] = b"RKDWAL\0\0";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// The previous format, still read (and migrated) by [`Wal::open`].
+pub const VERSION_1: u32 = 1;
 /// File header: magic, version, manifest CRC.
 pub const HEADER_LEN: usize = 16;
-/// Record header: length, sequence number, CRC.
-pub const RECORD_HEADER_LEN: usize = 16;
+/// Record header: length, sequence number, header CRC, payload CRC.
+pub const RECORD_HEADER_LEN: usize = 20;
+/// Record header of version 1: length, sequence number, CRC.
+pub const RECORD_HEADER_LEN_V1: usize = 16;
 /// Largest payload a reader accepts (an insert of 1,000 items of 4,096
 /// dimensions is about 16 MB).
 const MAX_PAYLOAD: usize = 64 << 20;
@@ -120,9 +146,14 @@ pub struct Parsed {
     pub valid_len: usize,
     /// Bytes after it: a torn final record (or zero fill) that was dropped.
     pub torn_bytes: usize,
+    /// File offset just past each record in `records`.
+    pub ends: Vec<usize>,
+    /// Format version of the file (0 if it held no complete header).
+    pub version: u32,
 }
 
-fn crc_of(len: u32, seq: u64, payload: &[u8]) -> u32 {
+/// Version 1 record checksum: over length, sequence number and payload.
+fn crc_v1(len: u32, seq: u64, payload: &[u8]) -> u32 {
     let mut c = Crc32::new();
     c.update(&len.to_le_bytes());
     c.update(&seq.to_le_bytes());
@@ -130,14 +161,53 @@ fn crc_of(len: u32, seq: u64, payload: &[u8]) -> u32 {
     c.finish()
 }
 
+/// Version 2 header checksum: over the other 16 header bytes (length,
+/// sequence number, payload checksum).
+fn header_crc(head: &[u8]) -> u32 {
+    Crc32::checksum(&head[..16])
+}
+
 fn frame(seq: u64, payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(payload.len()).expect("payload below 4 GB");
     let mut out = Vec::with_capacity(RECORD_HEADER_LEN + payload.len());
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&crc_of(len, seq, payload).to_le_bytes());
+    out.extend_from_slice(&Crc32::checksum(payload).to_le_bytes());
+    let h = header_crc(&out);
+    out.extend_from_slice(&h.to_le_bytes());
     out.extend_from_slice(payload);
     out
+}
+
+/// A record in the version 1 framing (for migration tests and tools that
+/// need to produce old logs).
+#[doc(hidden)]
+#[must_use]
+pub fn reframe_v1(record: &[u8]) -> Vec<u8> {
+    let len = u32::from_le_bytes(record[..4].try_into().expect("4 bytes"));
+    let seq = u64::from_le_bytes(record[4..12].try_into().expect("8 bytes"));
+    let payload = &record[RECORD_HEADER_LEN..];
+    let mut out = Vec::with_capacity(RECORD_HEADER_LEN_V1 + payload.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&crc_v1(len, seq, payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// The framed record for `op`.
+#[must_use]
+pub fn encode_op(seq: u64, dim: usize, op: &WalOp) -> Vec<u8> {
+    match op {
+        WalOp::Insert {
+            first_id,
+            rows,
+            category,
+            log_popularity,
+            age,
+        } => encode_insert(seq, *first_id, dim, rows, category, log_popularity, age),
+        WalOp::Delete { id } => encode_delete(seq, *id),
+    }
 }
 
 /// The framed record for an insert of `rows` (row-major, `dim` columns)
@@ -182,9 +252,16 @@ pub fn encode_delete(seq: u64, id: u32) -> Vec<u8> {
 
 #[must_use]
 pub fn encode_header(manifest_crc: u32) -> [u8; HEADER_LEN] {
+    encode_header_version(VERSION, manifest_crc)
+}
+
+/// A file header claiming `version` (for migration tests).
+#[doc(hidden)]
+#[must_use]
+pub fn encode_header_version(version: u32, manifest_crc: u32) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
     h[..8].copy_from_slice(MAGIC);
-    h[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    h[8..12].copy_from_slice(&version.to_le_bytes());
     h[12..].copy_from_slice(&manifest_crc.to_le_bytes());
     h
 }
@@ -241,8 +318,8 @@ fn decode_payload(p: &[u8], dim: usize) -> Result<WalOp, String> {
     }
 }
 
-/// Parses a whole log file. See the module docs for what counts as a torn
-/// write and what as corruption.
+/// Parses a whole log file (version 1 or 2). See the module docs for what
+/// counts as a torn write and what as corruption.
 pub fn parse(bytes: &[u8], manifest_crc: u32, dim: usize) -> Result<Parsed, WalError> {
     if bytes.len() < HEADER_LEN {
         // Creation itself was torn (the header is written and flushed
@@ -252,6 +329,8 @@ pub fn parse(bytes: &[u8], manifest_crc: u32, dim: usize) -> Result<Parsed, WalE
                 records: Vec::new(),
                 valid_len: 0,
                 torn_bytes: bytes.len(),
+                ends: Vec::new(),
+                version: 0,
             });
         }
         return Err(WalError::BadMagic);
@@ -260,7 +339,7 @@ pub fn parse(bytes: &[u8], manifest_crc: u32, dim: usize) -> Result<Parsed, WalE
         return Err(WalError::BadMagic);
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
-    if version != VERSION {
+    if version != VERSION && version != VERSION_1 {
         return Err(WalError::UnsupportedVersion(version));
     }
     let log = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes"));
@@ -271,46 +350,32 @@ pub fn parse(bytes: &[u8], manifest_crc: u32, dim: usize) -> Result<Parsed, WalE
         });
     }
     let mut records: Vec<(u64, WalOp)> = Vec::new();
+    let mut ends = Vec::new();
     let mut at = HEADER_LEN;
-    let torn = |at: usize, records| Parsed {
-        records,
-        valid_len: at,
-        torn_bytes: bytes.len() - at,
-    };
+    let zeros = |s: &[u8]| s.iter().all(|&b| b == 0);
     while at < bytes.len() {
         let rest = &bytes[at..];
-        if rest.len() < RECORD_HEADER_LEN {
-            return Ok(torn(at, records));
-        }
-        let len = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes"));
-        let seq = u64::from_le_bytes(rest[4..12].try_into().expect("8 bytes"));
-        let stored = u32::from_le_bytes(rest[12..16].try_into().expect("4 bytes"));
-        if len as usize > MAX_PAYLOAD {
-            // No writer produces this; a torn append cannot either (the
-            // header is written whole, or is zero fill).
-            return Err(WalError::Corrupt {
-                offset: at,
-                message: format!("record of {len} bytes"),
-            });
-        }
-        let end = RECORD_HEADER_LEN + len as usize;
-        if rest.len() < end {
-            // Runs past the end of the file: an incomplete append.
-            return Ok(torn(at, records));
-        }
-        let payload = &rest[RECORD_HEADER_LEN..end];
-        if crc_of(len, seq, payload) != stored {
-            if rest[end..].iter().all(|&b| b == 0) {
-                return Ok(torn(at, records));
-            }
-            return Err(WalError::Corrupt {
-                offset: at,
-                message: "checksum mismatch before the end of the log".into(),
-            });
-        }
+        let step = if version == VERSION {
+            next_v2(rest)
+        } else {
+            next_v1(rest)
+        };
         let corrupt = |message: String| WalError::Corrupt {
             offset: at,
             message,
+        };
+        let (seq, payload, end) = match step {
+            Step::Record { seq, payload, end } => (seq, payload, end),
+            Step::Torn => break,
+            Step::BadPayloadCrc { end } => {
+                if zeros(&rest[end..]) {
+                    break;
+                }
+                return Err(corrupt(
+                    "payload checksum mismatch before the end of the log".into(),
+                ));
+            }
+            Step::Corrupt(message) => return Err(corrupt(message)),
         };
         if let Some(&(prev, _)) = records.last()
             && seq != prev + 1
@@ -322,8 +387,94 @@ pub fn parse(bytes: &[u8], manifest_crc: u32, dim: usize) -> Result<Parsed, WalE
         let op = decode_payload(payload, dim).map_err(corrupt)?;
         records.push((seq, op));
         at += end;
+        ends.push(at);
     }
-    Ok(torn(at, records))
+    Ok(Parsed {
+        records,
+        valid_len: at,
+        torn_bytes: bytes.len() - at,
+        ends,
+        version,
+    })
+}
+
+/// What the bytes at a record boundary hold.
+enum Step<'a> {
+    Record {
+        seq: u64,
+        payload: &'a [u8],
+        /// Record length including its header.
+        end: usize,
+    },
+    /// An incomplete final append.
+    Torn,
+    /// A complete record whose payload checksum fails: torn if only zeros
+    /// follow, corruption otherwise.
+    BadPayloadCrc {
+        end: usize,
+    },
+    Corrupt(String),
+}
+
+fn next_v2(rest: &[u8]) -> Step<'_> {
+    if rest.len() < RECORD_HEADER_LEN {
+        return Step::Torn;
+    }
+    let len = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes"));
+    let seq = u64::from_le_bytes(rest[4..12].try_into().expect("8 bytes"));
+    let stored_payload = u32::from_le_bytes(rest[12..16].try_into().expect("4 bytes"));
+    let stored_header = u32::from_le_bytes(rest[16..20].try_into().expect("4 bytes"));
+    if header_crc(rest) != stored_header {
+        // A header that was only partly written is followed by nothing (or
+        // by zero fill). A whole record always has a payload whose first
+        // byte, the kind, is non-zero, so data after a bad header means the
+        // header itself was damaged: in particular its length field.
+        if rest[RECORD_HEADER_LEN..].iter().all(|&b| b == 0) {
+            return Step::Torn;
+        }
+        return Step::Corrupt(
+            "record header checksum mismatch (length, sequence number or payload checksum damaged)"
+                .into(),
+        );
+    }
+    if len as usize > MAX_PAYLOAD {
+        // The header checksum holds, so a writer produced this; none does.
+        return Step::Corrupt(format!("record of {len} bytes"));
+    }
+    let end = RECORD_HEADER_LEN + len as usize;
+    if rest.len() < end {
+        // The header is intact, so its length is right: the payload was
+        // not all written.
+        return Step::Torn;
+    }
+    let payload = &rest[RECORD_HEADER_LEN..end];
+    if Crc32::checksum(payload) != stored_payload {
+        return Step::BadPayloadCrc { end };
+    }
+    Step::Record { seq, payload, end }
+}
+
+/// Version 1 framing: one checksum over header and payload, so a damaged
+/// length that points past the end of the file reads as a torn append.
+fn next_v1(rest: &[u8]) -> Step<'_> {
+    if rest.len() < RECORD_HEADER_LEN_V1 {
+        return Step::Torn;
+    }
+    let len = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes"));
+    let seq = u64::from_le_bytes(rest[4..12].try_into().expect("8 bytes"));
+    let stored = u32::from_le_bytes(rest[12..16].try_into().expect("4 bytes"));
+    if len as usize > MAX_PAYLOAD {
+        return Step::Corrupt(format!("record of {len} bytes"));
+    }
+    let end = RECORD_HEADER_LEN_V1 + len as usize;
+    if rest.len() < end {
+        return Step::Torn;
+    }
+    let payload = &rest[RECORD_HEADER_LEN_V1..end];
+    if crc_v1(len, seq, payload) != stored {
+        return Step::BadPayloadCrc { end };
+    }
+    Step::Record { seq, payload, end }
 }
 
 /// Counters for `/metrics`.
@@ -370,6 +521,9 @@ pub struct Opened {
     pub records: Vec<(u64, WalOp)>,
     /// Bytes of a torn final record that were dropped and cut off.
     pub torn_bytes: usize,
+    /// The file was in this older format and has been rewritten in the
+    /// current one.
+    pub migrated_from: Option<u32>,
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
@@ -391,7 +545,20 @@ impl Wal {
             Err(e) => return Err(e.into()),
         };
         let parsed = parse(&bytes, manifest_crc, dim)?;
-        let len = if parsed.valid_len < HEADER_LEN {
+        let mut migrated_from = None;
+        let len = if parsed.version == VERSION_1 {
+            // Rewrite in the current framing (atomically: a crash leaves
+            // the old file, which is read again next time), so that every
+            // record appended from now on has a header checksum and the
+            // file has one format throughout. A torn tail is dropped.
+            let mut out = encode_header(manifest_crc).to_vec();
+            for (seq, op) in &parsed.records {
+                out.extend(encode_op(*seq, dim, op));
+            }
+            crate::snapshot::write_atomically(path, |w| w.write_all(&out))?;
+            migrated_from = Some(VERSION_1);
+            out.len() as u64
+        } else if parsed.valid_len < HEADER_LEN {
             // New (or torn at creation): write a header and make the file
             // itself durable.
             let mut f = File::create(path)?;
@@ -431,6 +598,7 @@ impl Wal {
             wal,
             records: parsed.records,
             torn_bytes: parsed.torn_bytes,
+            migrated_from,
         })
     }
 
@@ -585,14 +753,12 @@ impl Wal {
         } else {
             let bytes = fs::read(&self.path)?;
             let parsed = parse(&bytes, self.manifest_crc, self.dim)?;
-            let mut at = HEADER_LEN;
-            for (s, _) in &parsed.records {
-                if *s > seq {
-                    break;
-                }
-                let len = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-                at += RECORD_HEADER_LEN + len as usize;
-            }
+            let covered = parsed.records.iter().filter(|(s, _)| *s <= seq).count();
+            let at = if covered == 0 {
+                HEADER_LEN
+            } else {
+                parsed.ends[covered - 1]
+            };
             let keep = &bytes[at..parsed.valid_len];
             crate::snapshot::write_atomically(&self.path, |w| {
                 w.write_all(&encode_header(self.manifest_crc))?;
@@ -619,27 +785,64 @@ impl Wal {
 mod tests {
     use super::*;
 
+    fn records() -> Vec<Vec<u8>> {
+        vec![
+            encode_insert(
+                1,
+                100,
+                2,
+                &[0.6, 0.8, 1.0, 0.0],
+                &[3, 1],
+                &[0.5, 0.0],
+                &[0.25, 1.0],
+            ),
+            encode_delete(2, 100),
+            encode_delete(3, 4),
+        ]
+    }
+
     fn sample() -> Vec<u8> {
         let mut b = encode_header(7).to_vec();
-        b.extend(encode_insert(
-            1,
-            100,
-            2,
-            &[0.6, 0.8, 1.0, 0.0],
-            &[3, 1],
-            &[0.5, 0.0],
-            &[0.25, 1.0],
-        ));
-        b.extend(encode_delete(2, 100));
-        b.extend(encode_delete(3, 4));
+        for r in records() {
+            b.extend(r);
+        }
         b
+    }
+
+    fn sample_v1() -> Vec<u8> {
+        let mut b = encode_header_version(VERSION_1, 7).to_vec();
+        for r in records() {
+            b.extend(reframe_v1(&r));
+        }
+        b
+    }
+
+    /// Offsets of the record boundaries (header end, then each record end).
+    fn boundaries(full: &[u8], header_len: usize) -> Vec<usize> {
+        let mut at = HEADER_LEN;
+        let mut v = vec![at];
+        while at < full.len() {
+            let len = u32::from_le_bytes(full[at..at + 4].try_into().unwrap()) as usize;
+            at += header_len + len;
+            v.push(at);
+        }
+        v
+    }
+
+    fn temp_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rankd-walunit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("log.wal")
     }
 
     #[test]
     fn round_trip() {
         let p = parse(&sample(), 7, 2).unwrap();
         assert_eq!(p.torn_bytes, 0);
+        assert_eq!(p.version, VERSION);
         assert_eq!(p.valid_len, sample().len());
+        assert_eq!(p.ends, boundaries(&sample(), RECORD_HEADER_LEN)[1..]);
         assert_eq!(
             p.records,
             vec![
@@ -657,6 +860,9 @@ mod tests {
                 (3, WalOp::Delete { id: 4 }),
             ]
         );
+        for (seq, op) in &p.records {
+            assert_eq!(encode_op(*seq, 2, op), records()[*seq as usize - 1]);
+        }
         assert!(matches!(
             parse(&sample(), 8, 2),
             Err(WalError::ArtifactsMismatch { .. })
@@ -668,55 +874,121 @@ mod tests {
     }
 
     /// Every prefix of a log parses to the records that are complete in it,
-    /// never to a partial one.
+    /// never to a partial one, in both versions.
     #[test]
     fn every_truncation_offset_drops_only_the_torn_record() {
-        let full = sample();
-        let whole = parse(&full, 7, 2).unwrap().records;
-        let ends: Vec<usize> = {
-            let mut at = HEADER_LEN;
-            let mut v = vec![at];
-            while at < full.len() {
-                let len = u32::from_le_bytes(full[at..at + 4].try_into().unwrap()) as usize;
-                at += RECORD_HEADER_LEN + len;
-                v.push(at);
-            }
-            v
-        };
-        for cut in 0..=full.len() {
-            let p = parse(&full[..cut], 7, 2).unwrap();
-            let complete = ends.iter().filter(|&&e| e <= cut).count().saturating_sub(1);
-            assert_eq!(p.records, whole[..complete], "cut at {cut}");
-            assert_eq!(p.valid_len + p.torn_bytes, cut);
-            // Zero fill after the cut (a file extended but never written)
-            // is torn too. (The fill can restore a record whose missing
-            // bytes were zeros, which is then whole and checksums.)
-            let mut padded = full[..cut].to_vec();
-            padded.resize(cut + 40, 0);
-            if cut >= HEADER_LEN {
-                let p = parse(&padded, 7, 2).unwrap();
-                assert!(p.records.len() >= complete, "cut at {cut} + zeros");
-                assert_eq!(p.records, whole[..p.records.len()], "cut at {cut} + zeros");
+        for (full, header_len) in [
+            (sample(), RECORD_HEADER_LEN),
+            (sample_v1(), RECORD_HEADER_LEN_V1),
+        ] {
+            let whole = parse(&full, 7, 2).unwrap().records;
+            assert_eq!(whole.len(), 3);
+            let ends = boundaries(&full, header_len);
+            for cut in 0..=full.len() {
+                let p = parse(&full[..cut], 7, 2).unwrap();
+                let complete = ends.iter().filter(|&&e| e <= cut).count().saturating_sub(1);
+                assert_eq!(p.records, whole[..complete], "cut at {cut}");
+                assert_eq!(p.valid_len + p.torn_bytes, cut);
+                let expect = if cut < HEADER_LEN { 0 } else { ends[complete] };
+                assert_eq!(p.valid_len, expect, "cut at {cut}");
+                // Zero fill after the cut (a file extended but never
+                // written) is torn too. (The fill can restore a record whose
+                // missing bytes were zeros, which is then whole and
+                // checksums.)
+                let mut padded = full[..cut].to_vec();
+                padded.resize(cut + 40, 0);
+                if cut >= HEADER_LEN {
+                    let p = parse(&padded, 7, 2).unwrap();
+                    assert!(p.records.len() >= complete, "cut at {cut} + zeros");
+                    assert_eq!(p.records, whole[..p.records.len()], "cut at {cut} + zeros");
+                }
             }
         }
     }
 
+    /// Damage to any byte of any record header, last record included, is
+    /// reported as corruption: never dropped as a torn append.
     #[test]
-    fn corruption_before_the_end_is_an_error() {
+    fn every_header_corruption_is_reported() {
         let full = sample();
-        let mut flips = 0;
-        for i in HEADER_LEN..full.len() {
-            let mut b = full.clone();
-            b[i] ^= 0x10;
-            match parse(&b, 7, 2) {
-                // A flip in the last record looks like a torn write, or (in
-                // a length field) like a record running past the end.
-                Ok(p) => assert!(p.records.len() < 3, "flip at {i} went unnoticed"),
-                Err(WalError::Corrupt { .. }) => flips += 1,
-                Err(e) => panic!("flip at {i}: {e}"),
+        let ends = boundaries(&full, RECORD_HEADER_LEN);
+        let mut cases = 0;
+        for &start in &ends[..ends.len() - 1] {
+            for i in start..start + RECORD_HEADER_LEN {
+                for bit in 0..8 {
+                    let mut b = full.clone();
+                    b[i] ^= 1 << bit;
+                    let r = parse(&b, 7, 2);
+                    assert!(
+                        matches!(r, Err(WalError::Corrupt { offset, .. }) if offset == start),
+                        "flip of bit {bit} at {i} (record at {start}): {r:?}"
+                    );
+                    cases += 1;
+                }
+                // A whole byte replaced, too.
+                for v in [0x00, 0xff] {
+                    let mut b = full.clone();
+                    if b[i] == v {
+                        continue;
+                    }
+                    b[i] = v;
+                    assert!(
+                        matches!(parse(&b, 7, 2), Err(WalError::Corrupt { .. })),
+                        "byte {i} set to {v:#x}"
+                    );
+                }
             }
         }
-        assert!(flips > 0);
+        assert_eq!(cases, 3 * RECORD_HEADER_LEN * 8);
+    }
+
+    /// The case version 1 got wrong: a length that points past the end of
+    /// the file, in the first and in the last record.
+    #[test]
+    fn a_length_past_the_end_is_corruption_not_a_torn_append() {
+        let full = sample();
+        let ends = boundaries(&full, RECORD_HEADER_LEN);
+        for &start in &ends[..ends.len() - 1] {
+            let mut b = full.clone();
+            b[start..start + 4].copy_from_slice(&(10_000u32).to_le_bytes());
+            assert!(matches!(
+                parse(&b, 7, 2),
+                Err(WalError::Corrupt { offset, .. }) if offset == start
+            ));
+            // Version 1 cannot tell: it drops the record and everything after.
+            let mut v1 = sample_v1();
+            let s1 = boundaries(&v1, RECORD_HEADER_LEN_V1)
+                [ends.iter().position(|&e| e == start).unwrap()];
+            v1[s1..s1 + 4].copy_from_slice(&(10_000u32).to_le_bytes());
+            let p = parse(&v1, 7, 2).unwrap();
+            assert_eq!(p.valid_len, s1);
+        }
+    }
+
+    #[test]
+    fn payload_corruption_before_the_end_is_an_error() {
+        let full = sample();
+        let ends = boundaries(&full, RECORD_HEADER_LEN);
+        for w in ends.windows(2) {
+            let last = w[1] == full.len();
+            for i in w[0] + RECORD_HEADER_LEN..w[1] {
+                let mut b = full.clone();
+                b[i] ^= 0x10;
+                match parse(&b, 7, 2) {
+                    // A damaged last payload with nothing after it is
+                    // indistinguishable from a torn append.
+                    Ok(p) => {
+                        assert!(last, "flip at {i} went unnoticed");
+                        assert_eq!(p.records.len(), 2);
+                    }
+                    Err(WalError::Corrupt { offset, .. }) => {
+                        assert!(!last, "flip at {i}");
+                        assert_eq!(offset, w[0]);
+                    }
+                    Err(e) => panic!("flip at {i}: {e}"),
+                }
+            }
+        }
         // A sequence gap is corruption even with valid checksums.
         let mut b = encode_header(7).to_vec();
         b.extend(encode_delete(1, 1));
@@ -726,5 +998,54 @@ mod tests {
             parse(b"NOTAWAL!xxxxxxxx", 7, 2),
             Err(WalError::BadMagic)
         ));
+    }
+
+    #[test]
+    fn newer_versions_are_refused() {
+        let mut b = sample();
+        b[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(
+            parse(&b, 7, 2),
+            Err(WalError::UnsupportedVersion(3))
+        ));
+        let path = temp_file("newer");
+        fs::write(&path, &b).unwrap();
+        assert!(matches!(
+            Wal::open(&path, 7, 2, FsyncPolicy::Never),
+            Err(WalError::UnsupportedVersion(3))
+        ));
+        // Left alone.
+        assert_eq!(fs::read(&path).unwrap(), b);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A version 1 log (also with a torn tail) is read with the old rules,
+    /// rewritten as version 2, and appended to in the new format.
+    #[test]
+    fn version_1_logs_are_migrated() {
+        let v1 = sample_v1();
+        for tail in [0, 7] {
+            let path = temp_file(&format!("v1-{tail}"));
+            fs::write(&path, &v1[..v1.len() - tail]).unwrap();
+            let opened = Wal::open(&path, 7, 2, FsyncPolicy::Never).unwrap();
+            assert_eq!(opened.migrated_from, Some(VERSION_1));
+            let n = if tail == 0 { 3 } else { 2 };
+            assert_eq!(opened.records, parse(&sample(), 7, 2).unwrap().records[..n]);
+            let wal = opened.wal;
+            let seq = n as u64 + 1;
+            wal.append(seq, &encode_delete(seq, 9)).unwrap();
+            drop(wal);
+            let bytes = fs::read(&path).unwrap();
+            let p = parse(&bytes, 7, 2).unwrap();
+            assert_eq!(p.version, VERSION);
+            assert_eq!(p.torn_bytes, 0);
+            assert_eq!(p.records.len(), n + 1);
+            assert_eq!(p.records[n], (seq, WalOp::Delete { id: 9 }));
+            // Opening again finds nothing to migrate.
+            let again = Wal::open(&path, 7, 2, FsyncPolicy::Never).unwrap();
+            assert_eq!(again.migrated_from, None);
+            assert_eq!(again.records, p.records);
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
     }
 }

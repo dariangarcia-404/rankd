@@ -212,6 +212,7 @@ impl EngineArgs {
                 applied = r.applied,
                 torn_bytes = r.torn_bytes,
                 merges = r.merges,
+                migrated_from_version = r.migrated_from,
                 "write-ahead log replayed"
             );
         }

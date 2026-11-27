@@ -70,6 +70,9 @@ pub struct ReplayReport {
     pub torn_bytes: usize,
     /// Merges run during replay to bound the delta.
     pub merges: usize,
+    /// The log was in this older format and was rewritten in the current
+    /// one before replay.
+    pub migrated_from: Option<u32>,
 }
 
 impl Default for EngineConfig {
@@ -268,6 +271,7 @@ fn replay_wal(
     let mut report = ReplayReport {
         records: opened.records.len(),
         torn_bytes: opened.torn_bytes,
+        migrated_from: opened.migrated_from,
         ..ReplayReport::default()
     };
     let snapshot_seq = catalog.load().seq();

@@ -160,7 +160,8 @@ crates/rankd/    serving engine
   src/pipeline.rs   the five stages, request validation, per-stage timing
   src/catalog.rs    live item catalog: lock-free snapshots, inserts, deletes, merges
   src/snapshot.rs   durable catalog snapshots: format, CRC-32, atomic replace
-  src/wal.rs        write-ahead log: framing, torn-tail detection, fsync policies
+  src/wal.rs        write-ahead log: framing, header checksums, torn-tail detection,
+                    version 1 migration, fsync policies
   src/auth.rs       bearer-token check, constant-time comparison
   src/server.rs     axum handlers, inline and bounded-pool executors
   src/metrics.rs    lock-free Prometheus histograms
@@ -903,7 +904,8 @@ log under the catalog's writer lock, before the new catalog version is
 published, so the log's order is the order changes were applied in and a
 change is never visible without its record (unless the write itself fails,
 in which case the change is refused). A record is `length, sequence number,
-CRC-32, payload`, written with one `write` call; the payload carries the
+payload CRC-32, header CRC-32, payload`, written with one `write` call (the
+header checksum covers the 16 bytes before it); the payload carries the
 normalised vectors and features and the ids the insert got, so replay can
 check that it reproduces the same ids. Every snapshot stores the sequence
 number of the last change it contains; start-up loads the snapshot, applies
@@ -915,12 +917,22 @@ logged meanwhile, otherwise by copying the later records to a new file that
 replaces it atomically. A crash between the snapshot's rename and the cut
 is harmless, because replay skips records the snapshot already holds.
 
-Torn writes are told apart from corruption by position: a record that runs
-past the end of the file, or fails its checksum with only zero bytes after
-it, is the incomplete last append, and is dropped and cut off before
-anything else is written; a checksum failure with data after it, a
-sequence gap or an undecodable record stops start-up, since skipping it
-would silently lose the changes after it. With `--wal-fsync always`, the
+Torn writes are told apart from corruption by the header checksum and by
+position. A record whose header checksums but whose payload runs past the
+end of the file, or fails its payload checksum with only zero bytes after
+it, or whose header is incomplete or fails its checksum with only zero
+bytes after it, is the incomplete last append, and is dropped and cut off
+before anything else is written. A header checksum failure with data after
+the header (every payload starts with a non-zero kind byte, so a complete
+record never looks torn this way), a payload checksum failure with data
+after it, a sequence gap or an undecodable record stops start-up, since
+skipping it would silently lose the changes after it. In particular a
+length field damaged to point past the end of the file is now reported as
+corruption at that record's offset; the first log format (version 1, one
+checksum over header and payload) could not tell that from a torn append.
+Version 1 logs are still read, with the old rules, and rewritten
+atomically in the current format before anything is appended; a log with a
+newer version stops start-up and is left untouched. With `--wal-fsync always`, the
 writer flushes before answering, outside the writer lock, so concurrent
 writers share one flush (group commit). On macOS a flush is
 `fcntl(F_FULLFSYNC)`, which also empties the drive's cache and costs about
@@ -1054,12 +1066,17 @@ across candidates and do not inherit the logging policy's position effect.
   the flush then fails, the request gets a 500 but the change stays
   visible until a restart, which may lose it; the log refuses further
   writes meanwhile.
-* A record whose length field is corrupted so that it points past the end
-  of the file looks exactly like an incomplete last append, and is dropped
-  with everything after it rather than reported. A per-record header
-  checksum would tell the two apart; there is none.
+* Every record header now has its own checksum, so a damaged length,
+  sequence number or payload checksum is reported as corruption (tested
+  for every bit of every record header, and for a length pointing past the
+  end of a real log in each record). What is still ambiguous: damage to
+  the *last* record's payload, with nothing after it, is indistinguishable
+  from a torn append and is dropped, not reported; and a header whose
+  damage happens to leave a valid CRC-32 (about 1 in 4 billion) would go
+  unnoticed. Logs written by version 1 keep the old weakness until the
+  first start-up of this version rewrites them.
 * The log is replayed in full at start-up, and between snapshots it grows
-  by about 270 bytes per inserted item and 21 per delete; with the default
+  by about 270 bytes per inserted item and 25 per delete; with the default
   60 s snapshot interval and the measured insert rates it stays small, but
   nothing bounds it if snapshots keep failing.
 * Auth is one shared token over plain HTTP: no TLS (the token crosses the
@@ -1122,8 +1139,11 @@ crash leave the previous snapshot loadable), for the write-ahead log
 fsync policy; records a snapshot covers are skipped, records after it kept
 when the log is cut; a real log file cut at every byte offset replays
 exactly its complete records and accepts appends afterwards; a corrupt
-record before the end, a log from other artifacts and a log that starts
-after the snapshot ends stop start-up), `kill -9` tests that start the
+record before the end, a damaged bit in any record header (the last
+record's included), a length pointing past the end of the file, a log from
+other artifacts, a log of a newer version and a log that starts after the
+snapshot ends stop start-up; version 1 logs, whole or torn, are replayed
+and rewritten in the current format), `kill -9` tests that start the
 `rankd` binary, write over HTTP (sequentially, and from four threads while
 periodic snapshots cut the log), kill it with SIGKILL three times and check
 every acknowledged insert and delete after each restart, auth tests

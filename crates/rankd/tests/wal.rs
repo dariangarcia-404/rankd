@@ -360,3 +360,77 @@ fn a_log_the_snapshot_covers_is_cut_at_start_up() {
     assert_eq!(again.items().seq(), 10);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A damaged length field in a real log is reported, whichever record it
+/// is in, and the file is left alone; version 1 could only drop it and
+/// everything after it as a torn append.
+#[test]
+fn a_damaged_record_header_stops_start_up() {
+    let dir = temp_dir("wal-header");
+    let c = config(&dir, FsyncPolicy::Never);
+    let wal_path = dir.join("catalog.wal");
+    let snap_path = dir.join("catalog.snap");
+    let e = Engine::load(&fixture(), c.clone()).unwrap();
+    e.save_snapshot(false).unwrap();
+    make_changes(&e);
+    drop(e);
+    let full = std::fs::read(&wal_path).unwrap();
+    let snapshot = std::fs::read(&snap_path).unwrap();
+    let mut starts = vec![wal::HEADER_LEN];
+    while *starts.last().unwrap() < full.len() {
+        let at = *starts.last().unwrap();
+        let len = u32::from_le_bytes(full[at..at + 4].try_into().unwrap()) as usize;
+        starts.push(at + wal::RECORD_HEADER_LEN + len);
+    }
+    starts.pop();
+    for &at in &starts {
+        let mut b = full.clone();
+        // Past the end of the file.
+        b[at..at + 4].copy_from_slice(&(full.len() as u32).to_le_bytes());
+        std::fs::write(&snap_path, &snapshot).unwrap();
+        std::fs::write(&wal_path, &b).unwrap();
+        let err = Engine::load(&fixture(), c.clone()).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Wal { message, .. } if message.contains("header checksum")),
+            "record at {at}: {err}"
+        );
+        assert_eq!(std::fs::read(&wal_path).unwrap(), b);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A version 1 log from an older build is replayed and rewritten in the
+/// current format.
+#[test]
+fn a_version_1_log_is_replayed_and_migrated() {
+    let dir = temp_dir("wal-v1");
+    let c = config(&dir, FsyncPolicy::Never);
+    let wal_path = dir.join("catalog.wal");
+    let e = Engine::load(&fixture(), c.clone()).unwrap();
+    e.save_snapshot(false).unwrap();
+    make_changes(&e);
+    let reference = state(&e);
+    let crc = e.manifest_crc();
+    drop(e);
+    let full = std::fs::read(&wal_path).unwrap();
+    let mut v1 = wal::encode_header_version(wal::VERSION_1, crc).to_vec();
+    let mut at = wal::HEADER_LEN;
+    while at < full.len() {
+        let len = u32::from_le_bytes(full[at..at + 4].try_into().unwrap()) as usize;
+        let end = at + wal::RECORD_HEADER_LEN + len;
+        v1.extend(wal::reframe_v1(&full[at..end]));
+        at = end;
+    }
+    std::fs::write(&wal_path, &v1).unwrap();
+    let back = Engine::load(&fixture(), c.clone()).unwrap();
+    let r = back.wal_replay().unwrap();
+    assert_eq!(r.migrated_from, Some(wal::VERSION_1));
+    assert_eq!(state(&back), reference);
+    assert_eq!(std::fs::read(&wal_path).unwrap(), full);
+    back.delete_item(9).unwrap();
+    drop(back);
+    let again = Engine::load(&fixture(), c).unwrap();
+    assert_eq!(again.wal_replay().unwrap().migrated_from, None);
+    assert!(!again.items().contains(9));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
