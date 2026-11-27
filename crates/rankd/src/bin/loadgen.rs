@@ -32,7 +32,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use rankd::{Engine, EngineConfig, Request, Response, Scratch, StageTimings};
-use rankd_hnsw::{HnswParams, Metric};
+use rankd_hnsw::{HnswParams, Metric, Quantization};
 use std::sync::Mutex;
 
 #[derive(Parser)]
@@ -82,8 +82,24 @@ struct InprocArgs {
     ef_construction: usize,
     #[arg(long, default_value_t = 128)]
     default_ef_search: usize,
+    /// Graph-walk vectors: none (f32), sq8, or pq<bytes> such as pq16.
+    #[arg(long, default_value = "none")]
+    quantization: String,
     #[command(flatten)]
     req: RequestArgs,
+}
+
+fn parse_quantization(s: &str) -> Result<Quantization> {
+    Ok(match s {
+        "none" | "f32" => Quantization::None,
+        "sq8" => Quantization::Sq8,
+        _ => Quantization::Pq {
+            subspaces: s
+                .strip_prefix("pq")
+                .and_then(|n| n.parse().ok())
+                .with_context(|| format!("unknown quantization {s:?}"))?,
+        },
+    })
 }
 
 #[derive(Args)]
@@ -207,6 +223,7 @@ fn inproc(args: &InprocArgs) -> Result<()> {
             m: args.m,
             ef_construction: args.ef_construction,
             metric: Metric::InnerProduct,
+            quantization: parse_quantization(&args.quantization)?,
             ..HnswParams::default()
         },
         default_ef_search: args.default_ef_search,
@@ -216,9 +233,10 @@ fn inproc(args: &InprocArgs) -> Result<()> {
     let engine = Arc::new(Engine::load(&args.artifacts, config).context("loading engine")?);
     let n_users = u32::try_from(engine.n_users())?;
     println!(
-        "in-process, closed loop: {} users, {} items, candidates={}, k={}, ef_search={}, diversity={}",
+        "in-process, closed loop: {} users, {} items, quantization={}, candidates={}, k={}, ef_search={}, diversity={}",
         n_users,
         engine.n_items(),
+        args.quantization,
         args.req.candidates,
         args.req.k,
         args.req.ef_search.unwrap_or(args.default_ef_search),
