@@ -79,24 +79,31 @@ fn read_u64<R: Read>(r: &mut R) -> Result<usize, LoadError> {
 }
 
 /// Reads `n` 4-byte little-endian words, failing cleanly (rather than
-/// aborting on allocation) if a corrupt header claims an absurd size.
+/// aborting on allocation) if a corrupt header claims an absurd size. Reads
+/// through a small buffer, so loading never holds a second, byte-sized copy
+/// of an array.
 fn read_words<R: Read, T>(
     r: &mut R,
     n: usize,
     conv: fn([u8; 4]) -> T,
 ) -> Result<Vec<T>, LoadError> {
-    let bytes = n
-        .checked_mul(4)
+    const CHUNK_WORDS: usize = 16 * 1024;
+    n.checked_mul(4)
         .ok_or_else(|| LoadError::Corrupt("array size overflow".into()))?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(bytes)
-        .map_err(|_| LoadError::Corrupt(format!("cannot allocate {bytes} bytes")))?;
-    r.take(bytes as u64).read_to_end(&mut buf)?;
-    if buf.len() != bytes {
-        return Err(LoadError::Corrupt("unexpected end of file".into()));
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| LoadError::Corrupt(format!("cannot allocate {n} words")))?;
+    let mut buf = vec![0u8; 4 * CHUNK_WORDS.min(n)];
+    while out.len() < n {
+        let words = (n - out.len()).min(CHUNK_WORDS);
+        let bytes = &mut buf[..4 * words];
+        r.read_exact(bytes).map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => LoadError::Corrupt("unexpected end of file".into()),
+            _ => LoadError::Io(e),
+        })?;
+        out.extend(bytes.as_chunks::<4>().0.iter().map(|c| conv(*c)));
     }
-    let (chunks, _) = buf.as_chunks::<4>();
-    Ok(chunks.iter().map(|c| conv(*c)).collect())
+    Ok(out)
 }
 
 fn put_f32s<W: Write>(w: &mut W, xs: &[f32]) -> io::Result<()> {
@@ -226,6 +233,13 @@ impl Hnsw {
 
     /// Reads an index written by [`write_to`](Self::write_to) and validates it.
     pub fn read_from<R: Read>(r: &mut R) -> Result<Self, LoadError> {
+        Self::read_impl(r, true)
+    }
+
+    /// Reads an index, skipping (never allocating) the f32 vectors unless
+    /// `vectors`; without them the result is only fit to become a
+    /// [`crate::CodeIndex`].
+    pub(crate) fn read_impl<R: Read>(r: &mut R, vectors: bool) -> Result<Self, LoadError> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
         if &magic != MAGIC {
@@ -265,7 +279,16 @@ impl Hnsw {
         let upper_offsets = read_words(r, len, u32::from_le_bytes)?;
         let upper = read_words(r, upper_len, u32::from_le_bytes)?;
         let layer0 = read_words(r, l0_len, u32::from_le_bytes)?;
-        let vectors = read_words(r, vec_len, f32::from_le_bytes)?;
+        let vectors = if vectors {
+            read_words(r, vec_len, f32::from_le_bytes)?
+        } else {
+            let bytes = vec_len.checked_mul(4).ok_or_else(overflow)? as u64;
+            if io::copy(&mut r.take(bytes), &mut io::sink())? != bytes {
+                return Err(LoadError::Corrupt("unexpected end of file".into()));
+            }
+            Vec::new()
+        };
+        let keep_vectors = !vectors.is_empty() || vec_len == 0;
         let (quant, labels) = if version >= 2 {
             let quant = read_quantizer(r, dim, len, version)?;
             let labels = match read_u32(r)? {
@@ -307,7 +330,9 @@ impl Hnsw {
         if let Some(q) = &mut index.quant {
             q.trained_below = q.trained_below.min(next);
         }
-        index.check_invariants().map_err(LoadError::Corrupt)?;
+        index
+            .check_invariants_impl(keep_vectors)
+            .map_err(LoadError::Corrupt)?;
         Ok(index)
     }
 }

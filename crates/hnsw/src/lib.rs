@@ -43,6 +43,8 @@ mod compact;
 mod connectivity;
 pub mod distance;
 mod io;
+#[cfg(unix)]
+mod ondisk;
 mod quant;
 mod repair;
 mod rng;
@@ -56,6 +58,8 @@ pub use brute::{exact_search, recall_at_k};
 pub use connectivity::LayerConnectivity;
 pub use distance::{Metric, dot, l2_squared, normalize};
 pub use io::LoadError;
+#[cfg(unix)]
+pub use ondisk::{CodeIndex, CodeIndexBytes, CodeSearchScratch, Rerank, VectorFile};
 pub use quant::{Quantization, QuantizationDrift};
 pub use search::SearchScratch;
 pub use segments::{Chunked, DeleteError, Merged, Segments};
@@ -227,6 +231,78 @@ thread_local! {
     pub(crate) static SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
 }
 
+/// Greedy descent through the upper layers from `entry`, then a beam of
+/// `ef` on the base layer; leaves the beam in `scratch.results`.
+#[inline(always)]
+fn walk_graph<G: Layers, Q: QueryDistance, F: Fn(u32) -> bool>(
+    graph: &G,
+    entry: u32,
+    max_level: usize,
+    dist: &Q,
+    ef: usize,
+    filter: &F,
+    scratch: &mut SearchScratch,
+) {
+    let mut cur = Cand {
+        dist: dist.dist(entry),
+        id: entry,
+    };
+    for level in (1..=max_level).rev() {
+        cur = greedy(graph, dist, cur, level);
+    }
+    search_layer(graph, dist, cur, ef, 0, scratch, filter);
+}
+
+/// [`walk_graph`] with distances computed on the codes of `q`; leaves the
+/// beam, scored by code distance, in `scratch.results`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn walk_codes<G: Layers, F: Fn(u32) -> bool>(
+    graph: &G,
+    entry: u32,
+    max_level: usize,
+    q: &Quantized,
+    metric: Metric,
+    query: &[f32],
+    ef: usize,
+    filter: &F,
+    scratch: &mut SearchScratch,
+) {
+    let mut buf = std::mem::take(&mut scratch.query_buf);
+    let offset = q.codebook.prepare(metric, query, &mut buf);
+    let codes = &*q.codes;
+    match (&*q.codebook, metric) {
+        (Codebook::Sq8 { .. }, Metric::InnerProduct) => {
+            let weights = &buf[..];
+            let dist = Sq8Ip {
+                codes,
+                weights,
+                offset,
+            };
+            walk_graph(graph, entry, max_level, &dist, ef, filter, scratch);
+        }
+        (Codebook::Sq8 { .. }, Metric::L2) => {
+            let (query, weights) = buf.split_at(query.len());
+            let dist = Sq8L2 {
+                codes,
+                query,
+                weights,
+            };
+            walk_graph(graph, entry, max_level, &dist, ef, filter, scratch);
+        }
+        (Codebook::Pq { .. }, _) => {
+            let tables = buf.as_chunks::<PQ_CENTROIDS>().0;
+            let dist = PqDistance {
+                codes,
+                tables,
+                offset,
+            };
+            walk_graph(graph, entry, max_level, &dist, ef, filter, scratch);
+        }
+    }
+    scratch.query_buf = buf;
+}
+
 impl Hnsw {
     /// Builds an index over `data`, `data.len() / dim` row-major vectors.
     /// For [`Metric::InnerProduct`], normalise the vectors first if you want
@@ -260,7 +336,17 @@ impl Hnsw {
     /// is learned from the stored vectors (on all cores) and every vector
     /// encoded; the graph is unchanged. [`Quantization::None`] drops the
     /// codes.
-    pub fn with_quantization(mut self, quantization: Quantization) -> Result<Self, BuildError> {
+    pub fn with_quantization(self, quantization: Quantization) -> Result<Self, BuildError> {
+        self.with_quantization_seed(quantization, HnswParams::default().seed)
+    }
+
+    /// [`with_quantization`](Self::with_quantization) with the PQ k-means
+    /// initialisation drawn from `seed` (SQ8 has no randomness).
+    pub fn with_quantization_seed(
+        mut self,
+        quantization: Quantization,
+        seed: u64,
+    ) -> Result<Self, BuildError> {
         if quantization == self.quantization() {
             return Ok(self);
         }
@@ -268,7 +354,7 @@ impl Hnsw {
             quantization,
             &self.vectors,
             self.dim,
-            HnswParams::default().seed,
+            seed,
             build_threads(0),
         )?;
         self.quant = cb.map(|cb| Quantized {
@@ -691,39 +777,17 @@ impl Hnsw {
             }
             Some(q) => {
                 // Walk on the codes, then re-score the whole beam exactly.
-                let mut buf = std::mem::take(&mut scratch.query_buf);
-                let offset = q.codebook.prepare(self.metric, query, &mut buf);
-                let codes = &*q.codes;
-                match (&*q.codebook, self.metric) {
-                    (Codebook::Sq8 { .. }, Metric::InnerProduct) => {
-                        let weights = &buf[..];
-                        let dist = Sq8Ip {
-                            codes,
-                            weights,
-                            offset,
-                        };
-                        self.walk(&dist, ef, filter, scratch);
-                    }
-                    (Codebook::Sq8 { .. }, Metric::L2) => {
-                        let (query, weights) = buf.split_at(self.dim);
-                        let dist = Sq8L2 {
-                            codes,
-                            query,
-                            weights,
-                        };
-                        self.walk(&dist, ef, filter, scratch);
-                    }
-                    (Codebook::Pq { .. }, _) => {
-                        let tables = buf.as_chunks::<PQ_CENTROIDS>().0;
-                        let dist = PqDistance {
-                            codes,
-                            tables,
-                            offset,
-                        };
-                        self.walk(&dist, ef, filter, scratch);
-                    }
-                }
-                scratch.query_buf = buf;
+                walk_codes(
+                    self,
+                    self.entry_point,
+                    self.max_level,
+                    q,
+                    self.metric,
+                    query,
+                    ef,
+                    filter,
+                    scratch,
+                );
                 out.extend(scratch.results.drain().map(|c| Neighbor {
                     id: c.id,
                     distance: D::eval(query, vectors.get(c.id)),
@@ -745,14 +809,15 @@ impl Hnsw {
         filter: &F,
         scratch: &mut SearchScratch,
     ) {
-        let mut cur = Cand {
-            dist: dist.dist(self.entry_point),
-            id: self.entry_point,
-        };
-        for level in (1..=self.max_level).rev() {
-            cur = greedy(self, dist, cur, level);
-        }
-        search_layer(self, dist, cur, ef, 0, scratch, filter);
+        walk_graph(
+            self,
+            self.entry_point,
+            self.max_level,
+            dist,
+            ef,
+            filter,
+            scratch,
+        );
     }
 
     /// Exact top-k by linear scan over the stored vectors (ids are labels).
@@ -812,8 +877,16 @@ impl Hnsw {
     /// deserialising, so a corrupt file is rejected up front instead of
     /// panicking later on the query path.
     pub fn check_invariants(&self) -> Result<(), String> {
+        self.check_invariants_impl(true)
+    }
+
+    /// [`check_invariants`](Self::check_invariants); with `vectors` false,
+    /// the vector array is expected to be empty (an index loaded only to
+    /// become a [`CodeIndex`]).
+    pub(crate) fn check_invariants_impl(&self, vectors: bool) -> Result<(), String> {
         let n = self.len;
-        if self.vectors.len() != n * self.dim
+        let vector_len = if vectors { n * self.dim } else { 0 };
+        if self.vectors.len() != vector_len
             || self.levels.len() != n
             || self.upper_offsets.len() != n
             || self.layer0.len() != n * (1 + 2 * self.m)
