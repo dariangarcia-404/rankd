@@ -44,7 +44,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::auth::{Auth, Verdict};
+use crate::auth::{Auth, FailureLimiter, Verdict};
 use crate::catalog::{DeleteError, InsertError, NewItem};
 use crate::metrics::{Metrics, Outcome};
 use crate::pipeline::{self, Engine, EngineError, Request, Scratch};
@@ -135,6 +135,7 @@ pub struct AppState {
     auth: Auth,
     /// Requests refused with 401 or 403.
     auth_failures: AtomicU64,
+    limiter: FailureLimiter,
 }
 
 impl AppState {
@@ -149,7 +150,19 @@ impl AppState {
             in_flight: AtomicUsize::new(0),
             auth: Auth::Open,
             auth_failures: AtomicU64::new(0),
+            limiter: FailureLimiter::default(),
         }
+    }
+
+    /// This state with `limiter` counting failed attempts.
+    #[must_use]
+    pub fn with_limiter(self, limiter: FailureLimiter) -> Self {
+        Self { limiter, ..self }
+    }
+
+    #[must_use]
+    pub fn auth(&self) -> &Auth {
+        &self.auth
     }
 
     /// This state with `auth` guarding the routes.
@@ -218,21 +231,48 @@ async fn authorize_write(
 
 /// Runs the route if `state.auth` lets this request through. Refusals carry
 /// no detail: the same body whether the header was missing, malformed or
-/// held the wrong token.
+/// held the wrong token. A client address with too many recent failures
+/// gets 429 without its token being looked at.
 async fn authorize(
     state: &AppState,
     write: bool,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let needs_token = state.auth.needs_token(write);
+    let client = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let now = std::time::Instant::now();
+    if needs_token && let Err(wait) = state.limiter.check(client, now) {
+        let mut resp = error_response(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts");
+        let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        if let Ok(v) = header::HeaderValue::from_str(&secs.max(1).to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
     let header = req
         .headers()
         .get(header::AUTHORIZATION)
         .map(axum::http::HeaderValue::as_bytes);
-    match state.auth.check(write, header) {
-        Verdict::Allow => next.run(req).await,
+    match state.auth.check_at(write, header, now) {
+        Verdict::Allow => {
+            if needs_token {
+                state.limiter.record_success(client);
+            }
+            next.run(req).await
+        }
         Verdict::Unauthorized => {
             state.auth_failures.fetch_add(1, Ordering::Relaxed);
+            if let Some(d) = state.limiter.record_failure(client, now) {
+                tracing::warn!(
+                    client = ?client,
+                    lockout_s = d.as_secs_f64(),
+                    "too many failed auth attempts; client locked out"
+                );
+            }
             let mut resp = error_response(StatusCode::UNAUTHORIZED, "unauthorized");
             resp.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -569,6 +609,18 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             state.auth_failures.load(Ordering::Relaxed),
         ),
         (
+            "rankd_auth_throttled_total",
+            "counter",
+            "Requests refused with 429 because their address had too many failed attempts.",
+            state.limiter.throttled.load(Ordering::Relaxed),
+        ),
+        (
+            "rankd_auth_lockouts_total",
+            "counter",
+            "Lockouts started after repeated failed attempts.",
+            state.limiter.lockouts.load(Ordering::Relaxed),
+        ),
+        (
             "rankd_codebook_retrains_total",
             "counter",
             "Merges that learned the quantisation codebook again because of drift.",
@@ -581,6 +633,22 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             load(&stats.replayed),
         ),
     ];
+    if let Auth::Token { tokens, .. } = &state.auth {
+        extra.extend([
+            (
+                "rankd_auth_token_rotations_total",
+                "counter",
+                "Times the token file was re-read and held a new token.",
+                tokens.rotations.load(Ordering::Relaxed),
+            ),
+            (
+                "rankd_auth_token_reload_failures_total",
+                "counter",
+                "Re-reads of the token file that found no valid token (the current one was kept).",
+                tokens.reload_failures.load(Ordering::Relaxed),
+            ),
+        ]);
+    }
     if let Some(wal) = state.engine.wal() {
         let w = &wal.stats;
         extra.extend([
@@ -668,9 +736,13 @@ pub async fn serve(
             tracing::warn!(error = %e, "failed to set TCP_NODELAY");
         }
     });
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown)
-        .await
+    // The peer address keys the failed-attempt limiter.
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
 }
 
 #[cfg(test)]

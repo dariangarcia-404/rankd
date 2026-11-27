@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rankd::auth::{Auth, Token};
+use rankd::auth::{Auth, FailureLimiter, LimiterConfig, Reload, Token, TokenSet};
 use rankd::catalog::MergeConfig;
 use rankd::server::{AppState, ComputePool, Executor};
 use rankd::wal::FsyncPolicy;
@@ -268,6 +268,22 @@ struct ServeArgs {
     /// Serve the write routes without authentication (for local testing).
     #[arg(long, conflicts_with_all = ["auth_token_file", "auth_reads"])]
     insecure_open_writes: bool,
+    /// After the token file changes (re-read on SIGHUP, or when its
+    /// modification time, size or inode changes), the previous token stays
+    /// valid this long, so clients can switch over. 0: at once.
+    #[arg(long, default_value_t = 300)]
+    auth_token_grace_s: u64,
+    /// How often to check the token file for changes (milliseconds; 0: only
+    /// on SIGHUP).
+    #[arg(long, default_value_t = 5000)]
+    auth_token_poll_ms: u64,
+    /// Failed token attempts from one address, within a minute, before it
+    /// is locked out of the routes that need a token (429, for 1 s doubling
+    /// with each further failure, up to `--auth-lockout-max-s`). 0: no limit.
+    #[arg(long, default_value_t = 10)]
+    auth_max_failures: u32,
+    #[arg(long, default_value_t = 300)]
+    auth_lockout_max_s: u64,
 }
 
 /// The route policy from the flags and environment. The token never comes
@@ -278,25 +294,26 @@ fn auth_from(args: &ServeArgs) -> Result<Auth> {
         .auth_token_file
         .clone()
         .or_else(|| std::env::var_os("RANKD_AUTH_TOKEN_FILE").map(PathBuf::from));
-    let token = match (env_token, file) {
+    let grace = std::time::Duration::from_secs(args.auth_token_grace_s);
+    let tokens = match (env_token, file) {
         (Some(_), Some(_)) => {
             anyhow::bail!("set the auth token through RANKD_AUTH_TOKEN or a token file, not both")
         }
-        (Some(t), None) => Some(Token::new(&t).context("RANKD_AUTH_TOKEN")?),
-        (None, Some(path)) => Some(Token::from_file(&path)?),
+        (Some(t), None) => Some(TokenSet::fixed(Token::new(&t).context("RANKD_AUTH_TOKEN")?)),
+        (None, Some(path)) => Some(TokenSet::from_file(&path, grace)?),
         (None, None) => None,
     };
-    Ok(match token {
+    Ok(match tokens {
         _ if args.insecure_open_writes => {
             anyhow::ensure!(
-                token.is_none(),
+                tokens.is_none(),
                 "--insecure-open-writes conflicts with a configured auth token"
             );
             tracing::warn!("write routes are open to anyone who can reach the port");
             Auth::Open
         }
-        Some(token) => Auth::Token {
-            token,
+        Some(tokens) => Auth::Token {
+            tokens: Arc::new(tokens),
             reads: args.auth_reads,
         },
         None => {
@@ -307,6 +324,57 @@ fn auth_from(args: &ServeArgs) -> Result<Auth> {
             Auth::ReadOnly
         }
     })
+}
+
+fn log_reload(result: anyhow::Result<Reload>, trigger: &str) {
+    match result {
+        Ok(Reload::Rotated) => tracing::info!(trigger, "auth token rotated"),
+        Ok(Reload::Unchanged) => tracing::info!(trigger, "auth token file re-read; unchanged"),
+        Ok(Reload::NotReloadable) => tracing::warn!(
+            trigger,
+            "the auth token comes from RANKD_AUTH_TOKEN and cannot be reloaded; use a token file"
+        ),
+        Err(e) => tracing::error!(
+            trigger,
+            error = format!("{e:#}"),
+            "auth token reload failed; keeping the current token"
+        ),
+    }
+}
+
+#[cfg(unix)]
+type Hangup = Option<tokio::signal::unix::Signal>;
+#[cfg(not(unix))]
+type Hangup = ();
+
+/// Re-reads the token file on SIGHUP and when it changes on disk.
+#[cfg_attr(not(unix), allow(unused_variables, unused_mut))]
+async fn watch_token(tokens: Arc<TokenSet>, poll: std::time::Duration, mut hup: Hangup) {
+    loop {
+        #[cfg(unix)]
+        let hangup = async {
+            match hup.as_mut() {
+                Some(h) => h.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let hangup = std::future::pending::<Option<()>>();
+        let tick = async {
+            if poll.is_zero() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(poll).await;
+        };
+        tokio::select! {
+            _ = hangup => log_reload(tokens.reload(Instant::now()), "SIGHUP"),
+            () = tick => {
+                if let Some(r) = tokens.reload_if_changed(Instant::now()).transpose() {
+                    log_reload(r, "file changed");
+                }
+            }
+        }
+    }
 }
 
 fn save_snapshot(engine: &Engine, only_if_changed: bool, reason: &str) {
@@ -363,7 +431,20 @@ fn serve(args: &ServeArgs) -> Result<()> {
             Executor::Pool(ComputePool::new(Arc::clone(&engine), threads, args.queue))
         }
     };
-    let state = Arc::new(AppState::new(Arc::clone(&engine), executor).with_auth(auth));
+    let limiter = FailureLimiter::new(LimiterConfig {
+        max_failures: args.auth_max_failures,
+        max_lockout: std::time::Duration::from_secs(args.auth_lockout_max_s.max(1)),
+        ..LimiterConfig::default()
+    });
+    let token_watch = match &auth {
+        Auth::Token { tokens, .. } if tokens.source().is_some() => Some(Arc::clone(tokens)),
+        _ => None,
+    };
+    let state = Arc::new(
+        AppState::new(Arc::clone(&engine), executor)
+            .with_auth(auth)
+            .with_limiter(limiter),
+    );
     let io_threads = if args.io_threads == 0 {
         cores()
     } else {
@@ -374,6 +455,19 @@ fn serve(args: &ServeArgs) -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
+        if let Some(tokens) = token_watch {
+            // Registered before the listener exists, so a SIGHUP sent once
+            // the server listens never takes the default action (exit).
+            #[cfg(unix)]
+            let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+            #[cfg(not(unix))]
+            let hup = ();
+            tokio::spawn(watch_token(
+                tokens,
+                std::time::Duration::from_millis(args.auth_token_poll_ms),
+                hup,
+            ));
+        }
         let listener = tokio::net::TcpListener::bind(args.addr).await?;
         tracing::info!(addr = %listener.local_addr()?, io_threads, "listening");
         // SIGINT or SIGTERM: stop accepting, drain, then (after the

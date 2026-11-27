@@ -295,10 +295,7 @@ fn writes() -> Vec<HttpRequest<Body>> {
 #[tokio::test]
 async fn write_routes_need_the_token() {
     let token = rankd::auth::Token::new(TOKEN).unwrap();
-    let state = authed(rankd::auth::Auth::Token {
-        token,
-        reads: false,
-    });
+    let state = authed(rankd::auth::Auth::token(token, false));
     let mut refused = 0;
     for bad in [None, Some("wrong-token-0123456789abc"), Some("")] {
         for req in writes() {
@@ -346,7 +343,7 @@ async fn write_routes_need_the_token() {
 #[tokio::test]
 async fn read_routes_can_require_the_token() {
     let token = rankd::auth::Token::new(TOKEN).unwrap();
-    let state = authed(rankd::auth::Auth::Token { token, reads: true });
+    let state = authed(rankd::auth::Auth::token(token, true));
     for uri in ["/health", "/metrics", "/recommend?user_id=1"] {
         assert_eq!(call(&state, get(uri)).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(
@@ -371,4 +368,70 @@ async fn read_only_server_refuses_writes() {
     }
     assert_eq!(state.engine.n_items(), 300);
     assert_eq!(call(&state, get("/health")).await.0, StatusCode::OK);
+}
+
+fn from(mut req: HttpRequest<Body>, ip: [u8; 4]) -> HttpRequest<Body> {
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            ip, 40000,
+        ))));
+    req
+}
+
+/// Repeated wrong tokens lock that address out (429, the token not even
+/// compared, so the right one is refused too); other addresses and routes
+/// that need no token are unaffected; the metrics count it.
+#[tokio::test]
+async fn failed_attempts_lock_the_address_out() {
+    use rankd::auth::{FailureLimiter, LimiterConfig};
+    let token = rankd::auth::Token::new(TOKEN).unwrap();
+    let state = Arc::new(
+        AppState::new(engine(), Executor::Inline)
+            .with_auth(rankd::auth::Auth::token(token, false))
+            .with_limiter(FailureLimiter::new(LimiterConfig {
+                max_failures: 3,
+                base_lockout: std::time::Duration::from_secs(60),
+                ..LimiterConfig::default()
+            })),
+    );
+    let attacker = [10, 0, 0, 1];
+    let delete = |id: u32| {
+        HttpRequest::delete(format!("/items/{id}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    for _ in 0..3 {
+        let req = from(with_token(delete(1), "wrong-token-0123456789abc"), attacker);
+        assert_eq!(call(&state, req).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let resp = router(Arc::clone(&state))
+        .oneshot(from(with_token(delete(1), TOKEN), attacker))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((59..=60).contains(&retry), "{retry}");
+    assert!(state.engine.items().contains(1));
+    // Another address is not affected, and its success does not unlock the
+    // first.
+    let (status, _) = call(&state, from(with_token(delete(1), TOKEN), [10, 0, 0, 2])).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&state, from(with_token(delete(2), TOKEN), attacker)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Reads need no token here and stay open to the locked-out address.
+    let (status, body) = call(&state, from(get("/metrics"), attacker)).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(body).unwrap();
+    for line in [
+        "rankd_auth_failures_total 3",
+        "rankd_auth_lockouts_total 1",
+        "rankd_auth_throttled_total 2",
+        "rankd_auth_token_rotations_total 0",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
 }

@@ -122,6 +122,19 @@ them, for local experiments). A missing, malformed or wrong token gets the
 same `401` with `WWW-Authenticate: Bearer` and the body
 `{"error":"unauthorized"}`; the comparison runs in constant time.
 
+A token from a file can be rotated without a restart: replace the file
+(write a new one and rename it over the old, so the server never reads half
+a token) and send `SIGHUP`, or wait for the next poll
+(`--auth-token-poll-ms`, 5,000; it compares modification time, size and
+inode). The new token works at once and the old one for
+`--auth-token-grace-s` (300) more; a file that no longer holds a valid token
+is logged and ignored. A token from `RANKD_AUTH_TOKEN` cannot be rotated.
+After `--auth-max-failures` (10) wrong tokens from one address within a
+minute, that address gets `429` with `Retry-After` on the routes that need
+a token for 1 s, doubling with each further failure up to
+`--auth-lockout-max-s` (300); while it is locked out its token is not
+checked at all, and a correct token clears its count.
+
 ### MovieLens
 
 `train/rankd_train/movielens.py` reads MovieLens rating files that you
@@ -162,7 +175,7 @@ crates/rankd/    serving engine
   src/snapshot.rs   durable catalog snapshots: format, CRC-32, atomic replace
   src/wal.rs        write-ahead log: framing, header checksums, torn-tail detection,
                     version 1 migration, fsync policies
-  src/auth.rs       bearer-token check, constant-time comparison
+  src/auth.rs       bearer tokens: constant-time check, rotation, failed-attempt limiter
   src/server.rs     axum handlers, inline and bounded-pool executors
   src/metrics.rs    lock-free Prometheus histograms
   src/bin/          loadgen, index-bench, insert-bench, wal-bench, ablation
@@ -950,6 +963,19 @@ holds (its time depends only on the token's length), and every refusal
 has the same body, so neither timing nor responses tell a client how close
 it was. Snapshot failures no longer echo the I/O error to the client.
 
+The accepted tokens live behind an `arc-swap` pointer: the current one,
+and after a rotation the previous one with the instant its grace period
+ends. A request compares against both (both comparisons always run), so a
+rotation never pauses requests and needs no lock. Re-reading happens on a
+tokio task that waits for `SIGHUP` or the poll timer; the signal handler is
+installed before the server listens, so a `SIGHUP` can no longer kill it.
+Failed attempts are counted per peer IP address in a mutex-guarded map
+(at most 10,000 addresses, the quietest dropped first) whose size is
+mirrored in an atomic, so as long as nobody fails a token, requests never
+take the lock. A locked-out address is refused before its token is
+compared, which is what makes the lockout slow down guessing rather than
+only report it.
+
 **Codebook drift: measured by quantisation error, retrained at merge.**
 The index remembers the label below which nodes were in the data its SQ8
 ranges or PQ centroids were learned from. After each merge, the mean
@@ -1023,8 +1049,8 @@ across candidates and do not inherit the logging policy's position effect.
   LSM-style, each with its own snapshot, so the write-ahead log could be
   cut per segment.
 * Auth: TLS in front (the token travels in clear over plain HTTP), tokens
-  from a secret store with rotation, per-client tokens with scopes, and rate
-  limiting of failed attempts.
+  from a secret store, per-client tokens with scopes, and failed-attempt
+  limits keyed by client identity rather than by address.
 * Candidate generation from more than one source (ANN, trending, recently
   engaged), merged before ranking.
 * Model rollout: versioned artifacts, parity and shadow traffic before a
@@ -1080,10 +1106,22 @@ across candidates and do not inherit the logging policy's position effect.
   60 s snapshot interval and the measured insert rates it stays small, but
   nothing bounds it if snapshots keep failing.
 * Auth is one shared token over plain HTTP: no TLS (the token crosses the
-  network in clear unless something in front terminates TLS), no rotation
-  without a restart, no per-client identity or scopes, and no rate limit
-  on failed attempts. The token in `RANKD_AUTH_TOKEN` is visible to the
-  same user through the process environment; the file is the better source.
+  network in clear unless something in front terminates TLS), and no
+  per-client identity or scopes. A token file can now be rotated without a
+  restart (on `SIGHUP` or when the file changes, with a grace period for the
+  old token), and wrong tokens lock the sending address out with a
+  doubling backoff. What that does not cover: only one previous token is
+  kept, so two rotations within one grace period cut off the first token
+  early; a file rewritten in place (not renamed) can be read half-written,
+  and a half that is itself a valid token is accepted until the next
+  change; the lockout is per IP address, so clients behind one proxy or NAT
+  share it (an attacker there can lock legitimate clients out, and
+  `--auth-max-failures 0` turns it off), while an attacker with many
+  addresses (an IPv6 /64, a botnet) gets 10 guesses per address per
+  lockout cycle; and nothing limits request rates in general, only failed
+  tokens. A token from `RANKD_AUTH_TOKEN` cannot be rotated and is visible
+  to the same user through the process environment; the file is the better
+  source.
 * Quantisation keeps the f32 vectors resident (see Design decisions), so it
   adds memory rather than saving it here. Codebooks are retrained only at
   merges, and only when the quantisation-error ratio crosses a fixed
@@ -1149,7 +1187,11 @@ periodic snapshots cut the log), kill it with SIGKILL three times and check
 every acknowledged insert and delete after each restart, auth tests
 (missing, malformed and wrong tokens get identical 401s and change nothing,
 reads can be protected, a server without a token refuses writes with 403,
-the token is not in `ps` output), codebook drift (drifted inserts raise the
+the token is not in `ps` output; on the real binary, a token file rotated
+by `SIGHUP` and by polling, the old token accepted during the grace period
+and refused after it, a broken file ignored; repeated wrong tokens locking
+one address out with 429 while others and open reads are unaffected, the
+backoff doubling to its cap, the window and a correct token resetting it), codebook drift (drifted inserts raise the
 error ratio and are retrained at the next merge, in-distribution ones are
 not, the codebook's age survives a snapshot; retraining restores recall
 on a synthetic set where the build-time codes lose it), compaction keeping

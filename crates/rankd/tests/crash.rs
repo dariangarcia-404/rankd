@@ -35,13 +35,24 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path, extra: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rankd"))
-            .args(["serve", "--artifacts"])
+        Self::start_with(dir, extra, true)
+    }
+
+    /// `env_token`: pass [`TOKEN`] in `RANKD_AUTH_TOKEN` (otherwise `extra`
+    /// names a token file).
+    fn start_with(dir: &Path, extra: &[&str], env_token: bool) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rankd"));
+        cmd.args(["serve", "--artifacts"])
             .arg(fixture())
             .args(["--addr", "127.0.0.1:0", "--io-threads", "2", "--snapshot"])
             .arg(dir.join("catalog.snap"))
             .args(extra)
-            .env("RANKD_AUTH_TOKEN", TOKEN)
+            .env_remove("RANKD_AUTH_TOKEN")
+            .env_remove("RANKD_AUTH_TOKEN_FILE");
+        if env_token {
+            cmd.env("RANKD_AUTH_TOKEN", TOKEN);
+        }
+        let mut child = cmd
             .env("NO_COLOR", "1")
             .env("RUST_LOG", "info")
             .stdin(Stdio::null())
@@ -331,6 +342,150 @@ fn writes_need_the_token() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&ps.stdout).contains(TOKEN));
+    server.kill9();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Sends `DELETE /items/{id}` with `token`; returns the status.
+fn delete_with(addr: SocketAddr, id: u64, token: &str) -> u16 {
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "DELETE /items/{id} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\
+         Authorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    resp.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The token file is re-read on SIGHUP and when it changes on disk; the old
+/// token keeps working for the grace period, then stops; a broken file is
+/// ignored.
+#[test]
+fn token_rotation_without_restart() {
+    const NEW: &str = "rotated-token-abcdefghijkl";
+    const NEWER: &str = "rotated-again-mnopqrstuvwx";
+    let dir = temp_dir("crash-rotate");
+    let token_file = dir.join("token");
+    let replace = |text: &str| {
+        let tmp = dir.join("token.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, &token_file).unwrap();
+    };
+    replace(&format!("{TOKEN}\n"));
+    let tf = token_file.to_str().unwrap().to_owned();
+    // No polling: only SIGHUP reloads.
+    let server = Server::start_with(
+        &dir,
+        &[
+            "--snapshot-interval-s",
+            "0",
+            "--auth-token-file",
+            &tf,
+            "--auth-token-grace-s",
+            "2",
+            "--auth-token-poll-ms",
+            "0",
+        ],
+        false,
+    );
+    let addr = server.addr;
+    let pid = server.child.id().to_string();
+    let hup = || {
+        let ok = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+        assert!(ok.success());
+    };
+    assert_eq!(delete_with(addr, 1, TOKEN), 200);
+    replace(&format!("{NEW}\n"));
+    // Not polled: the new token is unknown until the signal.
+    assert_eq!(delete_with(addr, 2, NEW), 401);
+    hup();
+    wait_for("rotation on SIGHUP", || {
+        server.log_contains("auth token rotated")
+    });
+    let rotated = Instant::now();
+    assert_eq!(delete_with(addr, 2, NEW), 200);
+    // The old token during the grace period, then not.
+    assert_eq!(delete_with(addr, 3, TOKEN), 200);
+    std::thread::sleep(
+        Duration::from_secs(2).saturating_sub(rotated.elapsed()) + Duration::from_millis(200),
+    );
+    assert_eq!(delete_with(addr, 4, TOKEN), 401);
+    assert_eq!(delete_with(addr, 4, NEW), 200);
+    // A broken file is reported and ignored; the server keeps running.
+    replace("short\n");
+    hup();
+    wait_for("failed reload", || {
+        server.log_contains("auth token reload failed")
+    });
+    assert_eq!(delete_with(addr, 5, NEW), 200);
+    server.kill9();
+
+    // With polling, a changed file is picked up without a signal.
+    replace(&format!("{NEW}\n"));
+    let server = Server::start_with(
+        &dir,
+        &[
+            "--snapshot-interval-s",
+            "0",
+            "--auth-token-file",
+            &tf,
+            "--auth-token-grace-s",
+            "0",
+            "--auth-token-poll-ms",
+            "50",
+        ],
+        false,
+    );
+    let addr = server.addr;
+    assert_eq!(delete_with(addr, 6, NEW), 200);
+    replace(&format!("{NEWER}\n"));
+    wait_for("rotation by polling", || {
+        server.log_contains("auth token rotated")
+    });
+    assert_eq!(delete_with(addr, 7, NEWER), 200);
+    // No grace period: the old token is refused at once.
+    assert_eq!(delete_with(addr, 8, NEW), 401);
+    let (_, metrics) = http(addr, "GET", "/metrics", "").unwrap();
+    assert!(
+        metrics.contains("rankd_auth_token_rotations_total 1"),
+        "{metrics}"
+    );
+    server.kill9();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Repeated wrong tokens from one address lock it out with 429, the right
+/// token included, over the real server.
+#[test]
+fn failed_attempts_are_rate_limited() {
+    let dir = temp_dir("crash-ratelimit");
+    let server = Server::start(
+        &dir,
+        &["--snapshot-interval-s", "0", "--auth-max-failures", "5"],
+    );
+    let addr = server.addr;
+    for _ in 0..5 {
+        assert_eq!(delete_with(addr, 1, "wrong-token-0123456789abc"), 401);
+    }
+    assert_eq!(delete_with(addr, 1, TOKEN), 429);
+    // Reads are open on this server and not affected.
+    assert_eq!(health(addr)["deleted_items"], 0);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(delete_with(addr, 1, TOKEN), 200);
     server.kill9();
     std::fs::remove_dir_all(&dir).unwrap();
 }
