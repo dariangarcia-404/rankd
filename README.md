@@ -13,7 +13,11 @@ On an Apple M5 Max, one request (200 candidates, 100k items) takes about
 at a p99 of 0.31 ms measured from the client, and 40,000 at 0.33 ms; it
 saturates between 40,000 and 44,000. Items can be added while it serves
 (`POST /items`); at 1,000 inserts/s the in-process p99 grows by about 14 µs.
-Every number in this README
+Items can be deleted (`DELETE /items/{id}`): tombstones filtered inside the
+graph walk, removed from the graph at the next merge. The catalog is
+snapshotted to a versioned, checksummed file and reloaded on start-up, and
+the graph walk can run on int8 or product-quantised codes with an exact
+re-score. Every number in this README
 comes from a run of `scripts/bench.sh` or `cargo bench` on that machine; see
 [Results](#results).
 
@@ -54,9 +58,14 @@ curl -s localhost:8080/recommend -d '{"user_id": 42, "k": 5}'
 curl -s 'localhost:8080/recommend?user_id=42&k=5&diversity=0'
 curl -s localhost:8080/metrics | grep 'stage="total"'
 
-# 4. Add an item at runtime; it is retrievable by the next request.
+# 4. Add an item at runtime; it is retrievable by the next request. Delete one.
 python3 -c 'import json; print(json.dumps({"items": [{"embedding": [0.1] * 64, "category": 3}]}))' \
   | curl -s localhost:8080/items -d @-
+curl -s -X DELETE localhost:8080/items/17
+
+# 5. Keep the catalog (inserts, deletes, the built graph) across restarts,
+#    and walk the graph on int8 codes.
+cargo run --release -- serve --artifacts artifacts --snapshot catalog.snap --quantization sq8
 ```
 
 A request accepts `user_id` (required), `k` (10), `candidates` (200),
@@ -73,7 +82,19 @@ like the trained ones. New items are searched exactly until a background
 thread merges them into the graph (see [Online inserts](#online-inserts));
 the ranker scores them with their own features and a cold-start item
 embedding, the mean of the trained ones. The server refuses inserts with 503
-and `Retry-After` while too many items wait for a merge.
+and `Retry-After` while too many items wait for a merge. Ids are assigned in
+order and never reused.
+
+`DELETE /items/{id}` removes an item (trained or inserted) from every
+request from the next one on, and answers 404 for unknown or already deleted
+ids; see [Deletes](#deletes).
+
+With `--snapshot PATH` the server loads the catalog from `PATH` if it exists
+(skipping the index build) and writes it at start-up, every
+`--snapshot-interval-s` (60) if it changed, on `POST /snapshot`, and on
+shutdown (SIGINT or SIGTERM); see [Snapshots](#snapshots).
+`--quantization sq8|pq` (with `--pq-subspaces`) makes the graph walk read
+compressed codes; see [Compressed embeddings](#compressed-embeddings).
 
 ### MovieLens
 
@@ -102,20 +123,23 @@ crates/hnsw/     rankd-hnsw: the ANN index. No dependencies.
   src/search.rs     greedy descent, beam search, neighbour selection heuristic
   src/repair.rs     post-build repair: in-degree floor, strong connectivity
   src/connectivity.rs per-layer reachability diagnostics
-  src/segments.rs   online inserts: frozen graph + exact delta snapshots
-  src/lib.rs        frozen read-only layout, search API, extend, invariant checks
+  src/quant.rs      SQ8 and PQ codebooks, asymmetric code distances
+  src/compact.rs    removal of deleted nodes, re-linking their neighbourhoods
+  src/segments.rs   inserts and deletes: frozen graph + exact delta + tombstones
+  src/lib.rs        frozen read-only layout, labels, search API, extend, invariants
   src/io.rs         versioned binary format, validated on load
   tests/            proptest properties
 crates/rankd/    serving engine
   src/model/        pure-Rust Linear / Embedding, DLRM ranker, user tower
   src/pipeline.rs   the five stages, request validation, per-stage timing
-  src/catalog.rs    live item catalog: lock-free snapshots, inserts, merges
+  src/catalog.rs    live item catalog: lock-free snapshots, inserts, deletes, merges
+  src/snapshot.rs   durable catalog snapshots: format, CRC-32, atomic replace
   src/server.rs     axum handlers, inline and bounded-pool executors
   src/metrics.rs    lock-free Prometheus histograms
-  src/bin/          loadgen, index-bench, insert-bench
+  src/bin/          loadgen, index-bench, insert-bench, ablation
   tests/            parity, pipeline and HTTP tests on committed tiny fixtures
-train/           data generation, training, export (PyTorch)
-scripts/bench.sh reproduces the Results section
+train/           data generation, training, export (PyTorch), ground truth export
+scripts/         bench.sh and bench-storage.sh reproduce the Results section
 ```
 
 ## Results
@@ -139,8 +163,21 @@ criterion section with:
 
 ```sh
 GEOMETRY=1 scripts/bench.sh   # writes bench-results/; about 15 minutes
+scripts/bench-storage.sh      # quantisation, deletes, snapshots, ablation; about 8 minutes
 cargo bench                   # criterion micro-benchmarks
 ```
+
+The sections [Compressed embeddings](#compressed-embeddings) to
+[What each stage buys](#what-each-stage-buys) come from one later run of
+`scripts/bench-storage.sh` (commit `40936c6`), which starts each part only
+when the 1-minute load average is below 3 and no local LLM server is using
+CPU, and records `uptime` around it (load 1.5 to 4.4 during the parts; raw
+output in `results/`, one file per part). That run's f32 index latencies
+are up to 10% above the table above (same recall); three alternating runs of the
+index benchmark built before and after these changes
+([`results/f32-regression.txt`](results/f32-regression.txt)) show no
+measurable change in the f32 search path (12.9 to 14.0 µs p50 at
+ef_search=64 for both).
 
 ### Model quality
 
@@ -292,7 +329,144 @@ the data: every inserted item is a near-copy of an existing one, so the
 true top 200 becomes a dense cluster of near-ties, which a beam of 200
 resolves worse; a fresh build has the same problem.
 
-### Embedding geometry decides ANN recall
+### Compressed embeddings
+
+`index-bench --quantization f32,sq8,pq32,pq16`: the same graph (M=16, built
+on f32), walked on each format, beam re-scored in f32; ground truth and
+queries as in the index section. SQ8 is one byte per dimension; PQ32 and
+PQ16 are 32 and 16 bytes per vector (2 and 4 dimensions per subspace, 256
+centroids each, k-means on a 32,768-vector sample).
+
+Memory per item (100,000 items, 64-d): f32 vectors 256 B, graph 142 B.
+
+| format | code B/item | walk reads per item (graph + vectors or codes) | resident per item | codebook train + encode |
+|---|---:|---:|---:|---:|
+| f32 | 0 | 398 B | 398 B | |
+| SQ8 | 64 | 206 B | 462 B | < 0.01 s |
+| PQ32 | 32 | 174 B | 430 B | 1.5 s |
+| PQ16 | 16 | 158 B | 414 B | 1.2 s |
+
+Recall and single-thread latency, 100,000 trained items
+([`results/quantization.txt`](results/quantization.txt)):
+
+| ef_search | f32 recall@10 / p50 / p99 µs | SQ8 | PQ32 | PQ16 |
+|---:|---:|---:|---:|---:|
+| 10 | 0.964 / 3.3 / 6.5 | 0.942 / 3.0 / 5.6 | 0.596 / 8.0 / 13.4 | 0.264 / 7.5 / 11.2 |
+| 32 | 0.994 / 7.8 / 12.4 | 0.994 / 7.0 / 11.3 | 0.902 / 12.8 / 17.6 | 0.489 / 12.8 / 18.5 |
+| 64 | 0.9988 / 14.0 / 20.5 | 0.9986 / 12.8 / 18.8 | 0.974 / 19.2 / 26.0 | 0.641 / 19.4 / 26.6 |
+| 128 | 0.9999 / 26.2 / 41.3 | 0.9999 / 24.1 / 34.8 | 0.9965 / 31.6 / 41.6 | 0.782 / 32.4 / 42.2 |
+| 256 | 1.0000 / 47.0 / 65.0 | 1.0000 / 45.0 / 67.9 | 1.0000 / 54.8 / 73.3 | 0.888 / 56.7 / 80.0 |
+
+| ef_search | f32 recall@200 / p50 µs | SQ8 | PQ32 | PQ16 |
+|---:|---:|---:|---:|---:|
+| 200 | 0.9974 / 35.3 | 0.9876 / 36.4 | 0.805 / 45.0 | 0.549 / 46.6 |
+| 300 | 0.9995 / 50.0 | 0.9995 / 53.1 | 0.933 / 63.0 | 0.670 / 65.5 |
+| 400 | 0.9999 / 65.7 | 0.9999 / 69.1 | 0.976 / 81.4 | 0.748 / 84.1 |
+| 600 | 1.0000 / 95.6 | 1.0000 / 100.0 | 0.996 / 116.0 | 0.842 / 121.1 |
+
+The same on 1,000,000 synthetic clustered unit vectors (`--synthetic
+1000000`; 256 MB of f32 vectors, 142 MB of graph, so the walk no longer
+fits in cache; a harder set, where recall@200 at ef=200 is 0.86 even in
+f32) ([`results/quantization-synthetic.txt`](results/quantization-synthetic.txt)):
+
+| ef_search | f32 recall@10 / p50 µs | SQ8 | PQ32 | PQ16 |
+|---:|---:|---:|---:|---:|
+| 32 | 0.991 / 27.8 | 0.992 / 24.3 | 0.983 / 34.7 | 0.844 / 23.0 |
+| 64 | 0.9993 / 45.6 | 0.9993 / 41.6 | 0.9990 / 51.9 | 0.983 / 36.5 |
+| 128 | 1.0000 / 86.2 | 1.0000 / 77.3 | 1.0000 / 94.5 | 1.0000 / 63.6 |
+| k=200, ef=200 | 0.862 / 141.7 | 0.862 / 126.6 | 0.840 / 149.1 | 0.728 / 99.8 |
+| k=200, ef=800 | 0.973 / 601.5 | 0.973 / 521.3 | 0.972 / 636.2 | 0.942 / 400.6 |
+
+End to end (`loadgen inproc`, one thread, 200 candidates, ef_search 200;
+[`results/inproc-quantization.txt`](results/inproc-quantization.txt)):
+retrieval p50 36.6 µs with f32, 36.7 µs with SQ8, 46.9 µs with PQ32; total
+p50 111.2, 110.2 and 120.6 µs.
+
+What this says:
+
+* **SQ8 costs no recall once the beam is at least 32 wide** (the re-score
+  fixes the order inside the beam; only at ef=10 does it lose 2 points of
+  recall@10, and at k=ef=200, where there is nothing to re-rank, 1 point of
+  recall@200). It halves the bytes the walk reads, which is worth 4 to 10%
+  of search time for k=10 on 100,000 items and 9 to 14% at every setting
+  on 1,000,000. For k=200 on 100,000 items it is 3 to 6% *slower*: the
+  vectors fit in cache, and re-scoring a beam of 200 or more in f32 costs
+  more than the cheaper walk saves. It changes nothing measurable in the
+  full pipeline at 100,000 items, where the ranker dominates.
+* **PQ is a loss here.** Each query first builds `m x 256` lookup tables
+  (most likely the bulk of its 4.7 µs extra over f32 at ef=10), and its
+  distances are too coarse for graph
+  navigation: the walk takes wrong turns that the re-score cannot undo,
+  so it needs a wider beam for the same recall. PQ32 at 100,000 items is
+  slower than f32 at every recall level. PQ16 on 1,000,000 vectors is the
+  one case where codes win on raw latency at a given beam (36.5 µs at
+  ef=64 against 45.6), but at equal recall it is still behind f32
+  (recall@10 1.0 at 63.6 µs against 0.9993 at 45.6 µs).
+* **None of it saves memory in this process**, because the f32 vectors stay
+  resident for the re-score, MMR, merges and snapshots: resident bytes per
+  item go up by the code size. The saving is real only if the f32 copy
+  moves to SSD (see What I would do for production). That is the honest
+  case for SQ8: the walk's working set drops from 398 to 206 bytes per
+  item, so at 10^8 items the hot set is 21 GB instead of 40 GB.
+
+The serving default stays f32; `--quantization sq8` is a safe choice with a
+beam of 32 or more.
+
+### Deletes
+
+`index-bench --delete-fractions`: a share of the 100,000 items is deleted
+(pseudo-randomly, fixed per id), and the index is queried three ways:
+tombstones only (deleted nodes still walked, never returned), after the
+merge that compacts them out, and a fresh build of the survivors. Ground
+truth is exact search over the survivors; one thread; compaction and the
+fresh build use 18 threads
+([`results/deletes.txt`](results/deletes.txt)).
+
+| deleted | index | recall@10, ef 64 | p50 / p99 µs | recall@200, ef 200 | p50 / p99 µs | build time |
+|---:|---|---:|---:|---:|---:|---:|
+| 1% | tombstones | 0.9988 | 12.5 / 18.1 | 0.9976 | 34.9 / 49.0 | |
+| 1% | compacted | 0.9984 | 12.4 / 20.3 | 0.9973 | 34.7 / 47.6 | 0.05 s |
+| 1% | fresh build | 0.9980 | 12.6 / 19.2 | 0.9978 | 34.9 / 47.6 | 0.59 s |
+| 10% | tombstones | 0.9989 | 13.5 / 19.7 | 0.9978 | 37.6 / 52.8 | |
+| 10% | compacted | 0.9928 | 12.5 / 20.2 | 0.9974 | 35.1 / 53.2 | 0.08 s |
+| 10% | fresh build | 0.9986 | 12.5 / 18.8 | 0.9980 | 34.5 / 46.5 | 0.48 s |
+| 30% | tombstones | 0.9992 | 16.5 / 24.0 | 0.9981 | 46.2 / 63.5 | |
+| 30% | compacted | 0.9984 | 12.1 / 17.8 | 0.9976 | 34.0 / 47.2 | 0.08 s |
+| 30% | fresh build | 0.9985 | 12.5 / 19.2 | 0.9977 | 34.3 / 45.6 | 0.36 s |
+| 50% | tombstones | 0.9998 | 21.9 / 30.7 | 0.9987 | 62.4 / 83.8 | |
+| 50% | compacted | 0.9993 | 12.7 / 18.1 | 0.9981 | 34.3 / 46.2 | 0.06 s |
+| 50% | fresh build | 0.9988 | 13.0 / 22.7 | 0.9985 | 35.4 / 48.3 | 0.23 s |
+
+Every compacted graph was strongly connected on every layer. Tombstones
+keep recall (the dead nodes are still walked, so a beam effectively covers
+more of the graph) but cost latency in proportion to the share deleted:
++8% at 10%, +32% at 30%, +68% at 50% against the fresh build. Compaction restores fresh-build
+latency and recall in 0.05 to 0.08 s, 4 to 12 times faster than
+rebuilding, with one exception I cannot explain yet: at 10% deleted,
+compacted recall@10 at ef=64 is 0.9928, half a point below the fresh
+build, while recall@200 and the other fractions match. With the default
+`--merge-threshold` of 1,024, a merge starts long before tombstones cost
+anything measurable.
+
+### Snapshots
+
+`scripts/bench-storage.sh` starts the server with `--snapshot` on an empty
+path, inserts 5,000 items, deletes 1,000, saves (`POST /snapshot`), changes
+one more batch, stops it with SIGTERM, and starts it again from the file
+([`results/snapshots.txt`](results/snapshots.txt)):
+
+| | f32 walk | SQ8 walk |
+|---|---:|---:|
+| first start: build the index from the artifacts | 0.59 s | 0.60 s |
+| snapshot of the 100,000 trained items | 39.8 MB, 0.08 s | 46.2 MB, 0.09 s |
+| `POST /snapshot`, 104,000 live items, 1,000 unmerged, 1,000 deleted | 41.7 MB, 0.09 s | 48.3 MB, 0.09 s |
+| snapshot on SIGTERM (105,000 items) | 41.9 MB, 0.09 s | 48.6 MB, 0.09 s |
+| restart from the snapshot (`load_s`, including CRC and validation) | 0.053 s | 0.056 s |
+
+A restart from a snapshot is 11 times faster than building the index, and
+keeps everything inserted and deleted up to the last snapshot.
+
+
 
 Earlier versions of the two-tower model gave recall@10 between 0.2 and 0.4
 at ef_search=64, with the index itself fine: on the same graph, queries built
@@ -409,6 +583,49 @@ rate. The default executor is inline.
 | 0.2 (default) | 0.792 | 0.657 | 1.77 |
 | 0.5 | 0.787 | 0.583 | 2.17 |
 
+### What each stage buys
+
+`ablation`: 2,000 users (spread evenly over the user table), k=10, scored
+against the generator's true click probability given examination. Training
+writes the ground truth (`truth.safetensors`) next to the artifacts;
+`python -m rankd_train.truth --artifacts artifacts` regenerates it for older
+artifacts and checks that the regenerated features match theirs. See the
+`ablation` binary's docs for the metrics.
+"in true top-100" is the share of the list among the user's 100 most
+relevant of 100,000 items. Latency is single-thread wall clock per list,
+each variant timed over all users after a warm-up
+([`results/ablation.txt`](results/ablation.txt)).
+
+| variant | true p | nDCG@10 | in true top-100 | categories | intra-list cosine | p50 / p99 µs |
+|---|---:|---:|---:|---:|---:|---:|
+| popularity (not personalised) | 0.350 | 0.377 | 0.082 | 7.00 | 0.682 | |
+| retrieval only (HNSW top-10 by cosine) | 0.690 | 0.786 | 0.385 | 1.74 | 0.772 | 23.6 / 32.8 |
+| retrieval 200 + ranker | **0.717** | **0.813** | **0.430** | 1.66 | 0.673 | 100.8 / 121.5 |
+| + MMR, diversity 0.2 (default) | 0.715 | 0.810 | 0.425 | 1.78 | 0.652 | 106.7 / 126.2 |
+| + MMR, diversity 0.5 | 0.704 | 0.796 | 0.392 | 2.17 | 0.582 | 106.4 / 126.1 |
+| ranker over all 100,000 items, no retrieval | 0.700 | 0.793 | 0.402 | 1.66 | 0.638 | 31,673 / 32,382 |
+| best possible list | 0.878 | 1 | 1 | | | |
+
+* **Retrieval does most of the work**: from 0.38 to 0.79 nDCG over
+  popularity in 24 µs.
+* **The ranker adds 2.7 points of nDCG and 4.5 points of top-100 overlap**
+  for 77 µs. It sees what the two-tower model does not: item popularity
+  and age, which are part of true relevance.
+* **MMR at the default 0.2 costs 0.25 points of nDCG** for 7% more
+  categories per list and a lower intra-list similarity; at 0.5, 1.6 points
+  for 31% more categories. Whether that is worth it is a product question
+  this synthetic data cannot answer: the generator has no reward for
+  diversity.
+* **Ranking everything is worse than ranking 200 retrieved items**, and
+  300 times slower. The ranker is trained on logged impressions, which the
+  logging policy drew mostly from popular and on-topic items; on the full
+  catalog it meets items unlike anything it was trained on and promotes
+  some of them. The retrieval stage is a guard against that, not only a
+  cost saving.
+
+Where the best possible list sits (0.878 true p) shows how much is left:
+the two-tower model and the ranker are both far from the ceiling.
+
 ### Kernels (criterion)
 
 `cargo bench`, run separately from the script above
@@ -461,6 +678,51 @@ and a sustained insert rate bounded by merge throughput; the defaults cap
 the delta at 4,096 items and refuse inserts beyond that rather than let
 query latency grow.
 
+**Compressed embeddings: walk on codes, re-score the beam in f32.** With
+`--quantization`, every node also has a code: SQ8 (one byte per dimension,
+per-dimension affine scale learned from the build data) or PQ (`m` bytes,
+one per subspace, 256 k-means centroids each). Only the graph walk reads
+codes. Distances are asymmetric: the query stays f32 and is folded once per
+query into per-dimension weights (SQ8) or `m x 256` lookup tables (PQ), so
+the SQ8 kernel is a widening multiply-add over bytes and PQ is `m` table
+lookups. The `ef` nodes left in the beam are re-scored with the f32 vectors,
+so every returned distance is exact and the beam width is the re-rank
+depth. Construction, repair and merges use f32, so the graph is identical
+with or without codes and the codec can be switched at load time without a
+rebuild. The f32 copy stays in memory: the re-score, MMR, merges and
+snapshots need it. That makes quantisation a bandwidth and cache-footprint
+optimisation of the walk, not a memory saving, in this process; the
+measured effect is in [Compressed embeddings](#compressed-embeddings).
+
+**Deletes: tombstones, then compaction at merge time.** A delete sets a bit
+in a persistent, chunk-shared bit set (copy one 8 KB chunk and the chunk
+table) published with the next catalog snapshot, so it costs a request
+nothing to see it. Tombstoned nodes stay in the graph and are still
+expanded, like any filtered node, so the graph stays navigable around
+them; they are only kept out of the result set. The merge then removes
+them: survivors are renumbered densely and keep their level and label (the
+item id; graph nodes carry labels so that removing a node never changes
+an item's id), each list that pointed at a removed node is re-chosen with
+the construction heuristic from its surviving neighbours plus the removed
+node's neighbours (the local repair of FreshDiskANN), a removed entry point
+is replaced by the highest surviving node, and the connectivity repair runs
+over the result. Merges start when enough deletes or inserts are pending,
+and a merge computed from an older graph cannot be installed (it would
+resurrect or lose items), which `rebase` checks.
+
+**Snapshots: whole-catalog, atomic replace.** A snapshot is the graph
+(vectors, codes, labels), the delta, the deleted ids and the inserted
+items' features, streamed through a CRC-32 into a temporary file in the
+target directory, `fsync`ed, renamed over the target, and the directory
+`fsync`ed, so a crash at any point leaves the old or the new file. Loading
+checks the end marker, length and checksum before parsing, then validates
+the structure (graph invariants, id ranges, feature ranges) and refuses a
+snapshot taken with different artifacts (the manifest's CRC is stored). A
+corrupt snapshot stops start-up rather than silently falling back to the
+artifacts and dropping the inserts. The writer reads an immutable catalog
+version, so serving is not paused. There is no write-ahead log: changes
+since the last snapshot are lost if the process dies (see Known gaps).
+
 **Memory layout.** The frozen index is four arrays: vectors (row-major f32),
 the base layer at a fixed stride of `1 + 2M` u32 (count then ids, so a
 node's list is found by multiplication), and the sparse upper layers with a
@@ -512,14 +774,13 @@ across candidates and do not inherit the logging policy's position effect.
 * Feature store: an online key-value store for user and item features with
   freshness tracking, and point-in-time correct joins for training data, so
   the ranker sees at training time exactly what it will see at serving time.
-* Quantised embeddings: f16 or int8 vectors with an exact re-score of the
-  final candidates would halve or quarter index memory and bandwidth; product
-  quantisation beyond that.
-* Index updates: inserts exist (delta plus background merge), deletes do
-  not; they would be a tombstone filter in the graph walk plus removal at
-  merge time. Merges copy the whole graph, which is fine at 10^5 items and
-  too slow at 10^7, where the graph would be split into segments merged
-  LSM-style.
+* Memory: keep only the codes in RAM and the f32 vectors on SSD, read for
+  the re-score of the final beam (the DiskANN layout); with `unsafe`
+  forbidden here that means `pread`, not `mmap`.
+* Index updates: merges copy the whole graph, which is fine at 10^5 items
+  and too slow at 10^7, where the graph would be split into segments merged
+  LSM-style. Durability between snapshots needs a write-ahead log of
+  inserts and deletes replayed on start-up.
 * Candidate generation from more than one source (ANN, trending, recently
   engaged), merged before ranking.
 * Model rollout: versioned artifacts, parity and shadow traffic before a
@@ -541,9 +802,29 @@ across candidates and do not inherit the logging policy's position effect.
   near-copies of existing ones, recall@200 at ef_search=200 falls from 0.998
   to 0.948, the same as a fresh build of the grown set, and is 0.986 at
   ef_search=400.
-* Inserts only: no deletes or updates of items. Inserted items live in
-  memory; `--index-cache` holds only the trained items, and a restart loses
-  the inserts.
+* No updates: changing an item is a delete plus an insert under a new id.
+  Deleted items keep their ranker features (12 bytes each) and a bit in the
+  tombstone set for good; their vectors and graph rows go at the next merge.
+* Snapshots rewrite the whole catalog (about 0.5 KB per item with SQ8
+  codes) and there is no write-ahead log, so inserts and deletes since the
+  last snapshot are lost if the process is killed (a clean SIGINT/SIGTERM
+  writes a final snapshot). The crash-safety argument (temp file, `fsync`,
+  rename, directory `fsync`) is tested by failing writes and leftover temp
+  files, not by pulling power.
+* Quantisation keeps the f32 vectors resident (see Design decisions), so it
+  adds memory rather than saving it here. The SQ8 ranges and PQ centroids
+  are learned once at build; later inserts are encoded with them (values
+  outside the range are clamped), and nothing re-trains them as the catalog
+  drifts.
+* PQ, as implemented (plain PQ on the raw vectors, used for graph
+  navigation), is not competitive on this data; OPQ rotations or residual
+  coding were not tried. The quantisation and delete numbers come from one
+  run each, with no repeated trials or confidence intervals, and one
+  delete result (compacted recall@10 at 10% deleted, half a point below a
+  fresh build) is unexplained.
+* The ablation scores against the generator's ground truth, which has no
+  notion of diversity or novelty, so it can only show what MMR costs, not
+  what it buys.
 * Every request scans the unmerged delta exactly, so retrieval gets slower
   as it fills (capped by `--max-unmerged`, default 4,096). The sustained
   insert rate is bounded by merge throughput, about 9,400 items/s with the
@@ -554,8 +835,8 @@ across candidates and do not inherit the logging policy's position effect.
   mean item embedding plus their own features until the ranker is retrained.
 * MPS training is not bit-reproducible, so a retrained model will show
   slightly different quality and index numbers.
-* Single process, no authentication, no persistence of anything beyond an
-  optional index cache file (`--index-cache`).
+* Single process, no authentication (`DELETE /items` and `POST /snapshot`
+  are open to anyone who can reach the port).
 
 ## Testing
 
@@ -573,7 +854,15 @@ filtered search, serialisation round trips), for online inserts (repeated
 `extend` keeps the graph valid, strongly connected and exact at full width;
 search over graph plus delta is correct before and after merges and finds
 every inserted vector; filters apply to delta rows; recall near inserted
-items matches a fresh build) and for MMR, parity against committed PyTorch fixtures
+items matches a fresh build), for deletes (random sequences of inserts,
+deletes and deferred merges checked against a model of the live set:
+deleted ids never come back, a full-width beam is exact over the live set
+before and after compaction, merged graphs are valid and strongly connected
+on every layer; a stale merge cannot be installed), for quantised search
+(exact re-scored distances, filters, exactness of a full beam, round trips),
+for snapshots (every truncation of a sample file and random byte
+corruption are rejected; a write failing half-way and a temp file left by a
+crash leave the previous snapshot loadable) and for MMR, parity against committed PyTorch fixtures
 (`train/rankd_train/fixtures.py` regenerates them), and pipeline and HTTP
 tests on a tiny committed model, including inserts, backpressure, merges and
 requests running concurrently with inserts and background merges. There is

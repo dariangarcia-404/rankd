@@ -1,0 +1,23 @@
+== snapshots
+before: 11:54  up 2 days, 14:42, 2 users, load averages: 1.49 3.41 6.04
+POST /snapshot (none): {"bytes":41661824,"items":104000,"seconds":0.085018541,"unmerged":1000}
+none build: engine ready users=50000 items=100000 index_build_s=0.590390125 load_s=0.616622666 index_levels=4 index_mb=39.752336 quantization=None ranker_mb=19.26938
+none build health: {"deleted_items":1000,"executor":"inline","index":{"default_ef_search":128,"ef_construction":200,"graph_items":104000,"m":16,"merging":true,"pending_deletes":1000,"quantization":"None","unmerged_items":2000},"inserted_items":6000,"items":105000,"status":"ok","users":50000}
+none build snapshot log:
+2026-11-27T16:54:59.809443Z  INFO rankd: snapshot saved reason="start-up" bytes=39752484 items=100000 unmerged=0 seconds=0.082365834
+2026-11-27T16:55:09.564306Z  INFO rankd: snapshot saved reason="shutdown" bytes=41929824 items=105000 unmerged=2000 seconds=0.088274125
+none load: engine ready users=50000 items=105000 load_s=0.05341525 index_levels=4 index_mb=41.341676 quantization=None ranker_mb=19.26938
+none load health: {"deleted_items":1000,"executor":"inline","index":{"default_ef_search":128,"ef_construction":200,"graph_items":104000,"m":16,"merging":false,"pending_deletes":1000,"quantization":"None","unmerged_items":2000},"inserted_items":6000,"items":105000,"status":"ok","users":50000}
+none load snapshot log:
+-rw-r--r--@ 1 user  staff  41929824 Nov 27 11:55 bench-results/storage/catalog-none.snap
+POST /snapshot (sq8): {"bytes":48318336,"items":104000,"seconds":0.089508833,"unmerged":1000}
+sq8 build: engine ready users=50000 items=100000 index_build_s=0.601541708 load_s=0.633872 index_levels=4 index_mb=46.152336 quantization=Sq8 ranker_mb=19.26938
+sq8 build health: {"deleted_items":1000,"executor":"inline","index":{"default_ef_search":128,"ef_construction":200,"graph_items":104000,"m":16,"merging":true,"pending_deletes":1000,"quantization":"Sq8","unmerged_items":2000},"inserted_items":6000,"items":105000,"status":"ok","users":50000}
+sq8 build snapshot log:
+2026-11-27T16:55:10.442209Z  INFO rankd: snapshot saved reason="start-up" bytes=46152996 items=100000 unmerged=0 seconds=0.088132416
+2026-11-27T16:55:20.175303Z  INFO rankd: snapshot saved reason="shutdown" bytes=48586336 items=105000 unmerged=2000 seconds=0.092662959
+sq8 load: engine ready users=50000 items=105000 load_s=0.056029208 index_levels=4 index_mb=47.997676 quantization=Sq8 ranker_mb=19.26938
+sq8 load health: {"deleted_items":1000,"executor":"inline","index":{"default_ef_search":128,"ef_construction":200,"graph_items":104000,"m":16,"merging":false,"pending_deletes":1000,"quantization":"Sq8","unmerged_items":2000},"inserted_items":6000,"items":105000,"status":"ok","users":50000}
+sq8 load snapshot log:
+-rw-r--r--@ 1 user  staff  48586336 Nov 27 11:55 bench-results/storage/catalog-sq8.snap
+after: 11:55  up 2 days, 14:42, 2 users, load averages: 1.67 3.33 5.95

@@ -1,0 +1,3 @@
+Darwin 25.6.0 arm64
+Apple M5 Max
+40936c6

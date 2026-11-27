@@ -1,0 +1,39 @@
+== deletes
+before: 11:51  up 2 days, 14:39, 2 users, load averages: 2.71 4.51 7.02
+100000 items x 64 dims, 2000 queries (user-tower outputs), metric = cosine
+build: M=16 ef_construction=200 keep_pruned=true repair=true min_in_degree=4 on 18 threads: 0.56 s; layers 4; mean base-layer degree 25.6; unreachable from entry 0; vectors 25.6 MB + graph 14.2 MB
+
+=== walk on None: codes 0.0 MB (0 B/item), codebook 0.0 KB, trained+encoded in 0.00 s; walk working set 398 B/item (graph 142 + f32 vectors), resident 398 B/item (f32 256 + graph + codes)
+
+k = 10, single thread, None:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 64           |    0.9988 |      13.4 |      19.8 |      13.6 |        73440 |
+| exact (scan) |    1.0000 |     360.9 |     410.6 |     362.2 |         2761 |
+
+k = 200 (serving candidate set), single thread, None:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.9975 |      35.2 |      52.2 |      35.8 |        27927 |
+| exact (scan) |    1.0000 |     403.0 |     441.0 |     404.6 |         2472 |
+
+Deletes (recall against exact search over the surviving items; one thread; compaction and fresh build on 18 threads):
+| deleted | index | recall@10 ef=64 | p50 / p99 µs | recall@200 ef=200 | p50 / p99 µs | time (s) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1% (1036) | tombstones | 0.9988 | 12.5 / 18.1 | 0.9976 | 34.9 / 49.0 | 0.00 |
+| 1% (1036) | compacted | 0.9984 | 12.4 / 20.3 | 0.9973 | 34.7 / 47.6 | 0.05 |
+| 1% (1036) | fresh build | 0.9980 | 12.6 / 19.2 | 0.9978 | 34.9 / 47.6 | 0.59 |
+|  | compacted graph: 98964 nodes, vectors 25.3 MB, graph 14.0 MB, all layers strongly connected: true | | | | | |
+| 10% (10021) | tombstones | 0.9989 | 13.5 / 19.7 | 0.9978 | 37.6 / 52.8 | 0.00 |
+| 10% (10021) | compacted | 0.9928 | 12.5 / 20.2 | 0.9974 | 35.1 / 53.2 | 0.08 |
+| 10% (10021) | fresh build | 0.9986 | 12.5 / 18.8 | 0.9980 | 34.5 / 46.5 | 0.48 |
+|  | compacted graph: 89979 nodes, vectors 23.0 MB, graph 12.7 MB, all layers strongly connected: true | | | | | |
+| 30% (30106) | tombstones | 0.9992 | 16.5 / 24.0 | 0.9981 | 46.2 / 63.5 | 0.01 |
+| 30% (30106) | compacted | 0.9984 | 12.1 / 17.8 | 0.9976 | 34.0 / 47.2 | 0.08 |
+| 30% (30106) | fresh build | 0.9985 | 12.5 / 19.2 | 0.9977 | 34.3 / 45.6 | 0.36 |
+|  | compacted graph: 69894 nodes, vectors 17.9 MB, graph 9.9 MB, all layers strongly connected: true | | | | | |
+| 50% (50286) | tombstones | 0.9998 | 21.9 / 30.7 | 0.9987 | 62.4 / 83.8 | 0.01 |
+| 50% (50286) | compacted | 0.9993 | 12.7 / 18.1 | 0.9981 | 34.3 / 46.2 | 0.06 |
+| 50% (50286) | fresh build | 0.9988 | 13.0 / 22.7 | 0.9985 | 35.4 / 48.3 | 0.23 |
+|  | compacted graph: 49714 nodes, vectors 12.7 MB, graph 7.0 MB, all layers strongly connected: true | | | | | |
+after: 11:51  up 2 days, 14:39, 2 users, load averages: 4.42 4.83 7.12

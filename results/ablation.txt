@@ -1,0 +1,14 @@
+== ablation
+before: 11:55  up 2 days, 14:42, 2 users, load averages: 1.67 3.33 5.95
+2000 users, k = 10, ground truth from artifacts/truth.safetensors; 65.0 s
+best possible list (top-10 by true relevance): mean true p 0.8784
+
+| variant | true p | nDCG@10 | in true top-100 | categories | intra-list cosine | p50 µs | p99 µs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| popularity (no personalisation) | 0.3500 | 0.3768 | 0.082 | 7.00 | 0.682 | 0.0 | 0.0 |
+| retrieval only (HNSW top-10 by cosine) | 0.6904 | 0.7858 | 0.385 | 1.74 | 0.772 | 23.6 | 32.8 |
+| retrieval 200 + ranker | 0.7172 | 0.8128 | 0.430 | 1.66 | 0.673 | 100.8 | 121.5 |
+| retrieval 200 + ranker + MMR 0.2 (default) | 0.7153 | 0.8103 | 0.425 | 1.78 | 0.652 | 106.7 | 126.2 |
+| retrieval 200 + ranker + MMR 0.5 | 0.7040 | 0.7963 | 0.392 | 2.17 | 0.582 | 106.4 | 126.1 |
+| ranker over all 100000 items (no retrieval) | 0.6998 | 0.7931 | 0.402 | 1.66 | 0.638 | 31672.5 | 32381.8 |
+after: 11:56  up 2 days, 14:44, 2 users, load averages: 1.58 2.98 5.62

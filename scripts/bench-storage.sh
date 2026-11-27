@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 ART=${ART:-artifacts}
 OUT=${OUT:-bench-results/storage}
 MAX_LOAD=${MAX_LOAD:-3}
-ADDR=127.0.0.1:${PORT:-8788}
+ADDR=127.0.0.1:${PORT:-8797}
 SYNTHETIC=${SYNTHETIC:-1000000}
 mkdir -p "$OUT"
 
@@ -40,6 +40,10 @@ wait_idle() {
 section() {
   local name=$1
   shift
+  # ONLY="snapshots ablation" runs just those sections.
+  if [[ -n "${ONLY:-}" && " $ONLY " != *" $name "* ]]; then
+    return
+  fi
   wait_idle
   {
     echo "== $name"
@@ -80,6 +84,10 @@ snapshot_round() {
   local q=$1
   local snap="$OUT/catalog-$q.snap"
   rm -f "$snap"
+  if curl -s -o /dev/null "http://$ADDR/"; then
+    echo "something already listens on $ADDR; set PORT" >&2
+    return 1
+  fi
   for run in build load; do
     NO_COLOR=1 ./target/release/rankd serve --artifacts "$ART" --addr "$ADDR" --snapshot "$snap" \
       --quantization "$q" --snapshot-interval-s 0 >"$OUT/serve-$q-$run.log" 2>&1 &
