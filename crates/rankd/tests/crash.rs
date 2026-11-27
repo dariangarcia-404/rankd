@@ -598,3 +598,122 @@ fn vectors_on_disk_without_quantization_is_refused() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--vectors on-disk"));
 }
+
+/// A JSON token file of named clients on the real binary: writes are
+/// logged with the client's name, two rotations within one grace period
+/// keep both earlier credentials working, and a file rewritten in place
+/// is not taken while it is half-written.
+#[test]
+fn named_tokens_rotation_and_half_written_files() {
+    let file = |ingest: &str| {
+        format!(
+            r#"{{"tokens": [
+  {{"name": "ingest", "token": "{ingest}", "scopes": ["write"]}},
+  {{"name": "ops", "token": "ops-token-0123456789abc", "scopes": ["write", "admin"]}}
+]}}
+"#
+        )
+    };
+    let dir = temp_dir("crash-named");
+    let token_file = dir.join("tokens.json");
+    let replace = |text: &str| {
+        let tmp = dir.join("tokens.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, &token_file).unwrap();
+    };
+    replace(&file("ingest-token-generation-1"));
+    let tf = token_file.to_str().unwrap().to_owned();
+    let server = Server::start_with(
+        &dir,
+        &[
+            "--snapshot-interval-s",
+            "0",
+            "--auth-token-file",
+            &tf,
+            "--auth-token-grace-s",
+            "30",
+            "--auth-token-poll-ms",
+            "0",
+        ],
+        false,
+    );
+    let addr = server.addr;
+    let pid = server.child.id().to_string();
+    let hup = || {
+        let ok = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+        assert!(ok.success());
+    };
+    let rotations = |n: usize| {
+        let log = server.log.lock().unwrap();
+        log.iter()
+            .filter(|l| l.contains("auth token rotated"))
+            .count()
+            >= n
+    };
+    assert_eq!(
+        delete_with(addr, 1, "ingest:ingest-token-generation-1"),
+        200
+    );
+    assert_eq!(delete_with(addr, 2, "ingest-token-generation-1"), 401);
+    wait_for("client name in the write log", || {
+        let log = server.log.lock().unwrap();
+        log.iter()
+            .any(|l| l.contains("item deleted") && l.contains("ingest") && l.contains("id=1"))
+    });
+    // Two rotations in a row: generations 1 and 2 both stay valid.
+    replace(&file("ingest-token-generation-2"));
+    hup();
+    wait_for("first rotation", || rotations(1));
+    replace(&file("ingest-token-generation-3"));
+    hup();
+    wait_for("second rotation", || rotations(2));
+    for (id, generation) in [(3, 1), (4, 2), (5, 3)] {
+        let token = format!("ingest:ingest-token-generation-{generation}");
+        assert_eq!(
+            delete_with(addr, id, &token),
+            200,
+            "generation {generation}"
+        );
+    }
+    // Rewritten in place, and left half-written for longer than the
+    // retries: ignored, the current credentials stay.
+    let next = file("ingest-token-generation-4");
+    std::fs::write(&token_file, &next[..next.len() / 2]).unwrap();
+    hup();
+    wait_for("refused half-written file", || {
+        server.log_contains("auth token reload failed")
+    });
+    assert!(server.log_contains("incomplete"), "{:?}", server.log);
+    assert_eq!(
+        delete_with(addr, 6, "ingest:ingest-token-generation-3"),
+        200
+    );
+    // Rewritten in place and completed while the server waits: taken.
+    std::fs::write(&token_file, &next[..next.len() / 2]).unwrap();
+    hup();
+    std::thread::sleep(Duration::from_millis(150));
+    std::fs::write(&token_file, &next).unwrap();
+    wait_for("third rotation", || rotations(3));
+    assert_eq!(
+        delete_with(addr, 7, "ingest:ingest-token-generation-4"),
+        200
+    );
+    // ops can save a snapshot; ingest cannot.
+    let snapshot = |token: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "POST /snapshot HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\
+             Authorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp.split_whitespace().nth(1).unwrap().to_owned()
+    };
+    assert_eq!(snapshot("ingest:ingest-token-generation-4"), "403");
+    assert_eq!(snapshot("ops:ops-token-0123456789abc"), "200");
+    assert!(server.log_contains("snapshot requested"));
+    server.kill9();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -309,9 +309,10 @@ struct ServeArgs {
     snapshot_interval_s: u64,
     #[command(flatten)]
     wal: WalArgs,
-    /// File holding the bearer token for the write routes (or set
-    /// `RANKD_AUTH_TOKEN_FILE`, or the token itself in `RANKD_AUTH_TOKEN`).
-    /// Without a token the write routes answer 403.
+    /// File holding the bearer token for the write and admin routes (or
+    /// set `RANKD_AUTH_TOKEN_FILE`, or the token itself in
+    /// `RANKD_AUTH_TOKEN`): one token, or a JSON object of named clients
+    /// with scopes (see the README). Without a token those routes answer 403.
     #[arg(long)]
     auth_token_file: Option<PathBuf>,
     /// Require the token on the read routes too.
@@ -321,17 +322,20 @@ struct ServeArgs {
     #[arg(long, conflicts_with_all = ["auth_token_file", "auth_reads"])]
     insecure_open_writes: bool,
     /// After the token file changes (re-read on SIGHUP, or when its
-    /// modification time, size or inode changes), the previous token stays
-    /// valid this long, so clients can switch over. 0: at once.
+    /// modification time, size or inode changes), every credential it no
+    /// longer holds stays valid this long, so clients can switch over. 0: at
+    /// once.
     #[arg(long, default_value_t = 300)]
     auth_token_grace_s: u64,
     /// How often to check the token file for changes (milliseconds; 0: only
     /// on SIGHUP).
     #[arg(long, default_value_t = 5000)]
     auth_token_poll_ms: u64,
-    /// Failed token attempts from one address, within a minute, before it
-    /// is locked out of the routes that need a token (429, for 1 s doubling
-    /// with each further failure, up to `--auth-lockout-max-s`). 0: no limit.
+    /// Failed token attempts within a minute, per client name (credentials
+    /// of the form `name:token` naming a configured client) or else per
+    /// address, before that key is locked out of the routes that need a
+    /// token (429, for 1 s doubling with each further failure, up to
+    /// `--auth-lockout-max-s`). 0: no limit.
     #[arg(long, default_value_t = 10)]
     auth_max_failures: u32,
     #[arg(long, default_value_t = 300)]
@@ -364,10 +368,17 @@ fn auth_from(args: &ServeArgs) -> Result<Auth> {
             tracing::warn!("write routes are open to anyone who can reach the port");
             Auth::Open
         }
-        Some(tokens) => Auth::Token {
-            tokens: Arc::new(tokens),
-            reads: args.auth_reads,
-        },
+        Some(tokens) => {
+            tracing::info!(
+                clients = tokens.accepted(Instant::now()),
+                reads = args.auth_reads,
+                "auth tokens loaded"
+            );
+            Auth::Token {
+                tokens: Arc::new(tokens),
+                reads: args.auth_reads,
+            }
+        }
         None => {
             anyhow::ensure!(!args.auth_reads, "--auth-reads needs a token");
             tracing::warn!(
@@ -380,7 +391,12 @@ fn auth_from(args: &ServeArgs) -> Result<Auth> {
 
 fn log_reload(result: anyhow::Result<Reload>, trigger: &str) {
     match result {
-        Ok(Reload::Rotated) => tracing::info!(trigger, "auth token rotated"),
+        Ok(Reload::Rotated { clients, retired }) => tracing::info!(
+            trigger,
+            clients,
+            retired_in_grace = retired,
+            "auth token rotated"
+        ),
         Ok(Reload::Unchanged) => tracing::info!(trigger, "auth token file re-read; unchanged"),
         Ok(Reload::NotReloadable) => tracing::warn!(
             trigger,
@@ -418,10 +434,17 @@ async fn watch_token(tokens: Arc<TokenSet>, poll: std::time::Duration, mut hup: 
             }
             tokio::time::sleep(poll).await;
         };
+        // A reload may wait for a half-written file to be completed, so it
+        // runs off the async workers.
+        let t = Arc::clone(&tokens);
         tokio::select! {
-            _ = hangup => log_reload(tokens.reload(Instant::now()), "SIGHUP"),
+            _ = hangup => {
+                let r = tokio::task::spawn_blocking(move || t.reload(Instant::now())).await;
+                log_reload(r.unwrap_or_else(|e| Err(e.into())), "SIGHUP");
+            }
             () = tick => {
-                if let Some(r) = tokens.reload_if_changed(Instant::now()).transpose() {
+                let r = tokio::task::spawn_blocking(move || t.reload_if_changed(Instant::now())).await;
+                if let Some(r) = r.unwrap_or_else(|e| Err(e.into())).transpose() {
                     log_reload(r, "file changed");
                 }
             }

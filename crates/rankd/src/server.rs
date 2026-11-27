@@ -44,7 +44,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::auth::{Auth, FailureLimiter, Verdict};
+use crate::auth::{Auth, FailureLimiter, Route, Verdict};
 use crate::catalog::{DeleteError, InsertError, NewItem};
 use crate::metrics::{Metrics, Outcome};
 use crate::pipeline::{self, Engine, EngineError, Request, Scratch};
@@ -205,12 +205,17 @@ pub fn router(state: Arc<AppState>) -> Router {
     let writes = Router::new()
         .route("/items", post(insert_items))
         .route("/items/{id}", delete(delete_item))
-        .route("/snapshot", post(save_snapshot))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authorize_write,
         ));
-    reads.merge(writes).with_state(state)
+    let admin = Router::new()
+        .route("/snapshot", post(save_snapshot))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authorize_admin,
+        ));
+    reads.merge(writes).merge(admin).with_state(state)
 }
 
 async fn authorize_read(
@@ -218,7 +223,7 @@ async fn authorize_read(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    authorize(&state, false, req, next).await
+    authorize(&state, Route::Read, req, next).await
 }
 
 async fn authorize_write(
@@ -226,7 +231,24 @@ async fn authorize_write(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    authorize(&state, true, req, next).await
+    authorize(&state, Route::Write, req, next).await
+}
+
+async fn authorize_admin(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    authorize(&state, Route::Admin, req, next).await
+}
+
+/// Who made a request that passed authentication (`anonymous` when the
+/// route needs no credential); the write handlers log it.
+#[derive(Debug, Clone)]
+pub struct ClientName(pub Arc<str>);
+
+fn client_name(c: Option<&axum::Extension<ClientName>>) -> &str {
+    c.map_or("anonymous", |c| &c.0.0)
 }
 
 /// Runs the route if `state.auth` lets this request through. Refusals carry
@@ -235,17 +257,24 @@ async fn authorize_write(
 /// gets 429 without its token being looked at.
 async fn authorize(
     state: &AppState,
-    write: bool,
-    req: axum::extract::Request,
+    route: Route,
+    mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let needs_token = state.auth.needs_token(write);
-    let client = req
+    let needs_token = state.auth.needs_token(route);
+    let addr = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
+    let header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .map(axum::http::HeaderValue::as_bytes);
+    // Failures count against the client the credential names, if it names
+    // a configured one, otherwise against the peer address.
+    let key = state.auth.client_key(header, addr);
     let now = std::time::Instant::now();
-    if needs_token && let Err(wait) = state.limiter.check(client, now) {
+    if needs_token && let Err(wait) = state.limiter.check(&key, now) {
         let mut resp = error_response(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts");
         let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
         if let Ok(v) = header::HeaderValue::from_str(&secs.max(1).to_string()) {
@@ -253,22 +282,21 @@ async fn authorize(
         }
         return resp;
     }
-    let header = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .map(axum::http::HeaderValue::as_bytes);
-    match state.auth.check_at(write, header, now) {
-        Verdict::Allow => {
+    match state.auth.check_at(route, header, now) {
+        Verdict::Allow { client } => {
             if needs_token {
-                state.limiter.record_success(client);
+                state.limiter.record_success(&key);
+            }
+            if let Some(name) = client {
+                req.extensions_mut().insert(ClientName(name));
             }
             next.run(req).await
         }
         Verdict::Unauthorized => {
             state.auth_failures.fetch_add(1, Ordering::Relaxed);
-            if let Some(d) = state.limiter.record_failure(client, now) {
+            if let Some(d) = state.limiter.record_failure(&key, now) {
                 tracing::warn!(
-                    client = ?client,
+                    client = ?key,
                     lockout_s = d.as_secs_f64(),
                     "too many failed auth attempts; client locked out"
                 );
@@ -280,8 +308,13 @@ async fn authorize(
             );
             resp
         }
-        Verdict::Forbidden => {
+        Verdict::Forbidden { client } => {
             state.auth_failures.fetch_add(1, Ordering::Relaxed);
+            if let Some(name) = client {
+                // A valid credential, so not a guess.
+                state.limiter.record_success(&key);
+                tracing::warn!(client = %name, route = ?route, "client lacks the scope for this route");
+            }
             error_response(StatusCode::FORBIDDEN, "forbidden")
         }
     }
@@ -403,7 +436,12 @@ struct InsertBody {
     items: Vec<NewItem>,
 }
 
-async fn insert_items(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn insert_items(
+    State(state): State<Arc<AppState>>,
+    client: Option<axum::Extension<ClientName>>,
+    body: Bytes,
+) -> Response {
+    let client = client_name(client.as_ref());
     let parsed = match serde_json::from_slice::<InsertBody>(&body) {
         Ok(b) => b,
         Err(e) => {
@@ -412,6 +450,12 @@ async fn insert_items(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
     };
     match state.engine.insert_items(&parsed.items) {
         Ok(ids) => {
+            tracing::info!(
+                client,
+                first = ids.start,
+                count = ids.len(),
+                "items inserted"
+            );
             let items = state.engine.items();
             let body = json!({
                 "ids": ids.collect::<Vec<u32>>(),
@@ -424,13 +468,14 @@ async fn insert_items(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
             )
         }
         Err(e @ InsertError::Backpressure { .. }) => {
+            tracing::debug!(client, "insert refused: backpressure");
             let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string());
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
             resp
         }
         Err(e @ InsertError::Durability(_)) => {
-            tracing::error!(error = %e, "insert not durable");
+            tracing::error!(client, error = %e, "insert not durable");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
         Err(e) => error_response(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -439,9 +484,15 @@ async fn insert_items(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
 
 /// `DELETE /items/{id}`: the item is not returned from the next request on;
 /// a later merge removes it from the graph.
-async fn delete_item(State(state): State<Arc<AppState>>, Path(id): Path<u32>) -> Response {
+async fn delete_item(
+    State(state): State<Arc<AppState>>,
+    client: Option<axum::Extension<ClientName>>,
+    Path(id): Path<u32>,
+) -> Response {
+    let client = client_name(client.as_ref());
     match state.engine.delete_item(id) {
         Ok(()) => {
+            tracing::info!(client, id, "item deleted");
             let items = state.engine.items();
             let body = json!({
                 "deleted": id,
@@ -457,14 +508,19 @@ async fn delete_item(State(state): State<Arc<AppState>>, Path(id): Path<u32>) ->
             error_response(StatusCode::NOT_FOUND, &e.to_string())
         }
         Err(e @ DeleteError::Durability(_)) => {
-            tracing::error!(error = %e, "delete not durable");
+            tracing::error!(client, error = %e, "delete not durable");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
     }
 }
 
 /// `POST /snapshot`: writes the catalog to the configured snapshot file now.
-async fn save_snapshot(State(state): State<Arc<AppState>>) -> Response {
+async fn save_snapshot(
+    State(state): State<Arc<AppState>>,
+    client: Option<axum::Extension<ClientName>>,
+) -> Response {
+    let client = client_name(client.as_ref()).to_owned();
+    tracing::info!(client, "snapshot requested");
     let engine = Arc::clone(&state.engine);
     let start = Instant::now();
     let result = tokio::task::spawn_blocking(move || engine.save_snapshot(false)).await;
@@ -620,7 +676,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
         (
             "rankd_auth_throttled_total",
             "counter",
-            "Requests refused with 429 because their address had too many failed attempts.",
+            "Requests refused with 429 because their client name or address had too many failed attempts.",
             state.limiter.throttled.load(Ordering::Relaxed),
         ),
         (
@@ -664,7 +720,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             (
                 "rankd_auth_token_rotations_total",
                 "counter",
-                "Times the token file was re-read and held a new token.",
+                "Times the token file was re-read and held new or changed credentials.",
                 tokens.rotations.load(Ordering::Relaxed),
             ),
             (

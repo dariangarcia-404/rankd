@@ -435,3 +435,114 @@ async fn failed_attempts_lock_the_address_out() {
         assert!(text.contains(line), "{line}\n{text}");
     }
 }
+
+fn named_clients(limiter: rankd::auth::LimiterConfig) -> Arc<AppState> {
+    use rankd::auth::{Auth, FailureLimiter, TokenFile, TokenSet};
+    let file = TokenFile::parse(
+        r#"{"tokens": [
+            {"name": "ingest", "token": "ingest-token-0123456789", "scopes": ["write"]},
+            {"name": "dash", "token": "dash-token-0123456789ab", "scopes": ["read"]},
+            {"name": "ops", "token": "ops-token-0123456789abc", "scopes": ["read", "write", "admin"]}
+        ]}"#,
+    )
+    .unwrap();
+    Arc::new(
+        AppState::new(engine(), Executor::Inline)
+            .with_auth(Auth::Token {
+                tokens: Arc::new(TokenSet::from_clients(file.clients)),
+                reads: true,
+            })
+            .with_limiter(FailureLimiter::new(limiter)),
+    )
+}
+
+const INGEST: &str = "ingest:ingest-token-0123456789";
+const DASH: &str = "dash:dash-token-0123456789ab";
+const OPS: &str = "ops:ops-token-0123456789abc";
+
+/// Each named client reaches exactly the routes of its scopes; a valid
+/// credential without the scope gets 403, not 401.
+#[tokio::test]
+async fn named_clients_reach_only_their_scopes() {
+    let state = named_clients(rankd::auth::LimiterConfig::default());
+    // writes(): insert, delete, snapshot (404: no snapshot path).
+    let expect = [
+        (
+            INGEST,
+            [StatusCode::OK, StatusCode::OK, StatusCode::FORBIDDEN],
+        ),
+        (DASH, [StatusCode::FORBIDDEN; 3]),
+        (
+            OPS,
+            [StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::NOT_FOUND],
+        ),
+    ];
+    for (who, want) in expect {
+        let mut got = Vec::new();
+        for req in writes() {
+            got.push(call(&state, with_token(req, who)).await.0);
+        }
+        // ops deletes item 5 after ingest did: 404 from the handler.
+        assert_eq!(got, want, "{who}");
+    }
+    for (who, want) in [
+        (INGEST, StatusCode::FORBIDDEN),
+        (DASH, StatusCode::OK),
+        (OPS, StatusCode::OK),
+    ] {
+        assert_eq!(call(&state, with_token(get("/health"), who)).await.0, want);
+    }
+    // The bare token of a named client is not a credential.
+    assert_eq!(
+        call(
+            &state,
+            with_token(get("/health"), "dash-token-0123456789ab")
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(state.engine.n_items(), 301);
+}
+
+/// Wrong secrets for a named client lock out that name from every
+/// address, and only it; unnamed guesses lock out only their address.
+#[tokio::test]
+async fn failed_attempts_are_keyed_by_client_name() {
+    let state = named_clients(rankd::auth::LimiterConfig {
+        max_failures: 3,
+        base_lockout: std::time::Duration::from_secs(60),
+        ..rankd::auth::LimiterConfig::default()
+    });
+    let (a, b, c) = ([10, 0, 0, 1], [10, 0, 0, 2], [10, 0, 0, 3]);
+    let health = |token: &str, ip| from(with_token(get("/health"), token), ip);
+    for _ in 0..3 {
+        let (status, _) = call(&state, health("ops:not-the-ops-token-xyz", a)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // ops is locked out wherever it comes from, its right token included.
+    assert_eq!(
+        call(&state, health(OPS, b)).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Other clients behind the attacker's address are not.
+    assert_eq!(call(&state, health(DASH, a)).await.0, StatusCode::OK);
+    // Guesses that name no client count against the address.
+    for _ in 0..3 {
+        let (status, _) = call(&state, health("nobody:guess-guess-guess", c)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        call(&state, health(DASH, c)).await.0,
+        StatusCode::OK,
+        "a named credential is keyed by its name, not the address"
+    );
+    assert_eq!(
+        call(&state, health("guess-guess-guess-guess", c)).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        call(&state, health("guess-guess-guess-guess", b)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
