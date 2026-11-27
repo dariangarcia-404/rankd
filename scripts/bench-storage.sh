@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Benchmarks for compressed embeddings, deletes, snapshots and the stage
-# ablation (README sections "Compressed embeddings", "Deletes",
-# "Snapshots" and "What each stage buys").
+# Benchmarks for compressed embeddings, deletes, snapshots, the stage
+# ablation, the write-ahead log and codebook drift (README sections
+# "Compressed embeddings", "Deletes", "Snapshots", "What each stage buys",
+# "Write-ahead log" and "Codebook drift").
 #
 #   scripts/bench-storage.sh               # uses ./artifacts, writes ./bench-results/storage
 #   ART=artifacts OUT=bench-results/storage scripts/bench-storage.sh
@@ -133,5 +134,14 @@ snapshots() {
 section snapshots snapshots
 
 section ablation ./target/release/ablation --artifacts "$ART" --users 2000
+
+# Insert latency and throughput per write-ahead log fsync policy; the log
+# lives under target/ (the internal SSD here).
+section wal ./target/release/wal-bench --artifacts "$ART" --dir target/wal-bench \
+  --writers 1,4,16 --batch 1,10 --duration 5
+
+# Drifted inserts: recall with the build-time codebook, retrained, and f32.
+section drift ./target/release/index-bench --artifacts "$ART" --quantization sq8,pq32,pq16 \
+  --ef 64 --serving-ef 200 --drift 10000 --drift-mix 0,0.25,0.5,1
 
 echo "results in $OUT/"
