@@ -64,7 +64,7 @@ fn grown_engine(snapshot: Option<PathBuf>) -> Engine {
     let e = Engine::load(&fixture(), config(snapshot)).unwrap();
     let dim = e.user_embedding(0).unwrap().len();
     e.insert_items(&items(40, dim, 1)).unwrap();
-    assert_eq!(e.catalog().merge_now().unwrap(), 40);
+    assert_eq!(e.catalog().merge_now().unwrap().inserted, 40);
     e.insert_items(&items(15, dim, 2)).unwrap();
     assert_eq!(e.items().index().delta_len(), 15);
     e
@@ -76,8 +76,11 @@ fn assert_same_catalog(a: &Engine, b: &Engine) {
     assert_eq!(ca.trained(), cb.trained());
     assert_eq!(ca.index().base_len(), cb.index().base_len());
     assert_eq!(ca.index().delta_len(), cb.index().delta_len());
-    for id in 0..ca.len() as u32 {
-        assert_eq!(ca.index().vector(id), cb.index().vector(id));
+    assert_eq!(ca.next_id(), cb.next_id());
+    assert_eq!(ca.index().pending_deletes(), cb.index().pending_deletes());
+    for id in 0..ca.next_id() {
+        assert_eq!(ca.contains(id), cb.contains(id));
+        assert_eq!(ca.index().get_vector(id), cb.index().get_vector(id));
         assert_eq!(ca.features(a.features(), id), cb.features(b.features(), id));
     }
     let mut s = Scratch::default();
@@ -110,7 +113,35 @@ fn snapshot_round_trips_graph_delta_and_features() {
     let dim = back.user_embedding(0).unwrap().len();
     let ids = back.insert_items(&items(3, dim, 3)).unwrap();
     assert_eq!(ids, 355..358);
-    assert_eq!(back.catalog().merge_now().unwrap(), 18);
+    assert_eq!(back.catalog().merge_now().unwrap().inserted, 18);
+    back.items().index().base().check_invariants().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Deleted ids survive a restart: pending ones (still in the graph or the
+/// delta) and ones a merge already removed.
+#[test]
+fn snapshot_keeps_deletes() {
+    let dir = temp_dir("snap-deletes");
+    let path = dir.join("catalog.snap");
+    let e = grown_engine(Some(path.clone()));
+    for id in [3, 120, 310, 330] {
+        e.delete_item(id).unwrap(); // graph items (trained and merged)
+    }
+    e.catalog().merge_now().unwrap();
+    for id in [5, 301, 345, 352] {
+        e.delete_item(id).unwrap(); // graph and delta, pending
+    }
+    assert_eq!(e.items().index().pending_deletes(), 4);
+    e.save_snapshot(false).unwrap();
+    let back = Engine::load(&fixture(), config(Some(path))).unwrap();
+    assert_same_catalog(&e, &back);
+    assert_eq!(back.n_items(), 355 - 8);
+    for id in [3, 5, 120, 352] {
+        assert!(back.delete_item(id).is_err(), "{id} deleted twice");
+    }
+    let report = back.catalog().merge_now().unwrap();
+    assert_eq!(report.removed, 4);
     back.items().index().base().check_invariants().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

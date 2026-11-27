@@ -6,8 +6,10 @@
 //!
 //! Version 2 appends the quantiser after the f32 vectors: a `u32` kind (0
 //! none, 1 SQ8, 2 PQ), then for SQ8 `lo` and `step` (`dim` f32 each), for PQ
-//! the subspace count (`u64`) and the centroids, then the codes. Version 1
-//! files (no quantiser) are still read.
+//! the subspace count (`u64`) and the centroids, then the codes; then the
+//! node labels: a `u32` flag (0: node `i` is labelled `i`; 1: `len` `u32`
+//! labels follow). Version 1 files (no quantiser, identity labels) are still
+//! read.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -205,6 +207,13 @@ impl Hnsw {
                 w.write_all(&q.codes)?;
             }
         }
+        match &self.labels {
+            None => w.write_all(&0u32.to_le_bytes())?,
+            Some(labels) => {
+                w.write_all(&1u32.to_le_bytes())?;
+                put_u32s(w, labels)?;
+            }
+        }
         Ok(())
     }
 
@@ -250,10 +259,16 @@ impl Hnsw {
         let upper = read_words(r, upper_len, u32::from_le_bytes)?;
         let layer0 = read_words(r, l0_len, u32::from_le_bytes)?;
         let vectors = read_words(r, vec_len, f32::from_le_bytes)?;
-        let quant = if version >= 2 {
-            read_quantizer(r, dim, len)?
+        let (quant, labels) = if version >= 2 {
+            let quant = read_quantizer(r, dim, len)?;
+            let labels = match read_u32(r)? {
+                0 => None,
+                1 => Some(read_words(r, len, u32::from_le_bytes)?.into_boxed_slice()),
+                other => return Err(LoadError::Corrupt(format!("unknown label flag {other}"))),
+            };
+            (quant, labels)
         } else {
-            None
+            (None, None)
         };
 
         let index = Self {
@@ -270,7 +285,17 @@ impl Hnsw {
             entry_point,
             max_level,
             quant,
+            labels: None,
+            nodes: None,
         };
+        // Validate the labels before deriving the reverse map from them.
+        let mut index = index;
+        if let Some(l) = &labels
+            && (l.len() != len || l.windows(2).any(|w| w[0] >= w[1]) || l.last() == Some(&u32::MAX))
+        {
+            return Err(LoadError::Corrupt("invalid labels".into()));
+        }
+        index.set_labels(labels);
         index.check_invariants().map_err(LoadError::Corrupt)?;
         Ok(index)
     }
@@ -330,9 +355,9 @@ mod tests {
         let idx = sample();
         let mut buf = Vec::new();
         idx.write_to(&mut buf).unwrap();
-        // A version 1 file is a version 2 file without quantiser, minus the
-        // trailing kind word.
-        buf.truncate(buf.len() - 4);
+        // A version 1 file is a version 2 file without quantiser or labels,
+        // minus the trailing kind and flag words.
+        buf.truncate(buf.len() - 8);
         buf[8..12].copy_from_slice(&1u32.to_le_bytes());
         let back = Hnsw::read_from(&mut buf.as_slice()).unwrap();
         let q = idx.vector(5);
@@ -355,8 +380,8 @@ mod tests {
         // Corrupt a neighbour id in the base layer: must be caught by validation.
         let mut corrupt = buf.clone();
         let vec_bytes = idx.len() * idx.dim() * 4;
-        // Layout tail: base layer, vectors, quantiser kind (4 bytes).
-        let l0_start = buf.len() - 4 - vec_bytes - idx.len() * (1 + 2 * idx.m()) * 4;
+        // Layout tail: base layer, vectors, quantiser kind, label flag.
+        let l0_start = buf.len() - 8 - vec_bytes - idx.len() * (1 + 2 * idx.m()) * 4;
         corrupt[l0_start + 4..l0_start + 8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             Hnsw::read_from(&mut corrupt.as_slice()),

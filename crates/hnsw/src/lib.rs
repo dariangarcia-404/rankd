@@ -27,9 +27,19 @@
 //!
 //! Queries read these arrays without locks, so one index is shared across
 //! threads behind an `Arc` with no synchronisation cost.
+//!
+//! # Labels
+//!
+//! Nodes are numbered densely, `0..len()`. Each node also carries a *label*,
+//! the id callers see: searches return labels, filters receive them and
+//! [`Hnsw::vector`] takes one. A freshly built index labels node `i` with
+//! `i`; [`Hnsw::compact`] removes nodes and renumbers the rest but keeps their
+//! labels, and [`Hnsw::extend_labeled`] appends nodes with caller-chosen
+//! labels. Labels are strictly increasing in node order.
 
 mod brute;
 mod build;
+mod compact;
 mod connectivity;
 pub mod distance;
 mod io;
@@ -48,7 +58,7 @@ pub use distance::{Metric, dot, l2_squared, normalize};
 pub use io::LoadError;
 pub use quant::Quantization;
 pub use search::SearchScratch;
-pub use segments::{Chunked, Segments};
+pub use segments::{Chunked, DeleteError, Merged, Segments};
 
 use build::BuildGraph;
 use distance::{Distance, InnerProductDistance, L2Distance};
@@ -176,6 +186,10 @@ pub struct Hnsw {
     entry_point: u32,
     max_level: usize,
     quant: Option<Quantized>,
+    /// Label of each node; `None` means node `i` is labelled `i`.
+    labels: Option<Box<[u32]>>,
+    /// Node of each label (`u32::MAX` if absent), derived from `labels`.
+    nodes: Option<Box<[u32]>>,
 }
 
 impl fmt::Debug for Hnsw {
@@ -271,8 +285,19 @@ impl Hnsw {
     }
 
     /// A new index holding this index's vectors followed by `data`
-    /// (row-major), which get ids `len()..`. Existing nodes keep their ids,
-    /// levels and links; the new nodes are inserted as during a build (on
+    /// (row-major), labelled [`next_label()`](Self::next_label) onwards.
+    /// See [`extend_labeled`](Self::extend_labeled).
+    pub fn extend(&self, data: &[f32], params: &HnswParams) -> Result<Self, BuildError> {
+        let first = self.next_label();
+        let rows = check_vectors(data, self.dim, first as usize)?;
+        let labels: Vec<u32> = (first..first + rows as u32).collect();
+        self.extend_labeled(data, &labels, params)
+    }
+
+    /// A new index holding this index's vectors followed by `data`
+    /// (row-major), whose rows get `labels` (strictly increasing, all above
+    /// this index's labels). Existing nodes keep their labels, levels and
+    /// links; the new nodes are inserted as during a build (on
     /// `params.threads` threads), and the connectivity repair then runs over
     /// the whole graph. `self` is not modified, so it can keep serving
     /// queries meanwhile.
@@ -280,7 +305,12 @@ impl Hnsw {
     /// `params.m` and `params.metric` must match this index; this index's
     /// `ef_construction` is used. The new vectors are encoded with this
     /// index's codebook, if it has one (`params.quantization` is ignored).
-    pub fn extend(&self, data: &[f32], params: &HnswParams) -> Result<Self, BuildError> {
+    pub fn extend_labeled(
+        &self,
+        data: &[f32],
+        labels: &[u32],
+        params: &HnswParams,
+    ) -> Result<Self, BuildError> {
         check_params(params)?;
         if params.m != self.m || params.metric != self.metric {
             return Err(BuildError::InvalidParam(
@@ -288,6 +318,17 @@ impl Hnsw {
             ));
         }
         let added = check_vectors(data, self.dim, self.len)?;
+        if labels.len() != added {
+            return Err(BuildError::InvalidParam("one label per row is required"));
+        }
+        if labels.windows(2).any(|w| w[0] >= w[1])
+            || labels.first().is_some_and(|&l| l < self.next_label())
+            || labels.last() == Some(&u32::MAX)
+        {
+            return Err(BuildError::InvalidParam(
+                "labels must increase and exceed the index's labels",
+            ));
+        }
         let mut vectors = Vec::with_capacity(self.vectors.len() + data.len());
         vectors.extend_from_slice(&self.vectors);
         vectors.extend_from_slice(data);
@@ -310,7 +351,68 @@ impl Hnsw {
                 codes: codes.into_boxed_slice(),
             });
         }
+        let contiguous = self.labels.is_none()
+            && labels
+                .iter()
+                .enumerate()
+                .all(|(i, &l)| l as usize == self.len + i);
+        if !contiguous {
+            let mut all = Vec::with_capacity(index.len);
+            all.extend((0..self.len as u32).map(|i| self.label(i)));
+            all.extend_from_slice(labels);
+            index.set_labels(Some(all.into_boxed_slice()));
+        }
         Ok(index)
+    }
+
+    /// Installs `labels` (strictly increasing, one per node) and derives the
+    /// reverse map.
+    pub(crate) fn set_labels(&mut self, labels: Option<Box<[u32]>>) {
+        self.nodes = labels.as_ref().map(|l| {
+            let size = l.last().map_or(0, |&m| m as usize + 1);
+            let mut nodes = vec![u32::MAX; size];
+            for (i, &label) in l.iter().enumerate() {
+                nodes[label as usize] = i as u32;
+            }
+            nodes.into_boxed_slice()
+        });
+        self.labels = labels;
+    }
+
+    /// The label of node `node` (see [Labels](crate#labels)).
+    #[inline(always)]
+    #[must_use]
+    pub fn label(&self, node: u32) -> u32 {
+        match &self.labels {
+            None => node,
+            Some(l) => l[node as usize],
+        }
+    }
+
+    /// The node labelled `label`, if any.
+    #[inline]
+    #[must_use]
+    pub fn node(&self, label: u32) -> Option<u32> {
+        match &self.nodes {
+            None => ((label as usize) < self.len).then_some(label),
+            Some(n) => n.get(label as usize).copied().filter(|&i| i != u32::MAX),
+        }
+    }
+
+    /// Whether a node carries `label`.
+    #[must_use]
+    pub fn contains(&self, label: u32) -> bool {
+        self.node(label).is_some()
+    }
+
+    /// One more than the largest label (0 if empty): the first label
+    /// [`extend`](Self::extend) assigns.
+    #[must_use]
+    pub fn next_label(&self) -> u32 {
+        match &self.labels {
+            None => self.len as u32,
+            Some(l) => l.last().map_or(0, |&m| m + 1),
+        }
     }
 
     /// Inserts every node not already in `base`, freezes, and repairs.
@@ -355,6 +457,8 @@ impl Hnsw {
             entry_point: frozen.entry_point,
             max_level: frozen.max_level,
             quant: None,
+            labels: None,
+            nodes: None,
         };
         if params.repair {
             match params.metric {
@@ -395,16 +499,17 @@ impl Hnsw {
         self.ef_construction
     }
 
-    /// The stored vector for `id`.
+    /// The stored vector labelled `id`.
     ///
     /// # Panics
-    /// Panics if `id >= len`.
+    /// Panics if no node carries the label.
     #[must_use]
     pub fn vector(&self, id: u32) -> &[f32] {
-        self.view().get(id)
+        let node = self.node(id).expect("no vector with this label");
+        self.view().get(node)
     }
 
-    /// All stored vectors, row-major.
+    /// All stored vectors, row-major, in node order.
     #[must_use]
     pub fn vectors(&self) -> &[f32] {
         &self.vectors
@@ -473,6 +578,29 @@ impl Hnsw {
     }
 
     fn search_impl<D: Distance, F: Fn(u32) -> bool>(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: &F,
+        scratch: &mut SearchScratch,
+        out: &mut Vec<Neighbor>,
+    ) {
+        match &self.labels {
+            None => self.search_nodes::<D, F>(query, k, ef, filter, scratch, out),
+            Some(labels) => {
+                let by_label = |node: u32| filter(labels[node as usize]);
+                self.search_nodes::<D, _>(query, k, ef, &by_label, scratch, out);
+                for n in out.iter_mut() {
+                    n.id = labels[n.id as usize];
+                }
+            }
+        }
+    }
+
+    /// [`search_impl`](Self::search_impl) on node numbers: `filter` receives
+    /// and `out` holds nodes, not labels.
+    fn search_nodes<D: Distance, F: Fn(u32) -> bool>(
         &self,
         query: &[f32],
         k: usize,
@@ -557,13 +685,18 @@ impl Hnsw {
         search_layer(self, dist, cur, ef, 0, scratch, filter);
     }
 
-    /// Exact top-k by linear scan over the stored vectors.
+    /// Exact top-k by linear scan over the stored vectors (ids are labels).
     #[must_use]
     pub fn exact_search(&self, query: &[f32], k: usize) -> Vec<Neighbor> {
-        exact_search(&self.vectors, self.dim, self.metric, query, k)
+        let mut hits = exact_search(&self.vectors, self.dim, self.metric, query, k);
+        for h in &mut hits {
+            h.id = self.label(h.id);
+        }
+        hits
     }
 
-    /// The neighbours of `id` on `level`, or `None` if the node is not on it.
+    /// The neighbours of node `id` on `level` (node numbers, not labels),
+    /// or `None` if the node is not on it.
     #[must_use]
     pub fn neighbors(&self, id: u32, level: usize) -> Option<&[u32]> {
         let node_level = *self.levels.get(id as usize)? as usize;
@@ -621,6 +754,14 @@ impl Hnsw {
             && q.codes.len() != n * q.codebook.code_len()
         {
             return Err("code array has wrong length".into());
+        }
+        if let Some(labels) = &self.labels {
+            if labels.len() != n {
+                return Err("label array has wrong length".into());
+            }
+            if labels.windows(2).any(|w| w[0] >= w[1]) || labels.last() == Some(&u32::MAX) {
+                return Err("labels are not strictly increasing".into());
+            }
         }
         if n == 0 {
             return Ok(());

@@ -275,7 +275,7 @@ impl Hnsw {
         for v in (0..self.len as u32).filter(|&v| r.on_layer[v as usize]) {
             let c = comp[v as usize] as usize;
             let links = self.links(v, level);
-            let base = self.vector(v);
+            let base = self.view().get(v);
             let choice = if links.len() < cap {
                 (None, true)
             } else if let Some(i) = links.iter().position(|&w| comp[w as usize] as usize != c) {
@@ -285,8 +285,8 @@ impl Hnsw {
                     .iter()
                     .enumerate()
                     .max_by(|a, b| {
-                        D::eval(base, self.vector(*a.1))
-                            .total_cmp(&D::eval(base, self.vector(*b.1)))
+                        D::eval(base, self.view().get(*a.1))
+                            .total_cmp(&D::eval(base, self.view().get(*b.1)))
                     })
                     .map(|(i, _)| i);
                 (far, false)
@@ -456,13 +456,13 @@ impl Hnsw {
             in_degree[to as usize] += 1;
             return true;
         }
-        let from_vec = self.vector(from);
+        let from_vec = self.view().get(from);
         let farthest = |allowed: &dyn Fn(u32) -> bool| {
             links
                 .iter()
                 .enumerate()
                 .filter(|&(_, &w)| allowed(w))
-                .map(|(i, &w)| (i, w, D::eval(from_vec, self.vector(w))))
+                .map(|(i, &w)| (i, w, D::eval(from_vec, self.view().get(w))))
                 .max_by(|a, b| a.2.total_cmp(&b.2))
                 .map(|(i, w, _)| (i, w))
         };

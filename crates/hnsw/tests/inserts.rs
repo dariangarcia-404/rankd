@@ -149,7 +149,7 @@ proptest! {
             all.extend_from_slice(b);
             if i == 0 {
                 let merged = seg.merge(&p).unwrap();
-                seg = seg.rebase(Arc::new(merged));
+                seg = seg.rebase(merged);
             }
             prop_assert_eq!(seg.len(), all.len() / dim);
             let n = seg.len();
@@ -258,7 +258,7 @@ fn recall_on_inserted_items_matches_a_fresh_build() {
                 .distance(seg.vector(first_new), seg.vector(first_new))
         );
         let merged = seg.merge(&p).unwrap();
-        seg = seg.rebase(Arc::new(merged));
+        seg = seg.rebase(merged);
         assert_eq!(seg.delta_len(), 0);
     }
     let grown = Arc::clone(seg.base());

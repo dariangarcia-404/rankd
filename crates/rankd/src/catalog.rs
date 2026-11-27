@@ -15,6 +15,12 @@
 //! the result in; inserts continue meanwhile. If merges fall behind and the
 //! delta reaches `max_delta`, inserts are refused until the merge lands,
 //! which bounds the scan cost every request pays.
+//!
+//! Deleted items become tombstones in the snapshot, filtered inside the
+//! graph walk; once `merge_threshold` of them are pending (or with the next
+//! insert-triggered merge), the merge removes them from the graph and
+//! re-links their neighbourhoods ([`rankd_hnsw::Hnsw::compact`]). Item ids
+//! are never reused.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::{ArcSwap, Guard};
+pub use rankd_hnsw::DeleteError;
 use rankd_hnsw::{BuildError, Chunked, Hnsw, HnswParams, Quantization, Segments, normalize};
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +63,15 @@ pub enum InsertError {
     BadBatch(String),
     #[error("{delta} items are waiting to be merged into the index (limit {limit}); retry later")]
     Backpressure { delta: usize, limit: usize },
+}
+
+/// What [`LiveCatalog::merge_now`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergeReport {
+    /// Delta items inserted into the graph.
+    pub inserted: usize,
+    /// Deleted items removed from the graph and the delta.
+    pub removed: usize,
 }
 
 /// Ranker features of the items inserted at runtime (ids from `trained`).
@@ -116,7 +132,14 @@ impl Catalog {
             return Ok(self);
         }
         let graph = Arc::unwrap_or_clone(Arc::clone(base)).with_quantization(quantization)?;
-        let index = Segments::new(Arc::new(graph)).appended(&self.index.delta().to_vec())?;
+        let deleted: Vec<u32> = self.index.deleted_ids().collect();
+        let index = Segments::from_parts(
+            Arc::new(graph),
+            self.index.delta_first(),
+            &self.index.delta().to_vec(),
+            &deleted,
+        )
+        .expect("parts of a valid collection");
         Ok(Self { index, ..self })
     }
 
@@ -125,10 +148,22 @@ impl Catalog {
         &self.index
     }
 
-    /// All items, trained and inserted.
+    /// Live items, trained and inserted (deleted ones excluded).
     #[must_use]
     pub fn len(&self) -> usize {
         self.index.len()
+    }
+
+    /// The id the next inserted item gets; ids are never reused.
+    #[must_use]
+    pub fn next_id(&self) -> u32 {
+        self.index.next_id()
+    }
+
+    /// Whether `id` is a live item.
+    #[must_use]
+    pub fn contains(&self, id: u32) -> bool {
+        self.index.is_live(id)
     }
 
     #[must_use]
@@ -141,15 +176,17 @@ impl Catalog {
         self.trained
     }
 
+    /// Items inserted at runtime so far (including deleted ones).
     #[must_use]
     pub fn inserted(&self) -> usize {
-        self.len() - self.trained
+        self.next_id() as usize - self.trained
     }
 
-    /// Features of `id`, from the artifacts or from the insert.
+    /// Features of `id`, from the artifacts or from the insert. Kept for
+    /// deleted items too (12 bytes each).
     ///
     /// # Panics
-    /// Panics if `id >= len()`.
+    /// Panics if `id >= next_id()`.
     #[inline]
     #[must_use]
     pub fn features(&self, trained: &FeatureStore, id: u32) -> ItemFeatures {
@@ -171,7 +208,7 @@ impl Catalog {
     }
 }
 
-/// Merge policy for the delta.
+/// Merge policy for the delta and for deleted items.
 ///
 /// Every request scans the whole delta, so `max_delta` is a latency bound:
 /// 4,096 64-d vectors add a few tens of microseconds to retrieval. The
@@ -181,7 +218,8 @@ impl Catalog {
 /// measures both.
 #[derive(Debug, Clone)]
 pub struct MergeConfig {
-    /// Start a background merge once the delta holds this many items.
+    /// Start a background merge once the delta holds this many items, or
+    /// this many deleted items wait to be removed from the graph.
     pub threshold: usize,
     /// Refuse inserts while the delta holds this many.
     pub max_delta: usize,
@@ -208,14 +246,21 @@ pub struct CatalogStats {
     pub last_merge_ns: AtomicU64,
     pub merge_ns_total: AtomicU64,
     pub rejected: AtomicU64,
+    pub deleted: AtomicU64,
+    /// Deleted items removed from the graph by merges.
+    pub compacted: AtomicU64,
 }
 
 /// The published catalog and its writers.
 #[derive(Debug)]
 pub struct LiveCatalog {
     current: ArcSwap<Catalog>,
-    /// Serialises writers (inserts and merge installs); readers never take it.
+    /// Serialises writers (inserts, deletes and merge installs); readers
+    /// never take it.
     writer: Mutex<()>,
+    /// Serialises merges: a merge must be installed on the graph it was
+    /// computed from.
+    merge_lock: Mutex<()>,
     merging: AtomicBool,
     /// Bumped on every published change; the snapshot writer compares it
     /// with the generation it last saved.
@@ -254,6 +299,7 @@ impl LiveCatalog {
         Self {
             current: ArcSwap::from_pointee(catalog),
             writer: Mutex::new(()),
+            merge_lock: Mutex::new(()),
             merging: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             params,
@@ -362,7 +408,7 @@ impl LiveCatalog {
                     .appended(&column(|i| i.log_popularity)),
                 age: cur.inserted.age.appended(&column(|i| i.age)),
             };
-            let first = cur.len() as u32;
+            let first = cur.next_id();
             self.publish(Catalog {
                 index,
                 trained: cur.trained,
@@ -377,8 +423,30 @@ impl LiveCatalog {
         Ok(ids)
     }
 
+    /// Deletes item `id`: it is never returned again, from the next request
+    /// on. It stays in the graph as a tombstone (still walked, never
+    /// returned) until a merge removes it. May start a background merge.
+    pub fn delete(self: &Arc<Self>, id: u32) -> Result<(), DeleteError> {
+        {
+            let _w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let cur = self.current.load_full();
+            let index = cur.index.delete(id)?;
+            self.publish(Catalog {
+                index,
+                trained: cur.trained,
+                inserted: cur.inserted.clone(),
+            });
+        }
+        self.stats.deleted.fetch_add(1, Ordering::Relaxed);
+        self.maybe_merge_in_background();
+        Ok(())
+    }
+
     fn maybe_merge_in_background(self: &Arc<Self>) {
-        if self.load().index.delta_len() < self.merge.threshold {
+        let index = &self.load().index;
+        if index.delta_len() < self.merge.threshold
+            && index.pending_deletes() < self.merge.threshold
+        {
             return;
         }
         if self.merging.swap(true, Ordering::AcqRel) {
@@ -402,21 +470,31 @@ impl LiveCatalog {
         }
     }
 
-    /// Merges the current delta into the graph and installs the result,
-    /// on the calling thread. Returns the number of items merged.
-    pub fn merge_now(&self) -> Result<usize, BuildError> {
+    /// Merges the current delta into the graph and removes deleted items
+    /// from it, then installs the result, on the calling thread.
+    pub fn merge_now(&self) -> Result<MergeReport, BuildError> {
+        let _m = self
+            .merge_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let snapshot = self.current.load_full();
-        let pending = snapshot.index.delta_len();
-        if pending == 0 {
-            return Ok(0);
+        let index = &snapshot.index;
+        if index.delta_len() == 0 && index.pending_deletes() == 0 {
+            return Ok(MergeReport::default());
         }
+        let report = MergeReport {
+            inserted: (index.delta_first()..index.next_id())
+                .filter(|&id| !index.is_deleted(id))
+                .count(),
+            removed: index.pending_deletes(),
+        };
         let start = Instant::now();
         let params = HnswParams {
             threads: self.merge.threads,
             ..self.params.clone()
         };
         let merged = match snapshot.index.merge(&params) {
-            Ok(m) => Arc::new(m),
+            Ok(m) => m,
             Err(e) => {
                 self.stats.merge_failures.fetch_add(1, Ordering::Relaxed);
                 return Err(e);
@@ -432,9 +510,12 @@ impl LiveCatalog {
             });
         }
         self.stats.merges.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .compacted
+            .fetch_add(report.removed as u64, Ordering::Relaxed);
         let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.stats.last_merge_ns.store(ns, Ordering::Relaxed);
         self.stats.merge_ns_total.fetch_add(ns, Ordering::Relaxed);
-        Ok(pending)
+        Ok(report)
     }
 }

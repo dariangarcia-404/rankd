@@ -359,7 +359,7 @@ fn merge_moves_inserted_items_into_the_graph() {
         })
     ));
     assert_eq!(e.items().index().delta_len(), 100);
-    assert_eq!(e.catalog().merge_now().unwrap(), 100);
+    assert_eq!(e.catalog().merge_now().unwrap().inserted, 100);
     let items_now = e.items();
     let index = items_now.index();
     assert_eq!((index.base_len(), index.delta_len()), (400, 0));
@@ -433,4 +433,102 @@ fn recommend_during_inserts_and_background_merges() {
     assert_eq!(items.index().delta_len(), 0);
     assert!(e.catalog().stats.merges.load(Ordering::Relaxed) >= 1);
     items.index().base().check_invariants().unwrap();
+}
+
+/// Ids every request could return: ask for the whole catalog.
+fn everything(e: &Engine, user: u32) -> HashSet<u32> {
+    let n = e.n_items();
+    let mut req = Request::for_user(user);
+    req.k = n.min(500);
+    req.candidates = n.min(500);
+    req.rerank_pool = n.min(500);
+    req.ef_search = Some(1_000);
+    req.diversity = 0.0;
+    e.recommend(&req, &mut Scratch::default())
+        .unwrap()
+        .items
+        .iter()
+        .map(|r| r.item_id)
+        .collect()
+}
+
+#[test]
+fn deleted_items_are_never_returned_before_or_after_merges() {
+    let e = Arc::new(engine_with(MergeConfig {
+        threshold: usize::MAX, // merge by hand
+        max_delta: 1_000,
+        threads: 1,
+    }));
+    let dim = e.user_embedding(0).unwrap().len();
+    let items: Vec<NewItem> = embeddings(40, dim, 21)
+        .into_iter()
+        .map(|v| new_item(v, 3))
+        .collect();
+    e.insert_items(&items).unwrap(); // ids 300..340
+    // Trained items, inserted items, and the user's current favourite.
+    let top = e
+        .recommend(&Request::for_user(8), &mut Scratch::default())
+        .unwrap()
+        .items[0]
+        .item_id;
+    let mut gone: HashSet<u32> = [0, 7, 150, 299, 300, 321, 339].into_iter().collect();
+    gone.insert(top);
+    for &id in &gone {
+        e.delete_item(id).unwrap();
+    }
+    assert_eq!(e.n_items(), 340 - gone.len());
+    assert_eq!(
+        e.delete_item(7).unwrap_err(),
+        rankd::catalog::DeleteError::AlreadyDeleted(7)
+    );
+    assert_eq!(
+        e.delete_item(340).unwrap_err(),
+        rankd::catalog::DeleteError::Unknown(340)
+    );
+    let check = |e: &Engine, gone: &HashSet<u32>| {
+        for user in [0, 8, 33] {
+            let seen = everything(e, user);
+            assert!(seen.is_disjoint(gone), "user {user}");
+            assert_eq!(seen.len(), e.n_items(), "everything else is reachable");
+        }
+    };
+    check(&e, &gone);
+
+    let report = e.catalog().merge_now().unwrap();
+    assert_eq!(report.inserted, 40 - 3);
+    assert_eq!(report.removed, gone.len());
+    let snapshot = e.items();
+    let base = snapshot.index().base();
+    base.check_invariants().unwrap();
+    assert_eq!(base.len(), 340 - gone.len());
+    assert!(gone.iter().all(|&id| !base.contains(id)));
+    assert!(base.connectivity().iter().all(|l| l.strongly_connected()));
+    drop(snapshot);
+    check(&e, &gone);
+
+    // Ids are not reused; deleting after the merge works on graph items.
+    let ids = e.insert_items(&items[..2]).unwrap();
+    assert_eq!(ids, 340..342);
+    e.delete_item(1).unwrap();
+    gone.insert(1);
+    check(&e, &gone);
+}
+
+#[test]
+fn many_deletes_trigger_a_background_merge() {
+    let e = Arc::new(engine_with(MergeConfig {
+        threshold: 20,
+        max_delta: 1_000,
+        threads: 1,
+    }));
+    for id in 0..25 {
+        e.delete_item(id).unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while e.items().index().pending_deletes() > 0 {
+        assert!(std::time::Instant::now() < deadline, "no merge ran");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(e.items().index().base_len(), 275);
+    assert!(everything(&e, 4).iter().all(|&id| id >= 25));
 }

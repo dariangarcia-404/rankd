@@ -1,4 +1,5 @@
-//! HTTP front end: `POST|GET /recommend`, `POST /items`, `POST /snapshot`, `GET /health`,
+//! HTTP front end: `POST|GET /recommend`, `POST /items`, `DELETE /items/{id}`,
+//! `POST /snapshot`, `GET /health`,
 //! `GET /metrics`.
 //!
 //! `POST /items` adds items to the catalog (see [`crate::catalog`]); they are
@@ -29,16 +30,16 @@ use std::time::Instant;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use crossbeam_channel::{Sender, TrySendError};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::catalog::{InsertError, NewItem};
+use crate::catalog::{DeleteError, InsertError, NewItem};
 use crate::metrics::{Metrics, Outcome};
 use crate::pipeline::{self, Engine, EngineError, Request, Scratch};
 
@@ -164,6 +165,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/recommend", get(recommend_get).post(recommend_post))
         .route("/items", post(insert_items))
+        .route("/items/{id}", delete(delete_item))
         .route("/snapshot", post(save_snapshot))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -316,6 +318,28 @@ async fn insert_items(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
     }
 }
 
+/// `DELETE /items/{id}`: the item is not returned from the next request on;
+/// a later merge removes it from the graph.
+async fn delete_item(State(state): State<Arc<AppState>>, Path(id): Path<u32>) -> Response {
+    match state.engine.delete_item(id) {
+        Ok(()) => {
+            let items = state.engine.items();
+            let body = json!({
+                "deleted": id,
+                "items": items.len(),
+                "pending_deletes": items.index().pending_deletes(),
+            });
+            json_response(
+                StatusCode::OK,
+                serde_json::to_vec(&body).unwrap_or_default(),
+            )
+        }
+        Err(e @ (DeleteError::Unknown(_) | DeleteError::AlreadyDeleted(_))) => {
+            error_response(StatusCode::NOT_FOUND, &e.to_string())
+        }
+    }
+}
+
 /// `POST /snapshot`: writes the catalog to the configured snapshot file now.
 async fn save_snapshot(State(state): State<Arc<AppState>>) -> Response {
     let engine = Arc::clone(&state.engine);
@@ -357,6 +381,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         "users": e.n_users(),
         "items": items.len(),
         "inserted_items": items.inserted(),
+        "deleted_items": items.index().deleted_count(),
         "index": {
             "m": graph.m(),
             "ef_construction": graph.ef_construction(),
@@ -364,6 +389,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             "graph_items": graph.len(),
             "quantization": format!("{:?}", graph.quantization()),
             "unmerged_items": items.index().delta_len(),
+            "pending_deletes": items.index().pending_deletes(),
             "merging": e.catalog().merging(),
         },
         "executor": match &state.executor {
@@ -407,6 +433,24 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             "counter",
             "Insert calls refused because too many items were unmerged.",
             load(&stats.rejected),
+        ),
+        (
+            "rankd_items_deleted_total",
+            "counter",
+            "Items deleted at runtime.",
+            load(&stats.deleted),
+        ),
+        (
+            "rankd_items_pending_delete",
+            "gauge",
+            "Deleted items still in the graph or delta (filtered per request until merged).",
+            items.index().pending_deletes() as u64,
+        ),
+        (
+            "rankd_items_compacted_total",
+            "counter",
+            "Deleted items removed from the graph by merges.",
+            load(&stats.compacted),
         ),
         (
             "rankd_index_merges_total",

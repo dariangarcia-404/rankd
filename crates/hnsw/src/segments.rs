@@ -1,18 +1,28 @@
-//! Online inserts: a frozen graph plus an append-only delta.
+//! Online inserts and deletes: a frozen graph, an append-only delta, and
+//! tombstones.
 //!
-//! [`Segments`] is an immutable snapshot of a growing collection: a frozen
-//! [`Hnsw`] over ids `0..base_len()` and a delta of the vectors appended
-//! since, with the following ids. A query searches the graph and scans the
-//! delta exactly, and merges the two result lists. Appending returns a new
-//! snapshot that shares all full chunks of the delta with the old one, so
-//! readers holding the old snapshot are never disturbed and never wait.
+//! [`Segments`] is an immutable snapshot of a changing collection. Ids are
+//! assigned in insertion order and never reused. The frozen [`Hnsw`] holds
+//! the items up to [`delta_first`](Segments::delta_first) that have not
+//! been removed by compaction (its labels are the ids), and the delta holds
+//! the vectors appended since, with ids `delta_first..next_id`. A query
+//! searches the graph and scans the delta exactly, and merges the two result
+//! lists. Appending returns a new snapshot that shares all full chunks of
+//! the delta with the old one, so readers holding the old snapshot are never
+//! disturbed and never wait.
 //!
-//! The delta is kept small by merging it into the graph off the query path:
-//! [`Segments::merge`] builds a new frozen graph with the delta inserted
-//! ([`Hnsw::extend`]), and [`Segments::rebase`] swaps it in under whatever
-//! has been appended in the meantime. How snapshots are published to
-//! concurrent readers is left to the caller (the serving crate uses an
-//! atomically swapped `Arc`).
+//! Deleting an item sets its bit in a tombstone set (also shared in
+//! chunks). Tombstoned items are filtered inside the graph walk, like any
+//! filter: they are still expanded, so the graph stays navigable around
+//! them, but never enter the result set.
+//!
+//! [`Segments::merge`] builds a new frozen graph off the query path: the
+//! tombstoned nodes are removed and their neighbourhoods re-linked
+//! ([`Hnsw::compact`]), then the live delta rows are inserted
+//! ([`Hnsw::extend_labeled`]). [`Segments::rebase`] swaps it in under
+//! whatever has been appended or deleted in the meantime. How snapshots are
+//! published to concurrent readers is left to the caller (the serving crate
+//! uses an atomically swapped `Arc`).
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -136,25 +146,170 @@ impl<T: Copy> Chunked<T> {
 /// (`ROWS_PER_CHUNK * dim` floats, 16 KB at 64 dimensions).
 const ROWS_PER_CHUNK: usize = 64;
 
-/// A frozen graph plus an exactly searched delta. Cheap to clone (two
-/// reference counts and the chunk table).
-#[derive(Clone, Debug)]
+/// Ids per tombstone chunk (1,024 words of 64 bits, 8 KB): a delete copies
+/// one chunk and the chunk table.
+const TOMBSTONE_CHUNK_BITS: usize = 1 << 16;
+
+/// A persistent bit set over ids, stored in shared chunks.
+#[derive(Clone, Default)]
+struct Tombstones {
+    chunks: Vec<Arc<[u64]>>,
+    count: usize,
+}
+
+impl Tombstones {
+    #[inline]
+    fn contains(&self, id: u32) -> bool {
+        let id = id as usize;
+        self.chunks
+            .get(id / TOMBSTONE_CHUNK_BITS)
+            .is_some_and(|c| c[(id % TOMBSTONE_CHUNK_BITS) / 64] >> (id % 64) & 1 == 1)
+    }
+
+    /// The set with `id` added (which must not be in it).
+    fn with(&self, id: u32) -> Self {
+        let id = id as usize;
+        let chunk = id / TOMBSTONE_CHUNK_BITS;
+        let mut chunks = self.chunks.clone();
+        while chunks.len() <= chunk {
+            chunks.push(Arc::from(vec![0u64; TOMBSTONE_CHUNK_BITS / 64]));
+        }
+        let mut words = chunks[chunk].to_vec();
+        words[(id % TOMBSTONE_CHUNK_BITS) / 64] |= 1 << (id % 64);
+        chunks[chunk] = Arc::from(words);
+        Self {
+            chunks,
+            count: self.count + 1,
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.chunks.iter().enumerate().flat_map(|(c, words)| {
+            words.iter().enumerate().flat_map(move |(w, &bits)| {
+                (0..64)
+                    .filter(move |b| bits >> b & 1 == 1)
+                    .map(move |b| (c * TOMBSTONE_CHUNK_BITS + w * 64 + b) as u32)
+            })
+        })
+    }
+}
+
+/// Why [`Segments::delete`] refused an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteError {
+    /// The id was never assigned.
+    Unknown(u32),
+    /// The id was deleted before.
+    AlreadyDeleted(u32),
+}
+
+impl fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(id) => write!(f, "no item with id {id}"),
+            Self::AlreadyDeleted(id) => write!(f, "item {id} was already deleted"),
+        }
+    }
+}
+
+impl std::error::Error for DeleteError {}
+
+/// A graph produced by [`Segments::merge`], to install with
+/// [`Segments::rebase`].
+#[derive(Debug)]
+pub struct Merged {
+    pub index: Hnsw,
+    /// Ids below this were in the merged snapshot (merged or removed).
+    pub next_id: u32,
+    /// Tombstoned items the merge removed.
+    pub removed: usize,
+    /// Graph generation the merge started from; see [`Segments::rebase`].
+    base_generation: u64,
+}
+
+/// A frozen graph, an exactly searched delta and tombstones. Cheap to clone
+/// (reference counts and two chunk tables).
+#[derive(Clone)]
 pub struct Segments {
     base: Arc<Hnsw>,
     delta: Chunked<f32>,
+    /// Id of the first delta row.
+    delta_first: u32,
+    /// Every id ever deleted.
+    deleted: Tombstones,
+    /// Deleted ids still present in the graph or the delta.
+    pending: usize,
+    /// Number of graphs installed by `rebase` so far, so that a merge
+    /// computed from an older graph cannot be installed.
+    generation: u64,
+}
+
+impl fmt::Debug for Segments {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Segments")
+            .field("base", &self.base)
+            .field("delta_first", &self.delta_first)
+            .field("delta_len", &self.delta_len())
+            .field("deleted", &self.deleted.count)
+            .field("pending_deletes", &self.pending)
+            .finish()
+    }
 }
 
 impl Segments {
+    /// A collection holding `base`; the next id is `base.next_label()`.
     #[must_use]
     pub fn new(base: Arc<Hnsw>) -> Self {
         let dim = base.dim();
         Self {
+            delta_first: base.next_label(),
             base,
             delta: Chunked::new(ROWS_PER_CHUNK * dim),
+            deleted: Tombstones::default(),
+            pending: 0,
+            generation: 0,
         }
     }
 
-    /// The frozen graph over ids `0..base_len()`.
+    /// Reassembles a collection from its parts (as listed by
+    /// [`delta_first`](Self::delta_first), [`delta`](Self::delta) and
+    /// [`deleted_ids`](Self::deleted_ids)), validating them.
+    pub fn from_parts(
+        base: Arc<Hnsw>,
+        delta_first: u32,
+        delta: &[f32],
+        deleted: &[u32],
+    ) -> Result<Self, String> {
+        if delta_first < base.next_label() {
+            return Err(format!(
+                "delta starts at id {delta_first}, below the graph's labels (up to {})",
+                base.next_label()
+            ));
+        }
+        let mut s = Self {
+            delta_first,
+            ..Self::new(base)
+        };
+        s = s.appended(delta).map_err(|e| e.to_string())?;
+        for &id in deleted {
+            if id >= s.next_id() {
+                return Err(format!("deleted id {id} was never assigned"));
+            }
+            if s.deleted.contains(id) {
+                return Err(format!("id {id} deleted twice"));
+            }
+            s.pending += usize::from(s.present(id));
+            s.deleted = s.deleted.with(id);
+        }
+        // Ids below the delta that the graph lacks were removed by a merge,
+        // which only removes deleted items.
+        if let Some(id) = (0..delta_first).find(|&id| !s.present(id) && !s.deleted.contains(id)) {
+            return Err(format!("id {id} is neither stored nor deleted"));
+        }
+        Ok(s)
+    }
+
+    /// The frozen graph (its labels are item ids).
     #[must_use]
     pub fn base(&self) -> &Arc<Hnsw> {
         &self.base
@@ -170,10 +325,10 @@ impl Segments {
         self.base.metric()
     }
 
-    /// Total number of vectors (graph plus delta).
+    /// Live items: present in the graph or the delta and not deleted.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.base.len() + self.delta_len()
+        self.base.len() + self.delta_len() - self.pending
     }
 
     #[must_use]
@@ -181,9 +336,23 @@ impl Segments {
         self.len() == 0
     }
 
+    /// Nodes in the frozen graph (including tombstoned ones not yet removed).
     #[must_use]
     pub fn base_len(&self) -> usize {
         self.base.len()
+    }
+
+    /// Id of the first delta row; every id below it is in the graph or was
+    /// removed by a merge.
+    #[must_use]
+    pub fn delta_first(&self) -> u32 {
+        self.delta_first
+    }
+
+    /// The id the next appended vector gets.
+    #[must_use]
+    pub fn next_id(&self) -> u32 {
+        self.delta_first + self.delta_len() as u32
     }
 
     /// The vectors appended since the graph was last frozen, row-major.
@@ -192,70 +361,180 @@ impl Segments {
         &self.delta
     }
 
-    /// Vectors appended since the graph was last frozen.
+    /// Vectors appended since the graph was last frozen (including
+    /// tombstoned ones).
     #[must_use]
     pub fn delta_len(&self) -> usize {
         self.delta.len() / self.dim()
     }
 
+    /// Ids deleted so far, ascending.
+    pub fn deleted_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.deleted.iter()
+    }
+
+    /// Number of ids deleted so far.
+    #[must_use]
+    pub fn deleted_count(&self) -> usize {
+        self.deleted.count
+    }
+
+    /// Deleted items still in the graph or the delta, which the next merge
+    /// removes.
+    #[must_use]
+    pub fn pending_deletes(&self) -> usize {
+        self.pending
+    }
+
+    /// Whether `id` has a stored vector (deleted or not).
+    fn present(&self, id: u32) -> bool {
+        if id >= self.delta_first {
+            id < self.next_id()
+        } else {
+            self.base.contains(id)
+        }
+    }
+
+    /// Whether `id` is a live item.
+    #[must_use]
+    pub fn is_live(&self, id: u32) -> bool {
+        self.present(id) && !self.deleted.contains(id)
+    }
+
+    /// Whether `id` has been deleted.
+    #[must_use]
+    pub fn is_deleted(&self, id: u32) -> bool {
+        self.deleted.contains(id)
+    }
+
+    /// The vector stored for `id`, if it is still stored (live, or deleted
+    /// but not yet removed by a merge).
+    #[must_use]
+    pub fn get_vector(&self, id: u32) -> Option<&[f32]> {
+        if id >= self.delta_first {
+            let row = (id - self.delta_first) as usize;
+            let dim = self.dim();
+            (row < self.delta_len()).then(|| self.delta.slice(row * dim, dim))
+        } else {
+            self.base.node(id).map(|_| self.base.vector(id))
+        }
+    }
+
     /// The vector stored for `id`.
     ///
     /// # Panics
-    /// Panics if `id >= len()`.
+    /// Panics if `id` has no stored vector (see [`get_vector`](Self::get_vector)).
     #[must_use]
     pub fn vector(&self, id: u32) -> &[f32] {
-        let id = id as usize;
-        let base = self.base.len();
-        if id < base {
-            self.base.vector(id as u32)
-        } else {
-            let dim = self.dim();
-            self.delta.slice((id - base) * dim, dim)
-        }
+        self.get_vector(id).expect("no vector stored for this id")
     }
 
     /// A snapshot with the rows of `data` appended; they get ids
-    /// `len()..len() + data.len() / dim()`. `self` is unchanged.
+    /// `next_id()..next_id() + data.len() / dim()`. `self` is unchanged.
     pub fn appended(&self, data: &[f32]) -> Result<Self, BuildError> {
-        crate::check_vectors(data, self.dim(), self.len())?;
+        crate::check_vectors(data, self.dim(), self.next_id() as usize)?;
         Ok(Self {
-            base: Arc::clone(&self.base),
             delta: self.delta.appended(data),
+            ..self.clone()
         })
     }
 
-    /// A frozen graph over all of this snapshot's vectors: the delta inserted
-    /// into a copy of the base graph. Slow (it inserts and repairs); run it
-    /// off the query path and install the result with [`rebase`](Self::rebase).
-    pub fn merge(&self, params: &HnswParams) -> Result<Hnsw, BuildError> {
-        self.base.extend(&self.delta.to_vec(), params)
+    /// A snapshot with `id` deleted. `self` is unchanged.
+    pub fn delete(&self, id: u32) -> Result<Self, DeleteError> {
+        if self.deleted.contains(id) {
+            return Err(DeleteError::AlreadyDeleted(id));
+        }
+        if !self.present(id) {
+            return Err(DeleteError::Unknown(id));
+        }
+        Ok(Self {
+            deleted: self.deleted.with(id),
+            pending: self.pending + 1,
+            ..self.clone()
+        })
+    }
+
+    /// A frozen graph over this snapshot's live items: the tombstoned nodes
+    /// removed from a copy of the graph (and the graph repaired), then the
+    /// live delta rows inserted. Slow; run it off the query path and install
+    /// the result with [`rebase`](Self::rebase).
+    pub fn merge(&self, params: &HnswParams) -> Result<Merged, BuildError> {
+        // Compaction only if a graph node is tombstoned; deleted delta rows
+        // are simply not inserted.
+        let compacted = (self.pending > self.pending_in_delta())
+            .then(|| self.base.compact(|id| self.deleted.contains(id), params));
+        let dim = self.dim();
+        let mut rows = Vec::with_capacity(self.delta.len());
+        let mut labels = Vec::with_capacity(self.delta_len());
+        for (i, v) in self.delta.to_vec().chunks_exact(dim).enumerate() {
+            let id = self.delta_first + i as u32;
+            if !self.deleted.contains(id) {
+                rows.extend_from_slice(v);
+                labels.push(id);
+            }
+        }
+        let index = match (labels.is_empty(), compacted) {
+            (true, Some(c)) => c,
+            (true, None) => (*self.base).clone(),
+            (false, c) => c
+                .as_ref()
+                .unwrap_or(&self.base)
+                .extend_labeled(&rows, &labels, params)?,
+        };
+        Ok(Merged {
+            index,
+            next_id: self.next_id(),
+            removed: self.pending,
+            base_generation: self.generation,
+        })
+    }
+
+    fn pending_in_delta(&self) -> usize {
+        (self.delta_first..self.next_id())
+            .filter(|&id| self.deleted.contains(id))
+            .count()
     }
 
     /// This snapshot with `merged` as its graph, keeping in the delta only
-    /// the vectors `merged` does not hold. `merged` must have been produced
-    /// by [`merge`](Self::merge) on an earlier (or this) snapshot of the same
-    /// collection, so that it holds a prefix of this snapshot's vectors.
+    /// the rows `merged` did not cover. `merged` must come from
+    /// [`merge`](Self::merge) on an earlier (or this) snapshot of the same
+    /// collection.
     ///
     /// # Panics
-    /// Panics if `merged` holds fewer vectors than this snapshot's graph,
-    /// more than the snapshot, or vectors of another dimension.
+    /// Panics if `merged` does not fit this snapshot: it was computed from
+    /// another graph than this snapshot's (a merge was installed since), it
+    /// covers ids beyond this snapshot, or has another dimension.
     #[must_use]
-    pub fn rebase(&self, merged: Arc<Hnsw>) -> Self {
-        let (from, to) = (self.base_len(), merged.len());
+    pub fn rebase(&self, merged: Merged) -> Self {
+        let Merged {
+            index,
+            next_id,
+            removed,
+            base_generation,
+        } = merged;
         assert!(
-            merged.dim() == self.dim() && from <= to && to <= self.len(),
+            base_generation == self.generation
+                && index.dim() == self.dim()
+                && self.delta_first <= next_id
+                && next_id <= self.next_id()
+                && removed <= self.pending,
             "merged index does not extend this snapshot's graph"
         );
         let dim = self.dim();
-        let rest = &self.delta.to_vec()[(to - from) * dim..];
+        let skip = (next_id - self.delta_first) as usize * dim;
+        let rest = &self.delta.to_vec()[skip..];
         Self {
-            base: merged,
+            base: Arc::new(index),
             delta: Chunked::new(ROWS_PER_CHUNK * dim).appended(rest),
+            delta_first: next_id,
+            deleted: self.deleted.clone(),
+            pending: self.pending - removed,
+            generation: self.generation + 1,
         }
     }
 
-    /// The `k` approximate nearest neighbours of `query` over the graph and
-    /// the delta, closest first. Uses a thread-local scratch.
+    /// The `k` approximate nearest live neighbours of `query` over the graph
+    /// and the delta, closest first. Uses a thread-local scratch.
     ///
     /// # Panics
     /// Panics if `query.len() != self.dim()`.
@@ -268,12 +547,29 @@ impl Segments {
         out
     }
 
-    /// Like [`Hnsw::search_with`], over the graph and the delta. Results
-    /// from the delta are exact.
+    /// Like [`Hnsw::search_with`], over the graph and the delta, skipping
+    /// deleted items. Results from the delta are exact.
     ///
     /// # Panics
     /// Panics if `query.len() != self.dim()`.
     pub fn search_with<F: Fn(u32) -> bool>(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: &F,
+        scratch: &mut SearchScratch,
+        out: &mut Vec<Neighbor>,
+    ) {
+        if self.deleted.count == 0 {
+            self.search_live(query, k, ef, filter, scratch, out);
+        } else {
+            let live = |id: u32| !self.deleted.contains(id) && filter(id);
+            self.search_live(query, k, ef, &live, scratch, out);
+        }
+    }
+
+    fn search_live<F: Fn(u32) -> bool>(
         &self,
         query: &[f32],
         k: usize,
@@ -310,7 +606,7 @@ impl Segments {
             id: n.id,
         }));
         let dim = self.dim();
-        let mut id = self.base_len() as u32;
+        let mut id = self.delta_first;
         for chunk in self.delta.chunks() {
             for v in chunk.chunks_exact(dim) {
                 let c = Cand {

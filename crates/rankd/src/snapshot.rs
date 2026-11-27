@@ -1,8 +1,8 @@
 //! Durable snapshots of the item catalog.
 //!
 //! A snapshot holds everything that changes at runtime: the frozen graph
-//! (with its vectors and quantisation codes), the unmerged delta, and the
-//! ranker features of inserted items. The models and trained features come
+//! (with its vectors, quantisation codes and labels), the unmerged delta,
+//! the deleted ids, and the ranker features of inserted items. The models and trained features come
 //! from the artifacts directory and are not copied; a fingerprint of the
 //! artifacts' manifest is stored instead, and a snapshot taken with other
 //! artifacts is refused.
@@ -13,7 +13,9 @@
 //! "RKDSNAP\0"  u32 version  u32 manifest CRC-32
 //! u64 trained items
 //! index        (rankd-hnsw format, self-delimiting, validated on load)
+//! u64 id of the first delta row                                  (v2)
 //! u64 delta rows, then rows * dim f32
+//! u64 deleted ids, then the ids as u32, ascending                (v2)
 //! u64 inserted items, then their category u32s, log-popularity f32s, age f32s
 //! trailer:     u64 bytes before the trailer, u32 CRC-32 of those bytes, "RKDSEND\0"
 //! ```
@@ -41,7 +43,7 @@ use crate::catalog::{Catalog, InsertedFeatures};
 
 const MAGIC: &[u8; 8] = b"RKDSNAP\0";
 const END_MAGIC: &[u8; 8] = b"RKDSEND\0";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const TRAILER_LEN: usize = 8 + 4 + 8;
 
 #[derive(Debug, thiserror::Error)]
@@ -50,7 +52,7 @@ pub enum SnapshotError {
     Io(#[from] io::Error),
     #[error("not a rankd snapshot (bad magic)")]
     BadMagic,
-    #[error("unsupported snapshot version {0} (this build reads {VERSION})")]
+    #[error("unsupported snapshot version {0} (this build reads 1 to {VERSION})")]
     UnsupportedVersion(u32),
     #[error("truncated: {0}")]
     Truncated(String),
@@ -201,9 +203,14 @@ pub fn write_to<W: Write>(catalog: &Catalog, manifest_crc: u32, w: W) -> io::Res
     w.write_all(&manifest_crc.to_le_bytes())?;
     put_u64(&mut w, catalog.trained)?;
     catalog.index.base().write_to(&mut w)?;
+    put_u64(&mut w, catalog.index.delta_first() as usize)?;
     put_u64(&mut w, catalog.index.delta_len())?;
     for chunk in catalog.index.delta().chunks() {
         put_words(&mut w, chunk, f32::to_le_bytes)?;
+    }
+    put_u64(&mut w, catalog.index.deleted_count())?;
+    for id in catalog.index.deleted_ids() {
+        w.write_all(&id.to_le_bytes())?;
     }
     let f = &catalog.inserted;
     put_u64(&mut w, f.len())?;
@@ -347,7 +354,7 @@ pub fn decode(
     // trusted.
     let r = &mut &body[8..];
     let version = read_u32(r)?;
-    if version != VERSION {
+    if !(1..=VERSION).contains(&version) {
         return Err(SnapshotError::UnsupportedVersion(version));
     }
     let snapshot_crc = read_u32(r)?;
@@ -359,23 +366,31 @@ pub fn decode(
     }
     let trained = read_len(r)?;
     let index = Hnsw::read_from(r).map_err(|e| SnapshotError::Corrupt(e.to_string()))?;
-    if trained > index.len() {
-        return Err(SnapshotError::Corrupt(format!(
-            "{trained} trained items but the graph holds {}",
-            index.len()
-        )));
-    }
     let dim = index.dim();
+    let delta_first = if version >= 2 {
+        u32::try_from(read_len(r)?)
+            .map_err(|_| SnapshotError::Corrupt("delta id out of range".into()))?
+    } else {
+        index.next_label()
+    };
     let delta_rows = read_len(r)?;
     let delta = read_words(r, delta_rows.checked_mul(dim), f32::from_le_bytes)?;
-    let index = Segments::new(std::sync::Arc::new(index))
-        .appended(&delta)
-        .map_err(|e| SnapshotError::Corrupt(format!("delta: {e}")))?;
+    let deleted = if version >= 2 {
+        let n = read_len(r)?;
+        read_words(r, Some(n), u32::from_le_bytes)?
+    } else {
+        Vec::new()
+    };
+    if deleted.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(SnapshotError::Corrupt("deleted ids not ascending".into()));
+    }
+    let index = Segments::from_parts(std::sync::Arc::new(index), delta_first, &delta, &deleted)
+        .map_err(SnapshotError::Corrupt)?;
     let inserted = read_len(r)?;
-    if trained + inserted != index.len() {
+    if trained.checked_add(inserted) != Some(index.next_id() as usize) {
         return Err(SnapshotError::Corrupt(format!(
-            "{trained} trained + {inserted} inserted items, but {} vectors",
-            index.len()
+            "{trained} trained + {inserted} inserted items, but ids up to {}",
+            index.next_id()
         )));
     }
     let category = read_words(r, Some(inserted), u32::from_le_bytes)?;

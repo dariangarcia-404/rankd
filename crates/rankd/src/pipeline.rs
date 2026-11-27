@@ -18,7 +18,7 @@ use rankd_hnsw::{Hnsw, HnswParams, Metric, Neighbor, SearchScratch};
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::{ArtifactError, Manifest, TensorFile};
-use crate::catalog::{Catalog, InsertError, LiveCatalog, MergeConfig, NewItem};
+use crate::catalog::{Catalog, DeleteError, InsertError, LiveCatalog, MergeConfig, NewItem};
 use crate::features::FeatureStore;
 use crate::mmr::{mmr, top_k_indices};
 use crate::model::{RankError, Ranker, RankerBatch, RankerScratch, UserTower};
@@ -379,6 +379,11 @@ impl Engine {
     /// Returns their ids.
     pub fn insert_items(&self, items: &[NewItem]) -> Result<Range<u32>, InsertError> {
         self.catalog.insert(items)
+    }
+
+    /// Deletes an item; it is not returned from the next request on.
+    pub fn delete_item(&self, id: u32) -> Result<(), DeleteError> {
+        self.catalog.delete(id)
     }
 
     #[must_use]

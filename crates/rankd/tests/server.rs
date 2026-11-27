@@ -235,3 +235,34 @@ async fn snapshot_endpoint() {
     assert!(back.index_build_time().is_none());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn delete_items_over_http() {
+    let state = Arc::new(AppState::new(engine(), Executor::Inline));
+    let del = |uri: &str| HttpRequest::delete(uri).body(Body::empty()).unwrap();
+    let (status, body) = call(&state, del("/items/12")).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["deleted"], 12);
+    assert_eq!(v["items"], 299);
+    assert_eq!(v["pending_deletes"], 1);
+    for uri in ["/items/12", "/items/300", "/items/4294967295"] {
+        assert_eq!(
+            call(&state, del(uri)).await.0,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        call(&state, del("/items/abc")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, body) = call(&state, get("/health")).await;
+    let h: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(h["items"], 299);
+    assert_eq!(h["deleted_items"], 1);
+    let (_, body) = call(&state, get("/metrics")).await;
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("rankd_items_deleted_total 1"), "{text}");
+    assert!(text.contains("rankd_items_pending_delete 1"), "{text}");
+}
