@@ -266,3 +266,108 @@ async fn delete_items_over_http() {
     assert!(text.contains("rankd_items_deleted_total 1"), "{text}");
     assert!(text.contains("rankd_items_pending_delete 1"), "{text}");
 }
+
+fn authed(auth: rankd::auth::Auth) -> Arc<AppState> {
+    Arc::new(AppState::new(engine(), Executor::Inline).with_auth(auth))
+}
+
+const TOKEN: &str = "server-test-token-0123456789";
+
+fn with_token(mut req: HttpRequest<Body>, token: &str) -> HttpRequest<Body> {
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    req
+}
+
+fn writes() -> Vec<HttpRequest<Body>> {
+    let item = format!(
+        r#"{{"items": [{{"embedding": [{}], "category": 1}}]}}"#,
+        vec!["0.1"; 64].join(",")
+    );
+    vec![
+        HttpRequest::post("/items").body(Body::from(item)).unwrap(),
+        HttpRequest::delete("/items/5").body(Body::empty()).unwrap(),
+        HttpRequest::post("/snapshot").body(Body::empty()).unwrap(),
+    ]
+}
+
+#[tokio::test]
+async fn write_routes_need_the_token() {
+    let token = rankd::auth::Token::new(TOKEN).unwrap();
+    let state = authed(rankd::auth::Auth::Token {
+        token,
+        reads: false,
+    });
+    let mut refused = 0;
+    for bad in [None, Some("wrong-token-0123456789abc"), Some("")] {
+        for req in writes() {
+            let req = match bad {
+                Some(t) => with_token(req, t),
+                None => req,
+            };
+            let resp = router(Arc::clone(&state)).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(resp.headers()["www-authenticate"], "Bearer");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], br#"{"error":"unauthorized"}"#);
+            refused += 1;
+        }
+    }
+    // Nothing was changed by the refused requests.
+    assert_eq!(state.engine.n_items(), 300);
+    let statuses: Vec<StatusCode> = {
+        let mut v = Vec::new();
+        for req in writes() {
+            v.push(call(&state, with_token(req, TOKEN)).await.0);
+        }
+        v
+    };
+    // Insert and delete succeed; /snapshot passes auth and reports that no
+    // snapshot path is configured.
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::OK, StatusCode::NOT_FOUND]
+    );
+    // Reads stay open.
+    assert_eq!(
+        call(&state, post(r#"{"user_id": 3}"#)).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = call(&state, get("/metrics")).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(body).unwrap();
+    assert!(
+        text.contains(&format!("rankd_auth_failures_total {refused}")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn read_routes_can_require_the_token() {
+    let token = rankd::auth::Token::new(TOKEN).unwrap();
+    let state = authed(rankd::auth::Auth::Token { token, reads: true });
+    for uri in ["/health", "/metrics", "/recommend?user_id=1"] {
+        assert_eq!(call(&state, get(uri)).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call(&state, with_token(get(uri), TOKEN)).await.0,
+            StatusCode::OK,
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        call(&state, post(r#"{"user_id": 3}"#)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn read_only_server_refuses_writes() {
+    let state = authed(rankd::auth::Auth::ReadOnly);
+    for req in writes() {
+        let (status, body) = call(&state, with_token(req, TOKEN)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(&body[..], br#"{"error":"forbidden"}"#);
+    }
+    assert_eq!(state.engine.n_items(), 300);
+    assert_eq!(call(&state, get("/health")).await.0, StatusCode::OK);
+}

@@ -82,6 +82,10 @@ section deletes ./target/release/index-bench --artifacts "$ART" --ef 64 --servin
 
 snapshot_round() {
   local q=$1
+  # The write routes need a bearer token; a fresh random one per run.
+  export RANKD_AUTH_TOKEN
+  RANKD_AUTH_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
+  local auth=(-H "Authorization: Bearer $RANKD_AUTH_TOKEN")
   local snap="$OUT/catalog-$q.snap"
   rm -f "$snap"
   if curl -s -o /dev/null "http://$ADDR/"; then
@@ -104,13 +108,13 @@ random.seed(7)
 print(json.dumps({"items": [{"embedding": [random.gauss(0, 1) for _ in range(64)],
                              "category": random.randrange(24)} for _ in range(1000)]}))' >"$OUT/items.json"
       for _ in 1 2 3 4 5; do
-        curl -sf "http://$ADDR/items" -d @"$OUT/items.json" >/dev/null
+        curl -sf "${auth[@]}" "http://$ADDR/items" -d @"$OUT/items.json" >/dev/null
         sleep 1
       done
-      for id in $(seq 0 97 96999); do curl -sf -X DELETE "http://$ADDR/items/$id" >/dev/null; done
-      echo "POST /snapshot ($q): $(curl -sf -X POST "http://$ADDR/snapshot")"
+      for id in $(seq 0 97 96999); do curl -sf "${auth[@]}" -X DELETE "http://$ADDR/items/$id" >/dev/null; done
+      echo "POST /snapshot ($q): $(curl -sf "${auth[@]}" -X POST "http://$ADDR/snapshot")"
       # One more change, so that shutdown (SIGTERM) writes a final snapshot.
-      curl -sf "http://$ADDR/items" -d @"$OUT/items.json" >/dev/null
+      curl -sf "${auth[@]}" "http://$ADDR/items" -d @"$OUT/items.json" >/dev/null
     fi
     echo "$q $run: $(grep -o 'engine ready.*' "$OUT/serve-$q-$run.log")"
     echo "$q $run health: $(curl -sf "http://$ADDR/health")"

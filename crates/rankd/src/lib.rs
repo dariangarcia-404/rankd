@@ -9,6 +9,7 @@
 //! readers ([`catalog`]). Per-request buffers live in [`Scratch`].
 
 pub mod artifacts;
+pub mod auth;
 pub mod catalog;
 pub mod features;
 pub mod metrics;

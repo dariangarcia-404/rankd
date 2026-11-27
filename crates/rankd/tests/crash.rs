@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const TOKEN: &str = "crash-test-token-0123456789";
 const TRAINED: u64 = 300;
 
 fn fixture() -> PathBuf {
@@ -40,6 +41,7 @@ impl Server {
             .args(["--addr", "127.0.0.1:0", "--io-threads", "2", "--snapshot"])
             .arg(dir.join("catalog.snap"))
             .args(extra)
+            .env("RANKD_AUTH_TOKEN", TOKEN)
             .env("NO_COLOR", "1")
             .env("RUST_LOG", "info")
             .stdin(Stdio::null())
@@ -91,7 +93,7 @@ fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> std::io::Resu
     write!(
         s,
         "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
-         Content-Type: application/json\r\n\
+         Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     )?;
@@ -286,6 +288,49 @@ fn kill9_during_concurrent_writes_and_snapshots() {
     }
     let server = Server::start(&dir, &args);
     acked.lock().unwrap().verify(server.addr);
+    server.kill9();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Without a token the write routes are refused; reads stay open.
+#[test]
+fn writes_need_the_token() {
+    let dir = temp_dir("crash-auth");
+    let server = Server::start(&dir, &["--snapshot-interval-s", "0"]);
+    let addr = server.addr;
+    let raw = |auth: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let body = insert_body(1, 1);
+        write!(
+            s,
+            "POST /items HTTP/1.1\r\nHost: t\r\nConnection: close\r\n{auth}\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+    let missing = raw("");
+    let wrong = raw("Authorization: Bearer crash-test-token-0123456780\r\n");
+    for resp in [&missing, &wrong] {
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        assert!(resp.contains(r#"{"error":"unauthorized"}"#), "{resp}");
+    }
+    // Identical bodies: nothing tells the two cases apart.
+    assert_eq!(
+        missing.split("\r\n\r\n").nth(1),
+        wrong.split("\r\n\r\n").nth(1)
+    );
+    assert!(raw(&format!("Authorization: Bearer {TOKEN}\r\n")).starts_with("HTTP/1.1 200"));
+    assert_eq!(health(addr)["inserted_items"], 1);
+    // The token is not on the command line.
+    let ps = Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &server.child.id().to_string()])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&ps.stdout).contains(TOKEN));
     server.kill9();
     std::fs::remove_dir_all(&dir).unwrap();
 }

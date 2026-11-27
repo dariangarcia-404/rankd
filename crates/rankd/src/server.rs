@@ -20,11 +20,15 @@
 //!   handoff per request.
 //!
 //! The README reports measured latency for both.
+//!
+//! Write routes (`POST /items`, `DELETE /items/{id}`, `POST /snapshot`) and,
+//! optionally, read routes are guarded by a bearer token; see
+//! [`crate::auth`].
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -32,6 +36,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use crossbeam_channel::{Sender, TrySendError};
@@ -39,6 +44,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::oneshot;
 
+use crate::auth::{Auth, Verdict};
 use crate::catalog::{DeleteError, InsertError, NewItem};
 use crate::metrics::{Metrics, Outcome};
 use crate::pipeline::{self, Engine, EngineError, Request, Scratch};
@@ -126,9 +132,14 @@ pub struct AppState {
     pub metrics: Metrics,
     executor: Executor,
     in_flight: AtomicUsize,
+    auth: Auth,
+    /// Requests refused with 401 or 403.
+    auth_failures: AtomicU64,
 }
 
 impl AppState {
+    /// State with no authentication ([`Auth::Open`]); see
+    /// [`with_auth`](Self::with_auth).
     #[must_use]
     pub fn new(engine: Arc<Engine>, executor: Executor) -> Self {
         Self {
@@ -136,7 +147,15 @@ impl AppState {
             metrics: Metrics::default(),
             executor,
             in_flight: AtomicUsize::new(0),
+            auth: Auth::Open,
+            auth_failures: AtomicU64::new(0),
         }
+    }
+
+    /// This state with `auth` guarding the routes.
+    #[must_use]
+    pub fn with_auth(self, auth: Auth) -> Self {
+        Self { auth, ..self }
     }
 
     #[must_use]
@@ -162,14 +181,70 @@ impl Drop for InFlight<'_> {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let reads = Router::new()
         .route("/recommend", get(recommend_get).post(recommend_post))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authorize_read,
+        ));
+    let writes = Router::new()
         .route("/items", post(insert_items))
         .route("/items/{id}", delete(delete_item))
         .route("/snapshot", post(save_snapshot))
-        .route("/health", get(health))
-        .route("/metrics", get(metrics))
-        .with_state(state)
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authorize_write,
+        ));
+    reads.merge(writes).with_state(state)
+}
+
+async fn authorize_read(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    authorize(&state, false, req, next).await
+}
+
+async fn authorize_write(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    authorize(&state, true, req, next).await
+}
+
+/// Runs the route if `state.auth` lets this request through. Refusals carry
+/// no detail: the same body whether the header was missing, malformed or
+/// held the wrong token.
+async fn authorize(
+    state: &AppState,
+    write: bool,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .map(axum::http::HeaderValue::as_bytes);
+    match state.auth.check(write, header) {
+        Verdict::Allow => next.run(req).await,
+        Verdict::Unauthorized => {
+            state.auth_failures.fetch_add(1, Ordering::Relaxed);
+            let mut resp = error_response(StatusCode::UNAUTHORIZED, "unauthorized");
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                header::HeaderValue::from_static("Bearer"),
+            );
+            resp
+        }
+        Verdict::Forbidden => {
+            state.auth_failures.fetch_add(1, Ordering::Relaxed);
+            error_response(StatusCode::FORBIDDEN, "forbidden")
+        }
+    }
 }
 
 fn json_response(status: StatusCode, body: Vec<u8>) -> Response {
@@ -486,12 +561,20 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
         );
     }
-    let mut extra = vec![(
-        "rankd_wal_replayed_total",
-        "counter",
-        "Changes applied from the write-ahead log at start-up.",
-        load(&stats.replayed),
-    )];
+    let mut extra = vec![
+        (
+            "rankd_auth_failures_total",
+            "counter",
+            "Requests refused with 401 or 403.",
+            state.auth_failures.load(Ordering::Relaxed),
+        ),
+        (
+            "rankd_wal_replayed_total",
+            "counter",
+            "Changes applied from the write-ahead log at start-up.",
+            load(&stats.replayed),
+        ),
+    ];
     if let Some(wal) = state.engine.wal() {
         let w = &wal.stats;
         extra.extend([

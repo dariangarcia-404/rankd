@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use rankd::auth::{Auth, Token};
 use rankd::catalog::MergeConfig;
 use rankd::server::{AppState, ComputePool, Executor};
 use rankd::wal::FsyncPolicy;
@@ -245,6 +246,56 @@ struct ServeArgs {
     snapshot_interval_s: u64,
     #[command(flatten)]
     wal: WalArgs,
+    /// File holding the bearer token for the write routes (or set
+    /// `RANKD_AUTH_TOKEN_FILE`, or the token itself in `RANKD_AUTH_TOKEN`).
+    /// Without a token the write routes answer 403.
+    #[arg(long)]
+    auth_token_file: Option<PathBuf>,
+    /// Require the token on the read routes too.
+    #[arg(long)]
+    auth_reads: bool,
+    /// Serve the write routes without authentication (for local testing).
+    #[arg(long, conflicts_with_all = ["auth_token_file", "auth_reads"])]
+    insecure_open_writes: bool,
+}
+
+/// The route policy from the flags and environment. The token never comes
+/// from a command-line value, which other local users can read with `ps`.
+fn auth_from(args: &ServeArgs) -> Result<Auth> {
+    let env_token = std::env::var("RANKD_AUTH_TOKEN").ok();
+    let file = args
+        .auth_token_file
+        .clone()
+        .or_else(|| std::env::var_os("RANKD_AUTH_TOKEN_FILE").map(PathBuf::from));
+    let token = match (env_token, file) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("set the auth token through RANKD_AUTH_TOKEN or a token file, not both")
+        }
+        (Some(t), None) => Some(Token::new(&t).context("RANKD_AUTH_TOKEN")?),
+        (None, Some(path)) => Some(Token::from_file(&path)?),
+        (None, None) => None,
+    };
+    Ok(match token {
+        _ if args.insecure_open_writes => {
+            anyhow::ensure!(
+                token.is_none(),
+                "--insecure-open-writes conflicts with a configured auth token"
+            );
+            tracing::warn!("write routes are open to anyone who can reach the port");
+            Auth::Open
+        }
+        Some(token) => Auth::Token {
+            token,
+            reads: args.auth_reads,
+        },
+        None => {
+            anyhow::ensure!(!args.auth_reads, "--auth-reads needs a token");
+            tracing::warn!(
+                "no auth token configured: POST /items, DELETE /items and POST /snapshot answer 403"
+            );
+            Auth::ReadOnly
+        }
+    })
 }
 
 fn save_snapshot(engine: &Engine, only_if_changed: bool, reason: &str) {
@@ -268,6 +319,7 @@ fn cores() -> usize {
 }
 
 fn serve(args: &ServeArgs) -> Result<()> {
+    let auth = auth_from(args)?;
     let wal = args.wal.config(args.engine.snapshot.as_deref())?;
     let engine = Arc::new(args.engine.load_with_wal(wal)?);
     let snapshots = args.engine.snapshot.is_some();
@@ -300,7 +352,7 @@ fn serve(args: &ServeArgs) -> Result<()> {
             Executor::Pool(ComputePool::new(Arc::clone(&engine), threads, args.queue))
         }
     };
-    let state = Arc::new(AppState::new(Arc::clone(&engine), executor));
+    let state = Arc::new(AppState::new(Arc::clone(&engine), executor).with_auth(auth));
     let io_threads = if args.io_threads == 0 {
         cores()
     } else {
