@@ -9,7 +9,8 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rankd::catalog::MergeConfig;
 use rankd::server::{AppState, ComputePool, Executor};
-use rankd::{Engine, EngineConfig, Request, Scratch};
+use rankd::wal::FsyncPolicy;
+use rankd::{Engine, EngineConfig, Request, Scratch, WalConfig};
 use rankd_hnsw::{HnswParams, Metric, Quantization, dot};
 
 #[derive(Parser)]
@@ -95,8 +96,65 @@ struct EngineArgs {
     merge_threads: usize,
 }
 
+#[derive(Args, Clone)]
+struct WalArgs {
+    /// Write-ahead log of inserts and deletes (`serve` with `--snapshot`
+    /// only). Default: the snapshot path with `.wal` appended.
+    #[arg(long)]
+    wal: Option<PathBuf>,
+    /// Run without a write-ahead log: changes since the last snapshot are
+    /// lost if the process dies.
+    #[arg(long, conflicts_with = "wal")]
+    no_wal: bool,
+    /// When log records reach stable storage: before each write is
+    /// acknowledged, every `--wal-fsync-interval-ms`, or when the OS decides.
+    #[arg(long, value_enum, default_value = "always")]
+    wal_fsync: FsyncKind,
+    #[arg(long, default_value_t = 10)]
+    wal_fsync_interval_ms: u64,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FsyncKind {
+    Always,
+    Interval,
+    None,
+}
+
+impl WalArgs {
+    fn config(&self, snapshot: Option<&Path>) -> Result<Option<WalConfig>> {
+        if self.no_wal {
+            return Ok(None);
+        }
+        let Some(snapshot) = snapshot else {
+            anyhow::ensure!(
+                self.wal.is_none(),
+                "--wal needs --snapshot (the log is cut back after each snapshot)"
+            );
+            return Ok(None);
+        };
+        let path = self.wal.clone().unwrap_or_else(|| {
+            let mut p = snapshot.as_os_str().to_owned();
+            p.push(".wal");
+            PathBuf::from(p)
+        });
+        let fsync = match self.wal_fsync {
+            FsyncKind::Always => FsyncPolicy::Always,
+            FsyncKind::Interval => FsyncPolicy::Interval(std::time::Duration::from_millis(
+                self.wal_fsync_interval_ms.max(1),
+            )),
+            FsyncKind::None => FsyncPolicy::Never,
+        };
+        Ok(Some(WalConfig { path, fsync }))
+    }
+}
+
 impl EngineArgs {
     fn load(&self) -> Result<Engine> {
+        self.load_with_wal(None)
+    }
+
+    fn load_with_wal(&self, wal: Option<WalConfig>) -> Result<Engine> {
         let config = EngineConfig {
             hnsw: HnswParams {
                 m: self.m,
@@ -120,6 +178,7 @@ impl EngineArgs {
                 max_delta: self.max_unmerged,
                 threads: self.merge_threads,
             },
+            wal,
         };
         let start = Instant::now();
         let engine = Engine::load(&self.artifacts, config)
@@ -136,6 +195,15 @@ impl EngineArgs {
             ranker_mb = engine.ranker().parameter_bytes() as f64 / 1e6,
             "engine ready"
         );
+        if let Some(r) = engine.wal_replay() {
+            tracing::info!(
+                records = r.records,
+                applied = r.applied,
+                torn_bytes = r.torn_bytes,
+                merges = r.merges,
+                "write-ahead log replayed"
+            );
+        }
         Ok(engine)
     }
 }
@@ -175,6 +243,8 @@ struct ServeArgs {
     /// at start-up, shutdown and on `POST /snapshot`).
     #[arg(long, default_value_t = 60)]
     snapshot_interval_s: u64,
+    #[command(flatten)]
+    wal: WalArgs,
 }
 
 fn save_snapshot(engine: &Engine, only_if_changed: bool, reason: &str) {
@@ -198,7 +268,8 @@ fn cores() -> usize {
 }
 
 fn serve(args: &ServeArgs) -> Result<()> {
-    let engine = Arc::new(args.engine.load()?);
+    let wal = args.wal.config(args.engine.snapshot.as_deref())?;
+    let engine = Arc::new(args.engine.load_with_wal(wal)?);
     let snapshots = args.engine.snapshot.is_some();
     // Periodic snapshots on a plain thread, stopped through the channel.
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();

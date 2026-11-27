@@ -23,6 +23,7 @@ use crate::features::FeatureStore;
 use crate::mmr::{mmr, top_k_indices};
 use crate::model::{RankError, Ranker, RankerBatch, RankerScratch, UserTower};
 use crate::snapshot::{self, Crc32, SavedSnapshot, SnapshotError};
+use crate::wal::{FsyncPolicy, Wal, WalError};
 
 /// Limits on request parameters; requests outside them are rejected rather
 /// than allowed to consume unbounded CPU.
@@ -46,6 +47,29 @@ pub struct EngineConfig {
     /// artifacts; [`Engine::save_snapshot`] writes it. Takes precedence over
     /// `index_cache`.
     pub snapshot: Option<PathBuf>,
+    /// Write-ahead log of inserts and deletes, replayed on top of the
+    /// snapshot at load and cut back after every snapshot.
+    pub wal: Option<WalConfig>,
+}
+
+/// Where the write-ahead log lives and when it is flushed.
+#[derive(Debug, Clone)]
+pub struct WalConfig {
+    pub path: PathBuf,
+    pub fsync: FsyncPolicy,
+}
+
+/// What replaying the write-ahead log at load did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplayReport {
+    /// Records in the log.
+    pub records: usize,
+    /// Records applied (the rest were already in the snapshot).
+    pub applied: usize,
+    /// Bytes of a torn final record that were dropped.
+    pub torn_bytes: usize,
+    /// Merges run during replay to bound the delta.
+    pub merges: usize,
 }
 
 impl Default for EngineConfig {
@@ -59,6 +83,7 @@ impl Default for EngineConfig {
             index_cache: None,
             merge: MergeConfig::default(),
             snapshot: None,
+            wal: None,
         }
     }
 }
@@ -78,6 +103,8 @@ pub enum EngineError {
     },
     #[error("no snapshot path is configured")]
     NoSnapshotPath,
+    #[error("write-ahead log {path}: {message}")]
+    Wal { path: PathBuf, message: String },
     #[error("unknown user {0}")]
     UnknownUser(u32),
     #[error("invalid request: {0}")]
@@ -221,6 +248,51 @@ pub struct Engine {
     manifest_crc: u32,
     /// Serialises snapshot writes; holds the catalog generation last saved.
     saved_generation: Mutex<Option<u64>>,
+    replay: Option<ReplayReport>,
+}
+
+/// Opens the log, applies the records `catalog` lacks (merging whenever the
+/// delta fills up), and attaches the log for later changes.
+fn replay_wal(
+    catalog: &Arc<LiveCatalog>,
+    config: &WalConfig,
+    manifest_crc: u32,
+    dim: usize,
+) -> Result<ReplayReport, EngineError> {
+    let err = |message: String| EngineError::Wal {
+        path: config.path.clone(),
+        message,
+    };
+    let opened = Wal::open(&config.path, manifest_crc, dim, config.fsync)
+        .map_err(|e: WalError| err(e.to_string()))?;
+    let mut report = ReplayReport {
+        records: opened.records.len(),
+        torn_bytes: opened.torn_bytes,
+        ..ReplayReport::default()
+    };
+    if let Some(&(first, _)) = opened.records.first() {
+        let have = catalog.load().seq();
+        if first > have + 1 {
+            return Err(err(format!(
+                "the log starts at change {first} but the catalog holds changes up to {have}; \
+                 changes {} to {} are missing (was the snapshot replaced or deleted?)",
+                have + 1,
+                first - 1
+            )));
+        }
+    }
+    for (seq, op) in &opened.records {
+        if catalog.replay(*seq, op).map_err(err)? {
+            report.applied += 1;
+        }
+        if catalog.needs_merge() {
+            catalog.merge_now()?;
+            report.merges += 1;
+        }
+    }
+    catalog.attach_wal(opened.wal);
+    catalog.merge_if_due();
+    Ok(report)
 }
 
 fn nanos(d: Duration) -> u64 {
@@ -248,69 +320,63 @@ impl Engine {
         let features = FeatureStore::load(dir, &manifest)?;
         let (n, dim) = (manifest.n_items, manifest.item_embeddings.dim);
 
-        if let Some(path) = config.snapshot.as_ref().filter(|p| p.exists()) {
-            let snap_err = |source: SnapshotError| EngineError::Snapshot {
-                path: path.clone(),
-                source,
-            };
-            let catalog =
-                snapshot::load(path, manifest_crc, manifest.n_categories).map_err(snap_err)?;
-            if catalog.trained() != n || catalog.index().dim() != dim {
-                return Err(snap_err(SnapshotError::Corrupt(format!(
-                    "{} trained items of dimension {}, artifacts have {n} x {dim}",
-                    catalog.trained(),
-                    catalog.index().dim()
-                ))));
-            }
-            let catalog = catalog.with_quantization(config.hnsw.quantization)?;
-            let catalog = Arc::new(LiveCatalog::with_catalog(
-                catalog,
-                config.hnsw.clone(),
-                config.merge.clone(),
-                manifest.n_categories,
-            ));
-            return Ok(Self {
-                manifest,
-                user_tower,
-                ranker,
-                features,
-                catalog,
-                config,
-                index_build_time: None,
-                manifest_crc,
-                saved_generation: Mutex::new(Some(0)),
-            });
-        }
-
-        // A cached graph is reused whatever its quantisation; the codes are
-        // re-derived if the configured one differs (the graph does not
-        // depend on it).
-        let cached = match &config.index_cache {
-            Some(path) if path.exists() => {
-                Some(load_index(path, n, dim)?.with_quantization(config.hnsw.quantization)?)
-            }
-            _ => None,
-        };
-        let (index, index_build_time) = match cached {
-            Some(index) => (index, None),
-            None => {
-                let mut f = TensorFile::load(dir, &manifest.item_embeddings.file)?;
-                let emb = f.take_f32("item_embeddings", &[n, dim])?;
-                let start = Instant::now();
-                let index = Hnsw::build(emb, dim, &config.hnsw)?;
-                let elapsed = start.elapsed();
-                if let Some(path) = &config.index_cache {
-                    save_index(&index, path)?;
+        let (catalog, index_build_time, saved) =
+            if let Some(path) = config.snapshot.as_ref().filter(|p| p.exists()) {
+                let snap_err = |source: SnapshotError| EngineError::Snapshot {
+                    path: path.clone(),
+                    source,
+                };
+                let catalog =
+                    snapshot::load(path, manifest_crc, manifest.n_categories).map_err(snap_err)?;
+                if catalog.trained() != n || catalog.index().dim() != dim {
+                    return Err(snap_err(SnapshotError::Corrupt(format!(
+                        "{} trained items of dimension {}, artifacts have {n} x {dim}",
+                        catalog.trained(),
+                        catalog.index().dim()
+                    ))));
                 }
-                (index, Some(elapsed))
-            }
-        };
-        let catalog = Arc::new(LiveCatalog::new(
-            index,
+                let catalog = catalog.with_quantization(config.hnsw.quantization)?;
+                (catalog, None, Some(0))
+            } else {
+                // A cached graph is reused whatever its quantisation; the
+                // codes are re-derived if the configured one differs (the
+                // graph does not depend on it).
+                let cached = match &config.index_cache {
+                    Some(path) if path.exists() => Some(
+                        load_index(path, n, dim)?.with_quantization(config.hnsw.quantization)?,
+                    ),
+                    _ => None,
+                };
+                let (index, index_build_time) = match cached {
+                    Some(index) => (index, None),
+                    None => {
+                        let mut f = TensorFile::load(dir, &manifest.item_embeddings.file)?;
+                        let emb = f.take_f32("item_embeddings", &[n, dim])?;
+                        let start = Instant::now();
+                        let index = Hnsw::build(emb, dim, &config.hnsw)?;
+                        let elapsed = start.elapsed();
+                        if let Some(path) = &config.index_cache {
+                            save_index(&index, path)?;
+                        }
+                        (index, Some(elapsed))
+                    }
+                };
+                // Nothing saved yet: the first save writes even if
+                // unchanged, so the next start skips the build.
+                (Catalog::new(index), index_build_time, None)
+            };
+        let catalog = Arc::new(LiveCatalog::with_catalog(
+            catalog,
             config.hnsw.clone(),
             config.merge.clone(),
             manifest.n_categories,
         ));
+        let replay = match &config.wal {
+            Some(w) => Some(replay_wal(&catalog, w, manifest_crc, dim)?),
+            None => None,
+        };
+        // Replayed changes are not in the snapshot yet.
+        let saved = saved.filter(|_| replay.is_none_or(|r| r.applied == 0));
         Ok(Self {
             manifest,
             user_tower,
@@ -320,9 +386,8 @@ impl Engine {
             config,
             index_build_time,
             manifest_crc,
-            // Nothing saved yet: the first save writes even if unchanged,
-            // so the next start skips the build.
-            saved_generation: Mutex::new(None),
+            saved_generation: Mutex::new(saved),
+            replay,
         })
     }
 
@@ -355,7 +420,27 @@ impl Engine {
             }
         })?;
         *saved = Some(generation);
+        // The snapshot is durable: the log need only keep what came after.
+        if let Some(wal) = self.catalog.wal() {
+            wal.truncate_through(catalog.seq())
+                .map_err(|e| EngineError::Wal {
+                    path: wal.path().to_owned(),
+                    message: e.to_string(),
+                })?;
+        }
         Ok(Some(info))
+    }
+
+    /// What replaying the write-ahead log at load did, if one is configured.
+    #[must_use]
+    pub fn wal_replay(&self) -> Option<ReplayReport> {
+        self.replay
+    }
+
+    /// The write-ahead log, if one is configured.
+    #[must_use]
+    pub fn wal(&self) -> Option<&Arc<Wal>> {
+        self.catalog.wal()
     }
 
     #[must_use]

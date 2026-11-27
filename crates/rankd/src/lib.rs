@@ -18,8 +18,10 @@ pub mod parity;
 pub mod pipeline;
 pub mod server;
 pub mod snapshot;
+pub mod wal;
 
 pub use catalog::{InsertError, NewItem};
 pub use pipeline::{
-    Engine, EngineConfig, EngineError, Recommendation, Request, Response, Scratch, StageTimings,
+    Engine, EngineConfig, EngineError, Recommendation, ReplayReport, Request, Response, Scratch,
+    StageTimings, WalConfig,
 };

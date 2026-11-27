@@ -12,6 +12,7 @@
 //! ```text
 //! "RKDSNAP\0"  u32 version  u32 manifest CRC-32
 //! u64 trained items
+//! u64 sequence number of the last change contained                (v3)
 //! index        (rankd-hnsw format, self-delimiting, validated on load)
 //! u64 id of the first delta row                                  (v2)
 //! u64 delta rows, then rows * dim f32
@@ -43,7 +44,7 @@ use crate::catalog::{Catalog, InsertedFeatures};
 
 const MAGIC: &[u8; 8] = b"RKDSNAP\0";
 const END_MAGIC: &[u8; 8] = b"RKDSEND\0";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const TRAILER_LEN: usize = 8 + 4 + 8;
 
 #[derive(Debug, thiserror::Error)]
@@ -202,6 +203,7 @@ pub fn write_to<W: Write>(catalog: &Catalog, manifest_crc: u32, w: W) -> io::Res
     w.write_all(&VERSION.to_le_bytes())?;
     w.write_all(&manifest_crc.to_le_bytes())?;
     put_u64(&mut w, catalog.trained)?;
+    w.write_all(&catalog.seq.to_le_bytes())?;
     catalog.index.base().write_to(&mut w)?;
     put_u64(&mut w, catalog.index.delta_first() as usize)?;
     put_u64(&mut w, catalog.index.delta_len())?;
@@ -273,7 +275,7 @@ pub fn write_atomically(
 
 /// Flushes the directory entry of `path` (needed for a rename to survive a
 /// power loss on POSIX file systems).
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         let dir = match path.parent() {
@@ -365,6 +367,7 @@ pub fn decode(
         });
     }
     let trained = read_len(r)?;
+    let seq = if version >= 3 { read_len(r)? as u64 } else { 0 };
     let index = Hnsw::read_from(r).map_err(|e| SnapshotError::Corrupt(e.to_string()))?;
     let dim = index.dim();
     let delta_first = if version >= 2 {
@@ -418,6 +421,7 @@ pub fn decode(
         index,
         trained,
         inserted: features,
+        seq,
     })
 }
 

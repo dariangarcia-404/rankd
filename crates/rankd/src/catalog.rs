@@ -21,18 +21,23 @@
 //! insert-triggered merge), the merge removes them from the graph and
 //! re-links their neighbourhoods ([`rankd_hnsw::Hnsw::compact`]). Item ids
 //! are never reused.
+//!
+//! With a write-ahead log attached ([`LiveCatalog::attach_wal`]), every
+//! insert batch and delete is numbered (the catalog's `seq`) and appended to
+//! the log under the writer lock before it is published, so the log's order
+//! is the order the changes were applied in; see [`crate::wal`].
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use arc_swap::{ArcSwap, Guard};
-pub use rankd_hnsw::DeleteError;
 use rankd_hnsw::{BuildError, Chunked, Hnsw, HnswParams, Quantization, Segments, normalize};
 use serde::{Deserialize, Serialize};
 
 use crate::features::FeatureStore;
+use crate::wal::{self, Wal, WalOp};
 
 /// Items per chunk of the inserted-feature columns.
 const FEATURE_CHUNK: usize = 1024;
@@ -63,6 +68,30 @@ pub enum InsertError {
     BadBatch(String),
     #[error("{delta} items are waiting to be merged into the index (limit {limit}); retry later")]
     Backpressure { delta: usize, limit: usize },
+    /// The write-ahead log could not record or flush the change.
+    #[error("write-ahead log: {0}")]
+    Durability(String),
+}
+
+/// Why a delete was refused.
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum DeleteError {
+    #[error("no item with id {0}")]
+    Unknown(u32),
+    #[error("item {0} was already deleted")]
+    AlreadyDeleted(u32),
+    /// The write-ahead log could not record or flush the change.
+    #[error("write-ahead log: {0}")]
+    Durability(String),
+}
+
+impl From<rankd_hnsw::DeleteError> for DeleteError {
+    fn from(e: rankd_hnsw::DeleteError) -> Self {
+        match e {
+            rankd_hnsw::DeleteError::Unknown(id) => Self::Unknown(id),
+            rankd_hnsw::DeleteError::AlreadyDeleted(id) => Self::AlreadyDeleted(id),
+        }
+    }
 }
 
 /// What [`LiveCatalog::merge_now`] did.
@@ -103,6 +132,9 @@ pub struct Catalog {
     /// Items that came with the artifacts; inserted items follow.
     pub(crate) trained: usize,
     pub(crate) inserted: InsertedFeatures,
+    /// Sequence number of the last insert or delete applied (0: none since
+    /// the artifacts); see [`crate::wal`].
+    pub(crate) seq: u64,
 }
 
 /// Item features as the ranker needs them.
@@ -121,6 +153,7 @@ impl Catalog {
             trained: index.len(),
             index: Segments::new(Arc::new(index)),
             inserted: InsertedFeatures::new(),
+            seq: 0,
         }
     }
 
@@ -174,6 +207,34 @@ impl Catalog {
     #[must_use]
     pub fn trained(&self) -> usize {
         self.trained
+    }
+
+    /// Sequence number of the last insert or delete this version contains.
+    #[must_use]
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// This catalog with `rows` (normalised, row-major) and their features
+    /// appended, ids from `next_id()`, as change number `seq`.
+    fn with_inserted(
+        &self,
+        rows: &[f32],
+        category: &[u32],
+        log_popularity: &[f32],
+        age: &[f32],
+        seq: u64,
+    ) -> Result<Self, BuildError> {
+        Ok(Self {
+            index: self.index.appended(rows)?,
+            trained: self.trained,
+            inserted: InsertedFeatures {
+                category: self.inserted.category.appended(category),
+                log_popularity: self.inserted.log_popularity.appended(log_popularity),
+                age: self.inserted.age.appended(age),
+            },
+            seq,
+        })
     }
 
     /// Items inserted at runtime so far (including deleted ones).
@@ -249,6 +310,8 @@ pub struct CatalogStats {
     pub deleted: AtomicU64,
     /// Deleted items removed from the graph by merges.
     pub compacted: AtomicU64,
+    /// Changes applied from the write-ahead log at start-up.
+    pub replayed: AtomicU64,
 }
 
 /// The published catalog and its writers.
@@ -268,6 +331,7 @@ pub struct LiveCatalog {
     params: HnswParams,
     merge: MergeConfig,
     n_categories: usize,
+    wal: OnceLock<Arc<Wal>>,
     pub stats: CatalogStats,
 }
 
@@ -305,8 +369,103 @@ impl LiveCatalog {
             params,
             merge,
             n_categories,
+            wal: OnceLock::new(),
             stats: CatalogStats::default(),
         }
+    }
+
+    /// The write-ahead log, if one is attached.
+    #[must_use]
+    pub fn wal(&self) -> Option<&Arc<Wal>> {
+        self.wal.get()
+    }
+
+    /// Logs every later insert and delete to `wal`. Replay its records
+    /// first ([`replay`](Self::replay)): the log must continue from the
+    /// catalog's current sequence number.
+    ///
+    /// # Panics
+    /// Panics if a log is already attached.
+    pub fn attach_wal(&self, wal: Arc<Wal>) {
+        let _w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        wal.set_last_seq(self.current.load().seq);
+        assert!(
+            self.wal.set(wal).is_ok(),
+            "a write-ahead log is already attached"
+        );
+    }
+
+    /// Applies change `seq` read back from a write-ahead log. Records the
+    /// catalog already contains (`seq` at most its own) are skipped and
+    /// `Ok(false)` returned. Backpressure does not apply; merge when
+    /// [`needs_merge`](Self::needs_merge) says so. Errors mean the log does
+    /// not fit this catalog.
+    pub fn replay(&self, seq: u64, op: &WalOp) -> Result<bool, String> {
+        let _w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = self.current.load_full();
+        if seq <= cur.seq {
+            return Ok(false);
+        }
+        if seq != cur.seq + 1 {
+            return Err(format!(
+                "the catalog holds changes up to {}, the log continues at {seq}",
+                cur.seq
+            ));
+        }
+        let next = match op {
+            WalOp::Insert {
+                first_id,
+                rows,
+                category,
+                log_popularity,
+                age,
+            } => {
+                if *first_id != cur.next_id() {
+                    return Err(format!(
+                        "change {seq} inserts ids from {first_id}, the catalog's next id is {}",
+                        cur.next_id()
+                    ));
+                }
+                if let Some(c) = category.iter().find(|&&c| c as usize >= self.n_categories) {
+                    return Err(format!("change {seq}: category {c} out of range"));
+                }
+                if !rows
+                    .iter()
+                    .chain(log_popularity)
+                    .chain(age)
+                    .all(|x| x.is_finite())
+                {
+                    return Err(format!("change {seq}: non-finite value"));
+                }
+                cur.with_inserted(rows, category, log_popularity, age, seq)
+                    .map_err(|e| format!("change {seq}: {e}"))?
+            }
+            WalOp::Delete { id } => Catalog {
+                index: cur
+                    .index
+                    .delete(*id)
+                    .map_err(|e| format!("change {seq}: {e}"))?,
+                trained: cur.trained,
+                inserted: cur.inserted.clone(),
+                seq,
+            },
+        };
+        self.publish(next);
+        self.stats.replayed.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Whether the delta is full enough that a merge should run before more
+    /// changes are replayed.
+    #[must_use]
+    pub fn needs_merge(&self) -> bool {
+        let index = &self.load().index;
+        index.delta_len() >= self.merge.max_delta || index.pending_deletes() >= self.merge.max_delta
+    }
+
+    /// Starts a background merge if one is due (after replay).
+    pub fn merge_if_due(self: &Arc<Self>) {
+        self.maybe_merge_in_background();
     }
 
     /// The current snapshot. Lock-free; hold it for the whole request.
@@ -392,33 +551,34 @@ impl LiveCatalog {
                     limit: self.merge.max_delta,
                 });
             }
-            let index = cur
-                .index
-                .appended(&rows)
-                .map_err(|e| InsertError::BadBatch(e.to_string()))?;
             let column = |f: fn(&NewItem) -> f32| items.iter().map(f).collect::<Vec<f32>>();
-            let inserted = InsertedFeatures {
-                category: cur
-                    .inserted
-                    .category
-                    .appended(&items.iter().map(|i| i.category).collect::<Vec<_>>()),
-                log_popularity: cur
-                    .inserted
-                    .log_popularity
-                    .appended(&column(|i| i.log_popularity)),
-                age: cur.inserted.age.appended(&column(|i| i.age)),
-            };
+            let category: Vec<u32> = items.iter().map(|i| i.category).collect();
+            let (log_popularity, age) = (column(|i| i.log_popularity), column(|i| i.age));
+            let seq = cur.seq + 1;
+            let next = cur
+                .with_inserted(&rows, &category, &log_popularity, &age, seq)
+                .map_err(|e| InsertError::BadBatch(e.to_string()))?;
             let first = cur.next_id();
-            self.publish(Catalog {
-                index,
-                trained: cur.trained,
-                inserted,
-            });
-            first..first + items.len() as u32
+            if let Some(wal) = self.wal.get() {
+                let record =
+                    wal::encode_insert(seq, first, dim, &rows, &category, &log_popularity, &age);
+                wal.append(seq, &record)
+                    .map_err(|e| InsertError::Durability(e.to_string()))?;
+            }
+            self.publish(next);
+            (first..first + items.len() as u32, seq)
         };
+        let (ids, seq) = ids;
         self.stats
             .inserted
             .fetch_add(items.len() as u64, Ordering::Relaxed);
+        // Flushed outside the writer lock, so concurrent writers share one
+        // flush. The change is visible from here on even if the flush fails
+        // (and the log then refuses further writes).
+        if let Some(wal) = self.wal.get() {
+            wal.commit(seq)
+                .map_err(|e| InsertError::Durability(e.to_string()))?;
+        }
         self.maybe_merge_in_background();
         Ok(ids)
     }
@@ -427,17 +587,28 @@ impl LiveCatalog {
     /// on. It stays in the graph as a tombstone (still walked, never
     /// returned) until a merge removes it. May start a background merge.
     pub fn delete(self: &Arc<Self>, id: u32) -> Result<(), DeleteError> {
-        {
+        let seq = {
             let _w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             let cur = self.current.load_full();
             let index = cur.index.delete(id)?;
+            let seq = cur.seq + 1;
+            if let Some(wal) = self.wal.get() {
+                wal.append(seq, &wal::encode_delete(seq, id))
+                    .map_err(|e| DeleteError::Durability(e.to_string()))?;
+            }
             self.publish(Catalog {
                 index,
                 trained: cur.trained,
                 inserted: cur.inserted.clone(),
+                seq,
             });
-        }
+            seq
+        };
         self.stats.deleted.fetch_add(1, Ordering::Relaxed);
+        if let Some(wal) = self.wal.get() {
+            wal.commit(seq)
+                .map_err(|e| DeleteError::Durability(e.to_string()))?;
+        }
         self.maybe_merge_in_background();
         Ok(())
     }
@@ -507,6 +678,7 @@ impl LiveCatalog {
                 index: latest.index.rebase(merged),
                 trained: latest.trained,
                 inserted: latest.inserted.clone(),
+                seq: latest.seq,
             });
         }
         self.stats.merges.fetch_add(1, Ordering::Relaxed);

@@ -314,6 +314,10 @@ async fn insert_items(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
             resp
         }
+        Err(e @ InsertError::Durability(_)) => {
+            tracing::error!(error = %e, "insert not durable");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
         Err(e) => error_response(StatusCode::BAD_REQUEST, &e.to_string()),
     }
 }
@@ -336,6 +340,10 @@ async fn delete_item(State(state): State<Arc<AppState>>, Path(id): Path<u32>) ->
         }
         Err(e @ (DeleteError::Unknown(_) | DeleteError::AlreadyDeleted(_))) => {
             error_response(StatusCode::NOT_FOUND, &e.to_string())
+        }
+        Err(e @ DeleteError::Durability(_)) => {
+            tracing::error!(error = %e, "delete not durable");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
     }
 }
@@ -366,9 +374,12 @@ async fn save_snapshot(State(state): State<Arc<AppState>>) -> Response {
         }
         Ok(Err(e)) => {
             tracing::error!(error = %e, "snapshot failed");
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "snapshot failed")
         }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => {
+            tracing::error!(error = %e, "snapshot task failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "snapshot failed")
+        }
     }
 }
 
@@ -392,6 +403,11 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             "pending_deletes": items.index().pending_deletes(),
             "merging": e.catalog().merging(),
         },
+        "wal": e.wal().map(|w| json!({
+            "fsync": format!("{:?}", w.policy()),
+            "bytes": w.file_len(),
+            "last_seq": w.last_seq(),
+        })),
         "executor": match &state.executor {
             Executor::Inline => "inline",
             Executor::Pool(_) => "pool",
@@ -465,6 +481,60 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             load(&stats.merge_failures),
         ),
     ] {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+        );
+    }
+    let mut extra = vec![(
+        "rankd_wal_replayed_total",
+        "counter",
+        "Changes applied from the write-ahead log at start-up.",
+        load(&stats.replayed),
+    )];
+    if let Some(wal) = state.engine.wal() {
+        let w = &wal.stats;
+        extra.extend([
+            (
+                "rankd_wal_records_total",
+                "counter",
+                "Records appended to the write-ahead log.",
+                load(&w.records),
+            ),
+            (
+                "rankd_wal_bytes_total",
+                "counter",
+                "Bytes appended to the write-ahead log.",
+                load(&w.bytes),
+            ),
+            (
+                "rankd_wal_fsyncs_total",
+                "counter",
+                "Flushes of the write-ahead log to stable storage.",
+                load(&w.fsyncs),
+            ),
+            (
+                "rankd_wal_truncations_total",
+                "counter",
+                "Times the write-ahead log was cut back after a snapshot.",
+                load(&w.truncations),
+            ),
+            (
+                "rankd_wal_file_bytes",
+                "gauge",
+                "Current size of the write-ahead log.",
+                load(&w.file_bytes),
+            ),
+        ]);
+        let _ = writeln!(
+            out,
+            "# HELP rankd_wal_fsync_seconds_total Time spent flushing the write-ahead log.\n\
+             # TYPE rankd_wal_fsync_seconds_total counter\n\
+             rankd_wal_fsync_seconds_total {}",
+            load(&w.fsync_ns_total) as f64 / 1e9
+        );
+    }
+    for (name, kind, help, value) in extra {
         let _ = writeln!(
             out,
             "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"

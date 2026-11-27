@@ -1,0 +1,291 @@
+//! Kill -9 tests: the real `rankd serve` binary is started with a snapshot
+//! and a write-ahead log, sent inserts and deletes over HTTP, killed with
+//! SIGKILL (no shutdown snapshot), and started again. Every write it
+//! acknowledged must be there after the restart.
+
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TRAINED: u64 = 300;
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rankd-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Server {
+    child: Child,
+    addr: SocketAddr,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn start(dir: &Path, extra: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rankd"))
+            .args(["serve", "--artifacts"])
+            .arg(fixture())
+            .args(["--addr", "127.0.0.1:0", "--io-threads", "2", "--snapshot"])
+            .arg(dir.join("catalog.snap"))
+            .args(extra)
+            .env("NO_COLOR", "1")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("starting rankd");
+        let stderr = child.stderr.take().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let log = Arc::clone(&log);
+            // Keeps draining stderr for the server's lifetime.
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(rest) = line.split("listening addr=").nth(1) {
+                        let addr = rest.split_whitespace().next().unwrap().to_owned();
+                        let _ = tx.send(addr);
+                    }
+                    log.lock().unwrap().push(line);
+                }
+            });
+        }
+        let addr = rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("server did not start: {:?}", log.lock().unwrap()))
+            .parse()
+            .unwrap();
+        Self { child, addr, log }
+    }
+
+    /// SIGKILL: no shutdown handler, no final snapshot.
+    fn kill9(mut self) -> Vec<String> {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+
+    fn log_contains(&self, needle: &str) -> bool {
+        self.log.lock().unwrap().iter().any(|l| l.contains(needle))
+    }
+}
+
+/// One HTTP/1.1 request on a fresh connection; returns status and body.
+fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> std::io::Result<(u16, String)> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp)?;
+    let status = resp
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| std::io::Error::other(format!("bad response {resp:?}")))?;
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+    Ok((status, body))
+}
+
+fn insert_body(n: usize, seed: u64) -> String {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let items: Vec<String> = (0..n)
+        .map(|i| {
+            let e: Vec<String> = (0..64)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    format!("{:.4}", (s % 1000) as f32 / 500.0 - 1.0)
+                })
+                .collect();
+            format!(r#"{{"embedding":[{}],"category":{}}}"#, e.join(","), i % 4)
+        })
+        .collect();
+    format!(r#"{{"items":[{}]}}"#, items.join(","))
+}
+
+/// Ids from an acknowledged `POST /items` response.
+fn ids(body: &str) -> Vec<u64> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    v["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap())
+        .collect()
+}
+
+fn health(addr: SocketAddr) -> serde_json::Value {
+    let (status, body) = http(addr, "GET", "/health", "").unwrap();
+    assert_eq!(status, 200);
+    serde_json::from_str(&body).unwrap()
+}
+
+/// Acknowledged inserts and deletes, checked against a restarted server.
+#[derive(Default)]
+struct Acked {
+    inserted: Vec<u64>,
+    deleted: Vec<u64>,
+    /// Deletes sent but not acknowledged (the server may have applied them
+    /// before it died).
+    attempted: Vec<u64>,
+}
+
+impl Acked {
+    /// Every acknowledged insert is present (deleting it succeeds, unless it
+    /// was deleted) and every acknowledged delete is in effect. Consumes the
+    /// check: it deletes items.
+    fn verify(&self, addr: SocketAddr) {
+        let h = health(addr);
+        let inserted = h["inserted_items"].as_u64().unwrap();
+        let max = self.inserted.iter().max().map_or(0, |&m| m + 1 - TRAINED);
+        assert!(
+            inserted >= max,
+            "acknowledged ids up to {} but the restarted server has {inserted} inserted items",
+            max + TRAINED - 1
+        );
+        for &id in &self.deleted {
+            let (status, body) = http(addr, "DELETE", &format!("/items/{id}"), "").unwrap();
+            assert_eq!(status, 404, "acknowledged delete of {id} lost");
+            assert!(body.contains("already deleted"), "{id}: {body}");
+        }
+        for &id in self
+            .inserted
+            .iter()
+            .filter(|id| !self.deleted.contains(id) && !self.attempted.contains(id))
+        {
+            let (status, body) = http(addr, "DELETE", &format!("/items/{id}"), "").unwrap();
+            assert_eq!(status, 200, "acknowledged insert of {id} lost: {body}");
+        }
+    }
+}
+
+#[test]
+fn kill9_loses_no_acknowledged_write() {
+    let dir = temp_dir("crash-seq");
+    let args = ["--snapshot-interval-s", "0", "--wal-fsync", "always"];
+    let server = Server::start(&dir, &args);
+    let mut acked = Acked::default();
+    for batch in 0..20 {
+        let (status, body) = http(server.addr, "POST", "/items", &insert_body(5, batch)).unwrap();
+        assert_eq!(status, 200, "{body}");
+        acked.inserted.extend(ids(&body));
+        if batch % 2 == 1 {
+            // Delete one inserted and one trained item.
+            for id in [acked.inserted[batch as usize * 3], batch * 7] {
+                let (status, _) = http(server.addr, "DELETE", &format!("/items/{id}"), "").unwrap();
+                assert_eq!(status, 200);
+                acked.deleted.push(id);
+            }
+        }
+    }
+    server.kill9();
+
+    let server = Server::start(&dir, &args);
+    let h = health(server.addr);
+    assert_eq!(h["inserted_items"], 100);
+    assert_eq!(h["deleted_items"], 20);
+    assert_eq!(h["items"], TRAINED + 100 - 20);
+    assert!(server.log_contains("applied=40"), "{:?}", server.log);
+    acked.verify(server.addr);
+    server.kill9();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Writers run concurrently with periodic snapshots (which cut the log
+/// back) and the server is killed mid-stream, three times in a row.
+#[test]
+fn kill9_during_concurrent_writes_and_snapshots() {
+    let dir = temp_dir("crash-conc");
+    let args = [
+        "--snapshot-interval-s",
+        "1",
+        "--wal-fsync",
+        "always",
+        "--merge-threshold",
+        "64",
+    ];
+    let acked = Arc::new(Mutex::new(Acked::default()));
+    for round in 0..3u64 {
+        let server = Server::start(&dir, &args);
+        let addr = server.addr;
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4u64)
+            .map(|w| {
+                let (acked, stop) = (Arc::clone(&acked), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut i = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        i += 1;
+                        // Below merge throughput, so inserts are not
+                        // refused for backpressure.
+                        std::thread::sleep(Duration::from_millis(2));
+                        let seed = round * 1_000_000 + w * 10_000 + i;
+                        // Errors once the server is gone are expected; only
+                        // acknowledged writes count.
+                        let Ok((200, body)) = http(addr, "POST", "/items", &insert_body(3, seed))
+                        else {
+                            continue;
+                        };
+                        let new = ids(&body);
+                        acked.lock().unwrap().inserted.extend(&new);
+                        if i.is_multiple_of(3) {
+                            let id = new[0];
+                            if let Ok((200, _)) = http(addr, "DELETE", &format!("/items/{id}"), "")
+                            {
+                                acked.lock().unwrap().deleted.push(id);
+                            } else {
+                                acked.lock().unwrap().attempted.push(id);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        // Long enough for a periodic snapshot (and a log truncation) to
+        // happen while writes continue.
+        let start = Instant::now();
+        while !server.log_contains("reason=\"periodic\"")
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300 + 137 * round));
+        let log = server.kill9();
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert!(
+            log.iter().any(|l| l.contains("reason=\"periodic\"")),
+            "no periodic snapshot during the run"
+        );
+        let n = acked.lock().unwrap().inserted.len();
+        eprintln!("round {round}: {n} acknowledged inserts so far");
+        assert!(n > 0, "no write was acknowledged");
+    }
+    let server = Server::start(&dir, &args);
+    acked.lock().unwrap().verify(server.addr);
+    server.kill9();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
