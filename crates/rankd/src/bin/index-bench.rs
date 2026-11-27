@@ -11,6 +11,10 @@
 //! `--drift N` inserts N items from outside the build distribution into each
 //! quantised graph and compares recall before and after the codebook is
 //! learned again.
+//! `--memory-modes sq8-resident,sq8-disk,sq8-codes,...` saves the index, a
+//! vector file and the queries to `--memory-dir`, then measures each mode
+//! in a fresh child process (resident set size from `ps`, recall, latency),
+//! so that one mode's allocations do not count against the next.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -89,6 +93,47 @@ struct Cli {
     /// dimensions where the trained embeddings vary least.
     #[arg(long, value_delimiter = ',', default_value = "0,0.25,0.5,1")]
     drift_mix: Vec<f32>,
+    /// Compare memory and speed of these storage modes, each in a child
+    /// process: `f32`, `<codec>-resident` (codes plus resident f32 for the
+    /// re-score), `<codec>-disk` (codes in memory, the whole beam re-scored
+    /// from a vector file), `<codec>-disk<r>` (only the best `r * k` by code
+    /// distance re-scored), `<codec>-codes` (code distances, no f32), for
+    /// codec `sq8` or `pq<bytes>`.
+    #[arg(long, value_delimiter = ',')]
+    memory_modes: Vec<String>,
+    /// Where `--memory-modes` keeps its files (index, vectors, queries).
+    #[arg(long, default_value = "bench-results/memory")]
+    memory_dir: PathBuf,
+    /// Internal: run one memory mode on the files in `--memory-dir`.
+    #[arg(long, hide = true)]
+    memory_child: Option<String>,
+    /// Trial seed: varies the graph build (level assignment), the PQ
+    /// k-means initialisation, the deleted ids and the drifted items, so
+    /// that repeated runs measure run-to-run spread. 0 keeps the fixed
+    /// choices of earlier versions.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+}
+
+/// One machine-readable result line, `TRIAL key=value ...`, for
+/// `scripts/trials.py` to aggregate over seeds.
+fn trial(fields: &[(&str, String)]) {
+    let parts: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    println!("TRIAL {}", parts.join(" "));
+}
+
+fn row_fields(r: &Row) -> [(&'static str, String); 4] {
+    [
+        ("recall", format!("{:.6}", r.recall)),
+        ("p50_us", format!("{:.2}", r.p50_us)),
+        ("p99_us", format!("{:.2}", r.p99_us)),
+        ("mean_us", format!("{:.2}", r.mean_us)),
+    ]
+}
+
+/// The build seed for trial `seed` (0: the library default).
+fn build_seed(seed: u64) -> u64 {
+    HnswParams::default().seed ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 fn parse_quantization(s: &str) -> Result<Quantization> {
@@ -190,6 +235,7 @@ fn build(data: &Data, cli: &Cli, m: usize, threads: usize) -> Result<(Hnsw, Dura
         keep_pruned: cli.keep_pruned,
         repair: cli.repair,
         min_in_degree: cli.min_in_degree,
+        seed: build_seed(cli.seed),
         ..HnswParams::default()
     };
     let start = Instant::now();
@@ -471,6 +517,7 @@ fn delete_bench(index: &Hnsw, data: &Data, cli: &Cli) -> Result<()> {
         keep_pruned: cli.keep_pruned,
         repair: cli.repair,
         min_in_degree: cli.min_in_degree,
+        seed: build_seed(cli.seed),
         ..HnswParams::default()
     };
     let k = cli.candidates;
@@ -485,7 +532,8 @@ fn delete_bench(index: &Hnsw, data: &Data, cli: &Cli) -> Result<()> {
     for &fraction in &cli.delete_fractions {
         // A fixed pseudo-random choice per id, so runs are comparable.
         let dead = |id: u32| {
-            let mut z = u64::from(id).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = (u64::from(id) ^ cli.seed.wrapping_mul(0xD1B5_4A32_D192_ED03))
+                .wrapping_add(0x9E37_79B9_7F4A_7C15);
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64 <= fraction
@@ -533,6 +581,18 @@ fn delete_bench(index: &Hnsw, data: &Data, cli: &Cli) -> Result<()> {
             ("compacted", seg_rows(&compacted), compact_s),
             ("fresh build", fresh_rows, fresh_s),
         ] {
+            for (kk, ef, r) in [(10, 64, &a), (k, k, &b)] {
+                let mut f = vec![
+                    ("section", "deletes".to_owned()),
+                    ("fraction", fraction.to_string()),
+                    ("index", label.replace(' ', "_")),
+                    ("k", kk.to_string()),
+                    ("ef", ef.to_string()),
+                ];
+                f.extend(row_fields(r));
+                f.push(("time_s", format!("{t:.3}")));
+                trial(&f);
+            }
             println!(
                 "| {:.0}% ({}) | {label} | {:.4} | {:.1} / {:.1} | {:.4} | {:.1} / {:.1} | {t:.2} |",
                 fraction * 100.0,
@@ -579,6 +639,7 @@ fn drift_bench(index: &Hnsw, data: &Data, cli: &Cli, quantizations: &[Quantizati
         keep_pruned: cli.keep_pruned,
         repair: cli.repair,
         min_in_degree: cli.min_in_degree,
+        seed: build_seed(cli.seed),
         ..HnswParams::default()
     };
     // Per-dimension spread of the trained items.
@@ -611,7 +672,8 @@ fn drift_bench(index: &Hnsw, data: &Data, cli: &Cli, quantizations: &[Quantizati
     );
     println!("|---:|---|---:|---|---:|---:|---:|---:|---:|");
     for &mix in &cli.drift_mix {
-        let mut rng = Rng(0xD81F7 ^ u64::from(mix.to_bits()));
+        let mut rng =
+            Rng(0xD81F7 ^ u64::from(mix.to_bits()) ^ cli.seed.wrapping_mul(0xA24B_AED4_963E_E407));
         let mut new = vec![0.0f32; count * dim];
         for v in new.chunks_exact_mut(dim) {
             let j = (rng.next_f32() * n as f32) as usize % n;
@@ -654,7 +716,9 @@ fn drift_bench(index: &Hnsw, data: &Data, cli: &Cli, quantizations: &[Quantizati
         let user_truth = ground_truth(&users, 10);
         let new_truth = ground_truth(&fresh, k.max(10));
         for &q in quantizations.iter().filter(|&&q| q != Quantization::None) {
-            let base = index.clone().with_quantization(q)?;
+            let base = index
+                .clone()
+                .with_quantization_seed(q, build_seed(cli.seed))?;
             let grown = base.extend(&new, &params)?;
             let drift = grown
                 .quantization_drift()
@@ -668,19 +732,36 @@ fn drift_bench(index: &Hnsw, data: &Data, cli: &Cli, quantizations: &[Quantizati
                 ("retrained", &retrained, Some(retrain_s)),
                 ("(f32 walk)", &f32_walk, None),
             ] {
+                let user = measure(idx, &users, &user_truth, 10, 64).recall;
+                let new32 = measure(idx, &fresh, &new_truth, 10, 32).recall;
+                let new64 = measure(idx, &fresh, &new_truth, 10, 64).recall;
+                let newk = measure(idx, &fresh, &new_truth, k, k).recall;
                 println!(
-                    "| {mix} | {q:?} | {} | {label} | {:.4} | {:.4} | {:.4} | {:.4} | {} |",
+                    "| {mix} | {q:?} | {} | {label} | {user:.4} | {new32:.4} | {new64:.4} | {newk:.4} | {} |",
                     if t.is_some() || label == "(f32 walk)" {
                         String::new()
                     } else {
                         format!("{:.2}", drift.ratio())
                     },
-                    measure(idx, &users, &user_truth, 10, 64).recall,
-                    measure(idx, &fresh, &new_truth, 10, 32).recall,
-                    measure(idx, &fresh, &new_truth, 10, 64).recall,
-                    measure(idx, &fresh, &new_truth, k, k).recall,
                     t.map_or(String::new(), |t| format!("{t:.2}")),
                 );
+                let mut f = vec![
+                    ("section", "drift".to_owned()),
+                    ("mix", mix.to_string()),
+                    ("codec", format!("{q:?}").replace(' ', "")),
+                    ("codebook", label.replace(['(', ')'], "").replace(' ', "_")),
+                    ("user_recall10_ef64", format!("{user:.6}")),
+                    ("new_recall10_ef32", format!("{new32:.6}")),
+                    ("new_recall10_ef64", format!("{new64:.6}")),
+                    ("new_recall_k_efk", format!("{newk:.6}")),
+                ];
+                if label == "build-time" {
+                    f.push(("drift_ratio", format!("{:.4}", drift.ratio())));
+                }
+                if let Some(t) = t {
+                    f.push(("retrain_s", format!("{t:.3}")));
+                }
+                trial(&f);
             }
         }
     }
@@ -689,6 +770,9 @@ fn drift_bench(index: &Hnsw, data: &Data, cli: &Cli, quantizations: &[Quantizati
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(mode) = &cli.memory_child {
+        return memory::child(&cli, mode);
+    }
     let data = match cli.synthetic {
         Some(n) => synthetic(n, cli.queries),
         None => load(&cli)?,
@@ -744,10 +828,15 @@ fn main() -> Result<()> {
 
     let kmax = cli.candidates.max(10);
     let truth = ground_truth(&data, kmax);
+    if !cli.memory_modes.is_empty() {
+        return memory::parent(&cli, &data, index, &truth);
+    }
 
     for &q in &quantizations {
         let start = Instant::now();
-        let index = index.clone().with_quantization(q)?;
+        let index = index
+            .clone()
+            .with_quantization_seed(q, build_seed(cli.seed))?;
         let encode = start.elapsed();
         let s = index.stats();
         let per_item = |bytes: usize| bytes as f64 / n as f64;
@@ -776,9 +865,22 @@ fn main() -> Result<()> {
             per_item(s.vector_bytes),
         );
 
+        let codec = format!("{q:?}").replace(' ', "");
+        let emit = |k: usize, ef: usize, r: &Row| {
+            let mut f = vec![
+                ("section", "quantization".to_owned()),
+                ("codec", codec.clone()),
+                ("k", k.to_string()),
+                ("ef", ef.to_string()),
+            ];
+            f.extend(row_fields(r));
+            trial(&f);
+        };
         let mut rows = Vec::new();
         for &ef in &cli.ef {
-            rows.push((ef.to_string(), measure(&index, &data, &truth, 10, ef)));
+            let r = measure(&index, &data, &truth, 10, ef);
+            emit(10, ef, &r);
+            rows.push((ef.to_string(), r));
         }
         if q == Quantization::None {
             rows.push(("exact (scan)".into(), brute_force_latency(&data, 10)));
@@ -789,7 +891,9 @@ fn main() -> Result<()> {
         let mut rows = Vec::new();
         for &ef in &cli.serving_ef {
             let ef = ef.max(k);
-            rows.push((ef.to_string(), measure(&index, &data, &truth, k, ef)));
+            let r = measure(&index, &data, &truth, k, ef);
+            emit(k, ef, &r);
+            rows.push((ef.to_string(), r));
         }
         if q == Quantization::None {
             rows.push(("exact (scan)".into(), brute_force_latency(&data, k)));
@@ -837,4 +941,364 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `--memory-modes`: each storage mode measured in its own process.
+mod memory {
+    use std::io::{BufReader, BufWriter, Read, Write};
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    use anyhow::{Context, Result, bail};
+    use rankd_hnsw::{
+        CodeIndex, CodeSearchScratch, Hnsw, Neighbor, Quantization, Rerank, VectorFile, recall_at_k,
+    };
+
+    use super::{Cli, Data, Row, parse_quantization, percentile};
+
+    fn codec_name(q: Quantization) -> String {
+        match q {
+            Quantization::None => "f32".into(),
+            Quantization::Sq8 => "sq8".into(),
+            Quantization::Pq { subspaces } => format!("pq{subspaces}"),
+        }
+    }
+
+    /// Resident set size of this process in bytes, from `ps`.
+    fn rss_bytes() -> Result<u64> {
+        let out = Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .context("running ps")?;
+        let kb: u64 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .context("parsing ps output")?;
+        Ok(kb * 1024)
+    }
+
+    pub fn parent(cli: &Cli, data: &Data, index: Hnsw, truth: &[Vec<Neighbor>]) -> Result<()> {
+        let dir = &cli.memory_dir;
+        std::fs::create_dir_all(dir)?;
+        let mut codecs: Vec<Quantization> = Vec::new();
+        for mode in &cli.memory_modes {
+            let codec = parse_quantization(mode.split('-').next().unwrap_or(""))?;
+            if codec != Quantization::None && !codecs.contains(&codec) {
+                codecs.push(codec);
+            }
+        }
+        let start = Instant::now();
+        index.write_vector_file(&dir.join("vectors.bin"))?;
+        let write = |idx: &Hnsw, name: &str| -> Result<()> {
+            let mut w = BufWriter::new(std::fs::File::create(dir.join(name))?);
+            idx.write_to(&mut w)?;
+            w.flush()?;
+            Ok(())
+        };
+        write(&index, "index-f32.bin")?;
+        for &q in &codecs {
+            let idx = index
+                .clone()
+                .with_quantization_seed(q, super::build_seed(cli.seed))?;
+            write(&idx, &format!("index-{}.bin", codec_name(q)))?;
+        }
+        // Queries and exact neighbours (ids and distances).
+        let mut w = BufWriter::new(std::fs::File::create(dir.join("queries.bin"))?);
+        let nq = truth.len();
+        let k = truth[0].len();
+        for x in [nq, data.dim, k] {
+            w.write_all(&(x as u64).to_le_bytes())?;
+        }
+        for x in &data.queries {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        for row in truth {
+            for n in row {
+                w.write_all(&n.id.to_le_bytes())?;
+                w.write_all(&n.distance.to_le_bytes())?;
+            }
+        }
+        w.flush()?;
+        drop(w);
+        println!(
+            "memory bench files written to {} in {:.1} s",
+            dir.display(),
+            start.elapsed().as_secs_f64()
+        );
+        let exe = std::env::current_exe()?;
+        let ef = cli
+            .ef
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let sef = cli
+            .serving_ef
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        for mode in &cli.memory_modes {
+            let status = Command::new(&exe)
+                .arg("--memory-child")
+                .arg(mode)
+                .arg("--memory-dir")
+                .arg(dir)
+                .args(["--ef", &ef, "--serving-ef", &sef])
+                .args(["--candidates", &cli.candidates.to_string()])
+                .status()?;
+            if !status.success() {
+                bail!("memory mode {mode} failed");
+            }
+        }
+        Ok(())
+    }
+
+    struct Queries {
+        dim: usize,
+        queries: Vec<f32>,
+        truth: Vec<Vec<Neighbor>>,
+    }
+
+    fn read_queries(path: &Path) -> Result<Queries> {
+        let mut bytes = Vec::new();
+        BufReader::new(std::fs::File::open(path)?).read_to_end(&mut bytes)?;
+        let u64_at = |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        let (nq, dim, k) = (u64_at(0) as usize, u64_at(1) as usize, u64_at(2) as usize);
+        let mut words = bytes[24..].as_chunks::<4>().0.iter();
+        let queries: Vec<f32> = words
+            .by_ref()
+            .take(nq * dim)
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let truth = (0..nq)
+            .map(|_| {
+                (0..k)
+                    .map(|_| Neighbor {
+                        id: u32::from_le_bytes(*words.next().unwrap()),
+                        distance: f32::from_le_bytes(*words.next().unwrap()),
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Queries {
+            dim,
+            queries,
+            truth,
+        })
+    }
+
+    enum Loaded {
+        Resident(Hnsw),
+        Codes(CodeIndex),
+    }
+
+    pub fn child(cli: &Cli, mode: &str) -> Result<()> {
+        let dir = &cli.memory_dir;
+        let (codec_s, store) = mode.split_once('-').unwrap_or((mode, "resident"));
+        let codec = parse_quantization(codec_s)?;
+        let q = read_queries(&dir.join("queries.bin"))?;
+        let rss_before = rss_bytes()?;
+        let start = Instant::now();
+        let file = if codec == Quantization::None {
+            "index-f32.bin".to_owned()
+        } else {
+            format!("index-{}.bin", codec_name(codec))
+        };
+        let mut reader = BufReader::new(std::fs::File::open(dir.join(file))?);
+        let k_serving = cli.candidates;
+        // Code modes never allocate the f32 vectors: the loader skips them.
+        // Re-score depth for `disk<r>`, as a multiple of k (0: whole beam).
+        let (loaded, depth_mult) = match store {
+            "resident" => (Loaded::Resident(Hnsw::read_from(&mut reader)?), 0),
+            "codes" => (
+                Loaded::Codes(CodeIndex::read_from(&mut reader, Rerank::None)?),
+                0,
+            ),
+            s if s.starts_with("disk") => {
+                let mult: usize = if s == "disk" { 0 } else { s[4..].parse()? };
+                let vectors = VectorFile::open(&dir.join("vectors.bin"))?;
+                let rerank = Rerank::File {
+                    vectors,
+                    depth: usize::MAX,
+                };
+                (
+                    Loaded::Codes(CodeIndex::read_from(&mut reader, rerank)?),
+                    mult,
+                )
+            }
+            _ => bail!("unknown storage {store:?}"),
+        };
+        drop(reader);
+        let n = match &loaded {
+            Loaded::Resident(h) => h.len(),
+            Loaded::Codes(c) => c.len(),
+        };
+        let load_s = start.elapsed().as_secs_f64();
+        let rss_loaded = rss_bytes()?;
+        // Exact distances of returned ids, for recall when the search
+        // returns code distances (read outside the timed region).
+        let eval = VectorFile::open(&dir.join("vectors.bin"))?;
+        if let Loaded::Resident(h) = &loaded {
+            anyhow::ensure!(
+                (0..n as u32).all(|i| h.label(i) == i),
+                "the memory bench needs a freshly built index"
+            );
+        }
+        let mut tables = Vec::new();
+        for (k, efs) in [(10usize, &cli.ef), (k_serving, &cli.serving_ef)] {
+            let mut rows = Vec::new();
+            for &ef in efs {
+                let ef = ef.max(k);
+                let depth = if depth_mult == 0 {
+                    ef
+                } else {
+                    (depth_mult * k).min(ef)
+                };
+                let r = measure(&loaded, &q, &eval, k, ef, depth)?;
+                rows.push((ef, depth, r));
+            }
+            tables.push((k, rows));
+        }
+        let rss_after = rss_bytes()?;
+        // After the RSS readings: `stats` walks the graph and allocates.
+        let accounted = match &loaded {
+            Loaded::Resident(h) => {
+                let s = h.stats();
+                s.vector_bytes + s.graph_bytes + s.code_bytes + s.codebook_bytes
+            }
+            Loaded::Codes(c) => c.resident_bytes().total(),
+        };
+        println!(
+            "\n=== {mode}: {n} items; load {load_s:.2} s; accounted {:.1} MB ({:.0} B/item); \
+             RSS {:.1} MB before load, {:.1} MB after (+{:.1} MB, {:.0} B/item)",
+            accounted as f64 / 1e6,
+            accounted as f64 / n as f64,
+            rss_before as f64 / 1e6,
+            rss_loaded as f64 / 1e6,
+            (rss_loaded as f64 - rss_before as f64) / 1e6,
+            (rss_loaded as f64 - rss_before as f64) / n as f64,
+        );
+        for (k, rows) in tables {
+            println!(
+                "| {:>4} | {:>5} | {:>11} | {:>8} | {:>8} | {:>14} |",
+                "ef",
+                "depth",
+                format!("recall@{k}"),
+                "p50 µs",
+                "p99 µs",
+                "reads/query"
+            );
+            println!(
+                "|{:->6}|{:->7}|{:->13}|{:->10}|{:->10}|{:->16}|",
+                ":", ":", ":", ":", ":", ":"
+            );
+            for (ef, depth, (r, reads)) in rows {
+                let mut f = vec![
+                    ("section", "memory".to_owned()),
+                    ("mode", mode.to_owned()),
+                    ("k", k.to_string()),
+                    ("ef", ef.to_string()),
+                    ("depth", depth.to_string()),
+                ];
+                f.extend(super::row_fields(&r));
+                f.push(("reads", format!("{reads:.1}")));
+                f.push((
+                    "rss_mb",
+                    format!("{:.2}", (rss_loaded as f64 - rss_before as f64) / 1e6),
+                ));
+                f.push(("accounted_mb", format!("{:.2}", accounted as f64 / 1e6)));
+                super::trial(&f);
+                println!(
+                    "| {:>4} | {:>5} | {:>11.4} | {:>8.1} | {:>8.1} | {:>14.1} |",
+                    ef, depth, r.recall, r.p50_us, r.p99_us, reads
+                );
+            }
+        }
+        println!(
+            "RSS after the queries: {:.1} MB (+{:.1} MB over before load)",
+            rss_after as f64 / 1e6,
+            (rss_after as f64 - rss_before as f64) / 1e6
+        );
+        Ok(())
+    }
+
+    fn qrow(q: &Queries, i: usize) -> &[f32] {
+        &q.queries[i * q.dim..(i + 1) * q.dim]
+    }
+
+    /// Single-threaded latency and recall@k; also the vector-file rows read
+    /// per query.
+    fn measure(
+        loaded: &Loaded,
+        q: &Queries,
+        eval: &VectorFile,
+        k: usize,
+        ef: usize,
+        depth: usize,
+    ) -> Result<(Row, f64)> {
+        let mut scratch = rankd_hnsw::SearchScratch::new();
+        let mut cscratch = CodeSearchScratch::default();
+        let mut out = Vec::with_capacity(ef);
+        let mut search = |query: &[f32], out: &mut Vec<Neighbor>| -> Result<()> {
+            match loaded {
+                Loaded::Resident(h) => {
+                    h.search_with(query, k, ef, &|_| true, &mut scratch, out);
+                    Ok(())
+                }
+                Loaded::Codes(c) => {
+                    Ok(c.search_with_depth(query, k, ef, depth, &mut cscratch, out)?)
+                }
+            }
+        };
+        let nq = q.truth.len();
+        for i in 0..nq.min(200) {
+            search(qrow(q, i), &mut out)?;
+        }
+
+        let reads_before = file_reads(loaded);
+        let mut lat = Vec::with_capacity(nq);
+        let mut results = Vec::with_capacity(nq);
+        for i in 0..nq {
+            let start = Instant::now();
+            search(qrow(q, i), &mut out)?;
+            lat.push(start.elapsed().as_secs_f64() * 1e6);
+            results.push(out.clone());
+        }
+        let reads = (file_reads(loaded) - reads_before) as f64 / nq as f64;
+        // Recall on exact distances of the returned ids.
+        let mut row = vec![0.0f32; q.dim];
+        let mut bytes = Vec::new();
+        let mut recall = 0.0;
+        for (i, res) in results.iter_mut().enumerate() {
+            for nb in res.iter_mut() {
+                eval.read_row(nb.id as usize, &mut bytes, &mut row)?;
+                nb.distance = 1.0 - rankd_hnsw::dot(qrow(q, i), &row);
+            }
+            recall += recall_at_k(res, &q.truth[i][..k]);
+        }
+        let mean_us = lat.iter().sum::<f64>() / lat.len() as f64;
+        lat.sort_by(f64::total_cmp);
+        Ok((
+            Row {
+                recall: recall / nq as f64,
+                p50_us: percentile(&lat, 0.5),
+                p99_us: percentile(&lat, 0.99),
+                mean_us,
+            },
+            reads,
+        ))
+    }
+
+    fn file_reads(loaded: &Loaded) -> u64 {
+        match loaded {
+            Loaded::Codes(c) => match c.rerank() {
+                Rerank::File { vectors, .. } => vectors.reads.load(Ordering::Relaxed),
+                Rerank::None => 0,
+            },
+            Loaded::Resident(_) => 0,
+        }
+    }
 }
