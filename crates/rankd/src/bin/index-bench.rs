@@ -10,6 +10,7 @@
 //! unit vectors, to see what happens when the vectors no longer fit in cache.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -18,7 +19,7 @@ use rankd::artifacts::{Manifest, TensorFile};
 use rankd::features::FeatureStore;
 use rankd::model::UserTower;
 use rankd_hnsw::{
-    Hnsw, HnswParams, LayerConnectivity, Metric, Neighbor, Quantization, SearchScratch,
+    Hnsw, HnswParams, LayerConnectivity, Metric, Neighbor, Quantization, SearchScratch, Segments,
     exact_search, normalize, recall_at_k,
 };
 
@@ -66,6 +67,11 @@ struct Cli {
     /// pq<bytes> (e.g. pq16).
     #[arg(long, value_delimiter = ',', default_value = "f32")]
     quantization: Vec<String>,
+    /// Delete this share of the items (chosen pseudo-randomly) and compare
+    /// tombstoned search, search after compaction, and a fresh build of the
+    /// survivors; repeated per value.
+    #[arg(long, value_delimiter = ',')]
+    delete_fractions: Vec<f64>,
     /// Use this many synthetic clustered unit vectors (64-d) instead of the
     /// trained embeddings; queries are perturbed cluster centres.
     #[arg(long)]
@@ -215,17 +221,29 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 
 /// Single-threaded: per-query latency and mean recall@k.
 fn measure(index: &Hnsw, data: &Data, truth: &[Vec<Neighbor>], k: usize, ef: usize) -> Row {
+    measure_with(data, truth, k, |q, scratch, out| {
+        index.search_with(q, k, ef, &|_| true, scratch, out);
+    })
+}
+
+/// Latency and recall@k of `search` over the queries, one thread.
+fn measure_with(
+    data: &Data,
+    truth: &[Vec<Neighbor>],
+    k: usize,
+    mut search: impl FnMut(&[f32], &mut SearchScratch, &mut Vec<Neighbor>),
+) -> Row {
     let mut scratch = SearchScratch::new();
     let mut out = Vec::with_capacity(k);
     // Warm caches and scratch buffers.
     for q in data.queries.chunks_exact(data.dim).take(200) {
-        index.search_with(q, k, ef, &|_| true, &mut scratch, &mut out);
+        search(q, &mut scratch, &mut out);
     }
     let mut lat = Vec::with_capacity(truth.len());
     let mut recall = 0.0;
     for (q, exact) in data.queries.chunks_exact(data.dim).zip(truth) {
         let start = Instant::now();
-        index.search_with(q, k, ef, &|_| true, &mut scratch, &mut out);
+        search(q, &mut scratch, &mut out);
         lat.push(start.elapsed().as_secs_f64() * 1e6);
         recall += recall_at_k(&out, &exact[..k]);
     }
@@ -427,6 +445,109 @@ fn diagnose(cli: &Cli, data: &Data) -> Result<()> {
     Ok(())
 }
 
+/// Tombstones vs compaction vs a fresh build, per deleted share.
+fn delete_bench(index: &Hnsw, data: &Data, cli: &Cli) -> Result<()> {
+    let n = index.len();
+    let dim = data.dim;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let params = HnswParams {
+        m: cli.m,
+        ef_construction: cli.ef_construction,
+        metric: Metric::InnerProduct,
+        threads,
+        keep_pruned: cli.keep_pruned,
+        repair: cli.repair,
+        min_in_degree: cli.min_in_degree,
+        ..HnswParams::default()
+    };
+    let k = cli.candidates;
+    println!(
+        "\nDeletes (recall against exact search over the surviving items; one thread; \
+         compaction and fresh build on {threads} threads):"
+    );
+    println!(
+        "| deleted | index | recall@10 ef=64 | p50 / p99 µs | recall@{k} ef={k} | p50 / p99 µs | time (s) |"
+    );
+    println!("|---:|---|---:|---:|---:|---:|---:|");
+    for &fraction in &cli.delete_fractions {
+        // A fixed pseudo-random choice per id, so runs are comparable.
+        let dead = |id: u32| {
+            let mut z = u64::from(id).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64 <= fraction
+        };
+        let live: Vec<u32> = (0..n as u32).filter(|&id| !dead(id)).collect();
+        let live_data = Data {
+            dim,
+            items: live
+                .iter()
+                .flat_map(|&id| index.vector(id).iter().copied())
+                .collect(),
+            queries: data.queries.clone(),
+        };
+        let truth = ground_truth(&live_data, k.max(10));
+
+        let start = Instant::now();
+        let mut seg = Segments::new(Arc::new(index.clone()));
+        for id in (0..n as u32).filter(|&id| dead(id)) {
+            seg = seg.delete(id)?;
+        }
+        let tombstone_s = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let merged = seg.merge(&params)?;
+        let compact_s = start.elapsed().as_secs_f64();
+        let compacted = seg.rebase(merged);
+        let start = Instant::now();
+        let fresh = Hnsw::build(live_data.items.clone(), dim, &params)?;
+        let fresh_s = start.elapsed().as_secs_f64();
+
+        let seg_rows = |s: &Segments| {
+            let a = measure_with(data, &truth, 10, |q, sc, out| {
+                s.search_with(q, 10, 64, &|_| true, sc, out);
+            });
+            let b = measure_with(data, &truth, k, |q, sc, out| {
+                s.search_with(q, k, k, &|_| true, sc, out);
+            });
+            (a, b)
+        };
+        let fresh_rows = (
+            measure(&fresh, &live_data, &truth, 10, 64),
+            measure(&fresh, &live_data, &truth, k, k),
+        );
+        for (label, (a, b), t) in [
+            ("tombstones", seg_rows(&seg), tombstone_s),
+            ("compacted", seg_rows(&compacted), compact_s),
+            ("fresh build", fresh_rows, fresh_s),
+        ] {
+            println!(
+                "| {:.0}% ({}) | {label} | {:.4} | {:.1} / {:.1} | {:.4} | {:.1} / {:.1} | {t:.2} |",
+                fraction * 100.0,
+                n - live.len(),
+                a.recall,
+                a.p50_us,
+                a.p99_us,
+                b.recall,
+                b.p50_us,
+                b.p99_us,
+            );
+        }
+        let s = compacted.base().stats();
+        println!(
+            "|  | compacted graph: {} nodes, vectors {:.1} MB, graph {:.1} MB, all layers strongly connected: {} | | | | | |",
+            s.len,
+            s.vector_bytes as f64 / 1e6,
+            s.graph_bytes as f64 / 1e6,
+            compacted
+                .base()
+                .connectivity()
+                .iter()
+                .all(|l| l.strongly_connected())
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let data = match cli.synthetic {
@@ -539,6 +660,10 @@ fn main() -> Result<()> {
             k,
             &rows,
         );
+    }
+
+    if !cli.delete_fractions.is_empty() {
+        delete_bench(&index, &data, &cli)?;
     }
 
     if !cli.m_sweep.is_empty() {

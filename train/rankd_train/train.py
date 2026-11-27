@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from .data import DENSE_FEATURES, Dataset, SyntheticConfig, generate_synthetic, true_relevance
 from .export import export_artifacts, item_embeddings, user_embeddings
 from .models import DLRM, TwoTower
+from .truth import export_truth
 
 
 @dataclass
@@ -287,6 +288,8 @@ def run(ds: Dataset, out: Path, cfg: TrainConfig, truth: dict | None = None, log
         "device": str(dev),
     }
     export_artifacts(out, ds, tt, rk, metrics, item_emb=item_emb)
+    if truth is not None:
+        export_truth(out, truth)
     log(f"wrote {out}")
     return metrics
 

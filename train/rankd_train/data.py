@@ -216,6 +216,7 @@ def generate_synthetic(cfg: SyntheticConfig) -> tuple[Dataset, dict[str, np.ndar
         "user_vec": user_vec,
         "item_vec": item_vec,
         "item_bias": item_bias,
+        "user_activity": user_activity,
         "imp_p_click": p_click,
     }
     return ds, truth
@@ -224,3 +225,15 @@ def generate_synthetic(cfg: SyntheticConfig) -> tuple[Dataset, dict[str, np.ndar
 def true_relevance(truth: dict[str, np.ndarray], users: np.ndarray) -> np.ndarray:
     """Ground-truth relevance logits [len(users), n_items], up to a per-user constant."""
     return RELEVANCE_AFFINITY * truth["user_vec"][users] @ truth["item_vec"].T + truth["item_bias"][None, :]
+
+
+def true_relevance_logit(truth: dict[str, np.ndarray], users: np.ndarray, items: np.ndarray) -> np.ndarray:
+    """The full ground-truth relevance logit of (user, item) pairs: its sigmoid is the
+    probability that the user clicks the item when examined."""
+    affinity = np.einsum("ij,ij->i", truth["user_vec"][users], truth["item_vec"][items])
+    return (
+        RELEVANCE_AFFINITY * affinity
+        + truth["item_bias"][items]
+        + RELEVANCE_ACTIVITY * truth["user_activity"][users]
+        + RELEVANCE_OFFSET
+    )
