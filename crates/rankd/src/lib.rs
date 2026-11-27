@@ -17,6 +17,7 @@ pub mod model;
 pub mod parity;
 pub mod pipeline;
 pub mod server;
+pub mod snapshot;
 
 pub use catalog::{InsertError, NewItem};
 pub use pipeline::{

@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use arc_swap::Guard;
@@ -22,6 +22,7 @@ use crate::catalog::{Catalog, InsertError, LiveCatalog, MergeConfig, NewItem};
 use crate::features::FeatureStore;
 use crate::mmr::{mmr, top_k_indices};
 use crate::model::{RankError, Ranker, RankerBatch, RankerScratch, UserTower};
+use crate::snapshot::{self, Crc32, SavedSnapshot, SnapshotError};
 
 /// Limits on request parameters; requests outside them are rejected rather
 /// than allowed to consume unbounded CPU.
@@ -40,6 +41,11 @@ pub struct EngineConfig {
     pub index_cache: Option<PathBuf>,
     /// When items inserted at runtime are merged into the graph.
     pub merge: MergeConfig,
+    /// Catalog snapshot (graph, delta, inserted items' features). If the
+    /// file exists the catalog is loaded from it instead of built from the
+    /// artifacts; [`Engine::save_snapshot`] writes it. Takes precedence over
+    /// `index_cache`.
+    pub snapshot: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -52,6 +58,7 @@ impl Default for EngineConfig {
             default_ef_search: 128,
             index_cache: None,
             merge: MergeConfig::default(),
+            snapshot: None,
         }
     }
 }
@@ -64,6 +71,13 @@ pub enum EngineError {
     Index(#[from] rankd_hnsw::BuildError),
     #[error("index cache {path}: {message}")]
     IndexCache { path: PathBuf, message: String },
+    #[error("snapshot {path}: {source}")]
+    Snapshot {
+        path: PathBuf,
+        source: SnapshotError,
+    },
+    #[error("no snapshot path is configured")]
+    NoSnapshotPath,
     #[error("unknown user {0}")]
     UnknownUser(u32),
     #[error("invalid request: {0}")]
@@ -203,6 +217,10 @@ pub struct Engine {
     catalog: Arc<LiveCatalog>,
     config: EngineConfig,
     index_build_time: Option<Duration>,
+    /// CRC-32 of `manifest.json`, recorded in snapshots.
+    manifest_crc: u32,
+    /// Serialises snapshot writes; holds the catalog generation last saved.
+    saved_generation: Mutex<Option<u64>>,
 }
 
 fn nanos(d: Duration) -> u64 {
@@ -218,10 +236,51 @@ impl Engine {
     /// Loads all artifacts from `dir` and builds (or loads) the item index.
     pub fn load(dir: &Path, config: EngineConfig) -> Result<Self, EngineError> {
         let manifest = Manifest::load(dir)?;
+        let manifest_path = dir.join("manifest.json");
+        let manifest_crc = Crc32::checksum(&std::fs::read(&manifest_path).map_err(|source| {
+            ArtifactError::Io {
+                path: manifest_path.clone(),
+                source,
+            }
+        })?);
         let user_tower = UserTower::load(dir, &manifest)?;
         let ranker = Ranker::load(dir, &manifest)?;
         let features = FeatureStore::load(dir, &manifest)?;
         let (n, dim) = (manifest.n_items, manifest.item_embeddings.dim);
+
+        if let Some(path) = config.snapshot.as_ref().filter(|p| p.exists()) {
+            let snap_err = |source: SnapshotError| EngineError::Snapshot {
+                path: path.clone(),
+                source,
+            };
+            let catalog =
+                snapshot::load(path, manifest_crc, manifest.n_categories).map_err(snap_err)?;
+            if catalog.trained() != n || catalog.index().dim() != dim {
+                return Err(snap_err(SnapshotError::Corrupt(format!(
+                    "{} trained items of dimension {}, artifacts have {n} x {dim}",
+                    catalog.trained(),
+                    catalog.index().dim()
+                ))));
+            }
+            let catalog = catalog.with_quantization(config.hnsw.quantization)?;
+            let catalog = Arc::new(LiveCatalog::with_catalog(
+                catalog,
+                config.hnsw.clone(),
+                config.merge.clone(),
+                manifest.n_categories,
+            ));
+            return Ok(Self {
+                manifest,
+                user_tower,
+                ranker,
+                features,
+                catalog,
+                config,
+                index_build_time: None,
+                manifest_crc,
+                saved_generation: Mutex::new(Some(0)),
+            });
+        }
 
         // A cached graph is reused whatever its quantisation; the codes are
         // re-derived if the configured one differs (the graph does not
@@ -260,7 +319,43 @@ impl Engine {
             catalog,
             config,
             index_build_time,
+            manifest_crc,
+            // Nothing saved yet: the first save writes even if unchanged,
+            // so the next start skips the build.
+            saved_generation: Mutex::new(None),
         })
+    }
+
+    /// Writes the current catalog to the configured snapshot path (see
+    /// [`crate::snapshot`]), unless `only_if_changed` and nothing changed
+    /// since the last save. Serving continues meanwhile: the snapshot is an
+    /// immutable catalog version, and concurrent saves queue on a mutex.
+    /// Returns `None` if nothing was written.
+    pub fn save_snapshot(
+        &self,
+        only_if_changed: bool,
+    ) -> Result<Option<SavedSnapshot>, EngineError> {
+        let path = self
+            .config
+            .snapshot
+            .as_ref()
+            .ok_or(EngineError::NoSnapshotPath)?;
+        let mut saved = self
+            .saved_generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (catalog, generation) = self.catalog.load_with_generation();
+        if only_if_changed && *saved == Some(generation) {
+            return Ok(None);
+        }
+        let info = snapshot::save(&catalog, self.manifest_crc, path).map_err(|source| {
+            EngineError::Snapshot {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        *saved = Some(generation);
+        Ok(Some(info))
     }
 
     #[must_use]
@@ -308,7 +403,14 @@ impl Engine {
         &self.config
     }
 
-    /// Time spent building the index at load, or `None` if it came from cache.
+    /// CRC-32 of the artifacts' `manifest.json`; snapshots record it.
+    #[must_use]
+    pub fn manifest_crc(&self) -> u32 {
+        self.manifest_crc
+    }
+
+    /// Time spent building the index at load, or `None` if it came from a
+    /// cache or snapshot.
     #[must_use]
     pub fn index_build_time(&self) -> Option<Duration> {
         self.index_build_time

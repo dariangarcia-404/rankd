@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::{ArcSwap, Guard};
-use rankd_hnsw::{BuildError, Chunked, Hnsw, HnswParams, Segments, normalize};
+use rankd_hnsw::{BuildError, Chunked, Hnsw, HnswParams, Quantization, Segments, normalize};
 use serde::{Deserialize, Serialize};
 
 use crate::features::FeatureStore;
@@ -60,19 +60,33 @@ pub enum InsertError {
 
 /// Ranker features of the items inserted at runtime (ids from `trained`).
 #[derive(Debug, Clone)]
-struct InsertedFeatures {
-    category: Chunked<u32>,
-    log_popularity: Chunked<f32>,
-    age: Chunked<f32>,
+pub(crate) struct InsertedFeatures {
+    pub category: Chunked<u32>,
+    pub log_popularity: Chunked<f32>,
+    pub age: Chunked<f32>,
+}
+
+impl InsertedFeatures {
+    pub fn new() -> Self {
+        Self {
+            category: Chunked::new(FEATURE_CHUNK),
+            log_popularity: Chunked::new(FEATURE_CHUNK),
+            age: Chunked::new(FEATURE_CHUNK),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.category.len()
+    }
 }
 
 /// One consistent view of the item set.
 #[derive(Debug, Clone)]
 pub struct Catalog {
-    index: Segments,
+    pub(crate) index: Segments,
     /// Items that came with the artifacts; inserted items follow.
-    trained: usize,
-    inserted: InsertedFeatures,
+    pub(crate) trained: usize,
+    pub(crate) inserted: InsertedFeatures,
 }
 
 /// Item features as the ranker needs them.
@@ -84,6 +98,28 @@ pub struct ItemFeatures {
 }
 
 impl Catalog {
+    /// A catalog holding only the trained items, indexed by `index`.
+    #[must_use]
+    pub fn new(index: Hnsw) -> Self {
+        Self {
+            trained: index.len(),
+            index: Segments::new(Arc::new(index)),
+            inserted: InsertedFeatures::new(),
+        }
+    }
+
+    /// This catalog with its graph walk switched to `quantization` (see
+    /// [`Hnsw::with_quantization`]); the graph is copied if it is shared.
+    pub fn with_quantization(self, quantization: Quantization) -> Result<Self, BuildError> {
+        let base = self.index.base();
+        if base.quantization() == quantization {
+            return Ok(self);
+        }
+        let graph = Arc::unwrap_or_clone(Arc::clone(base)).with_quantization(quantization)?;
+        let index = Segments::new(Arc::new(graph)).appended(&self.index.delta().to_vec())?;
+        Ok(Self { index, ..self })
+    }
+
     #[must_use]
     pub fn index(&self) -> &Segments {
         &self.index
@@ -181,6 +217,9 @@ pub struct LiveCatalog {
     /// Serialises writers (inserts and merge installs); readers never take it.
     writer: Mutex<()>,
     merging: AtomicBool,
+    /// Bumped on every published change; the snapshot writer compares it
+    /// with the generation it last saved.
+    generation: AtomicU64,
     params: HnswParams,
     merge: MergeConfig,
     n_categories: usize,
@@ -192,27 +231,31 @@ impl LiveCatalog {
     /// `ef_construction` taken from `index`.
     #[must_use]
     pub fn new(index: Hnsw, params: HnswParams, merge: MergeConfig, n_categories: usize) -> Self {
-        let trained = index.len();
-        // An index loaded from a cache file may differ from the configured
-        // shape; merges must extend it with its own.
+        Self::with_catalog(Catalog::new(index), params, merge, n_categories)
+    }
+
+    /// Like [`new`](Self::new), starting from an existing catalog (e.g. one
+    /// loaded from a snapshot).
+    #[must_use]
+    pub fn with_catalog(
+        catalog: Catalog,
+        params: HnswParams,
+        merge: MergeConfig,
+        n_categories: usize,
+    ) -> Self {
+        // An index loaded from a file may differ from the configured shape;
+        // merges must extend it with its own.
+        let base = catalog.index.base();
         let params = HnswParams {
-            m: index.m(),
-            metric: index.metric(),
+            m: base.m(),
+            metric: base.metric(),
             ..params
-        };
-        let catalog = Catalog {
-            index: Segments::new(Arc::new(index)),
-            trained,
-            inserted: InsertedFeatures {
-                category: Chunked::new(FEATURE_CHUNK),
-                log_popularity: Chunked::new(FEATURE_CHUNK),
-                age: Chunked::new(FEATURE_CHUNK),
-            },
         };
         Self {
             current: ArcSwap::from_pointee(catalog),
             writer: Mutex::new(()),
             merging: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             params,
             merge,
             n_categories,
@@ -229,6 +272,25 @@ impl LiveCatalog {
     #[must_use]
     pub fn merge_config(&self) -> &MergeConfig {
         &self.merge
+    }
+
+    /// A counter bumped by every insert and merge.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// The current snapshot and its generation, read consistently.
+    #[must_use]
+    pub fn load_with_generation(&self) -> (Arc<Catalog>, u64) {
+        let _w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.current.load_full(), self.generation())
+    }
+
+    /// Publishes `catalog`; the caller holds the writer lock.
+    fn publish(&self, catalog: Catalog) {
+        self.current.store(Arc::new(catalog));
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Whether a background merge is running.
@@ -301,11 +363,11 @@ impl LiveCatalog {
                 age: cur.inserted.age.appended(&column(|i| i.age)),
             };
             let first = cur.len() as u32;
-            self.current.store(Arc::new(Catalog {
+            self.publish(Catalog {
                 index,
                 trained: cur.trained,
                 inserted,
-            }));
+            });
             first..first + items.len() as u32
         };
         self.stats
@@ -363,11 +425,11 @@ impl LiveCatalog {
         {
             let _w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             let latest = self.current.load_full();
-            self.current.store(Arc::new(Catalog {
+            self.publish(Catalog {
                 index: latest.index.rebase(merged),
                 trained: latest.trained,
                 inserted: latest.inserted.clone(),
-            }));
+            });
         }
         self.stats.merges.fetch_add(1, Ordering::Relaxed);
         let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);

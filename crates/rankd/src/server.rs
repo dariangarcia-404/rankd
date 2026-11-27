@@ -1,4 +1,4 @@
-//! HTTP front end: `POST|GET /recommend`, `POST /items`, `GET /health`,
+//! HTTP front end: `POST|GET /recommend`, `POST /items`, `POST /snapshot`, `GET /health`,
 //! `GET /metrics`.
 //!
 //! `POST /items` adds items to the catalog (see [`crate::catalog`]); they are
@@ -164,6 +164,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/recommend", get(recommend_get).post(recommend_post))
         .route("/items", post(insert_items))
+        .route("/snapshot", post(save_snapshot))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .with_state(state)
@@ -312,6 +313,38 @@ async fn insert_items(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
             resp
         }
         Err(e) => error_response(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// `POST /snapshot`: writes the catalog to the configured snapshot file now.
+async fn save_snapshot(State(state): State<Arc<AppState>>) -> Response {
+    let engine = Arc::clone(&state.engine);
+    let start = Instant::now();
+    let result = tokio::task::spawn_blocking(move || engine.save_snapshot(false)).await;
+    match result {
+        Ok(Ok(saved)) => {
+            let body = match saved {
+                Some(s) => json!({
+                    "bytes": s.bytes,
+                    "items": s.items,
+                    "unmerged": s.unmerged,
+                    "seconds": start.elapsed().as_secs_f64(),
+                }),
+                None => json!({"unchanged": true}),
+            };
+            json_response(
+                StatusCode::OK,
+                serde_json::to_vec(&body).unwrap_or_default(),
+            )
+        }
+        Ok(Err(e @ EngineError::NoSnapshotPath)) => {
+            error_response(StatusCode::NOT_FOUND, &e.to_string())
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "snapshot failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+        }
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 

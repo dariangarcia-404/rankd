@@ -201,3 +201,37 @@ async fn inserts_beyond_the_unmerged_limit_get_503() {
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers()["retry-after"], "1");
 }
+
+#[tokio::test]
+async fn snapshot_endpoint() {
+    for state in states() {
+        let (status, _) = call(
+            &state,
+            HttpRequest::post("/snapshot").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let dir = std::env::temp_dir().join(format!("rankd-http-snap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("catalog.snap");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
+    let config = EngineConfig {
+        snapshot: Some(path.clone()),
+        ..EngineConfig::default()
+    };
+    let e = Arc::new(Engine::load(&fixture, config.clone()).unwrap());
+    let state = Arc::new(AppState::new(e, Executor::Inline));
+    let (status, body) = call(
+        &state,
+        HttpRequest::post("/snapshot").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["items"], 300);
+    assert_eq!(v["bytes"], std::fs::metadata(&path).unwrap().len());
+    let back = Engine::load(&fixture, config).unwrap();
+    assert!(back.index_build_time().is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

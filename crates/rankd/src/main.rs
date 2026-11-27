@@ -73,6 +73,11 @@ struct EngineArgs {
     /// PQ code bytes per item (must divide the embedding dimension).
     #[arg(long, default_value_t = 16)]
     pq_subspaces: usize,
+    /// Catalog snapshot file: loaded at start if present (instead of
+    /// building the index), written atomically by `serve` (see
+    /// `--snapshot-interval-s`) and by `POST /snapshot`.
+    #[arg(long)]
+    snapshot: Option<PathBuf>,
     /// Load the index from this file if present, otherwise build and save it.
     #[arg(long)]
     index_cache: Option<PathBuf>,
@@ -109,6 +114,7 @@ impl EngineArgs {
             },
             default_ef_search: self.ef_search,
             index_cache: self.index_cache.clone(),
+            snapshot: self.snapshot.clone(),
             merge: MergeConfig {
                 threshold: self.merge_threshold,
                 max_delta: self.max_unmerged,
@@ -165,6 +171,26 @@ struct ServeArgs {
     /// Requests that may wait for a compute thread before new ones get 503.
     #[arg(long, default_value_t = 256)]
     queue: usize,
+    /// With `--snapshot`: save the catalog this often if it changed (0: only
+    /// at start-up, shutdown and on `POST /snapshot`).
+    #[arg(long, default_value_t = 60)]
+    snapshot_interval_s: u64,
+}
+
+fn save_snapshot(engine: &Engine, only_if_changed: bool, reason: &str) {
+    let start = Instant::now();
+    match engine.save_snapshot(only_if_changed) {
+        Ok(Some(s)) => tracing::info!(
+            reason,
+            bytes = s.bytes,
+            items = s.items,
+            unmerged = s.unmerged,
+            seconds = start.elapsed().as_secs_f64(),
+            "snapshot saved"
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::error!(reason, error = %e, "snapshot failed"),
+    }
 }
 
 fn cores() -> usize {
@@ -173,6 +199,25 @@ fn cores() -> usize {
 
 fn serve(args: &ServeArgs) -> Result<()> {
     let engine = Arc::new(args.engine.load()?);
+    let snapshots = args.engine.snapshot.is_some();
+    // Periodic snapshots on a plain thread, stopped through the channel.
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let snapshotter = snapshots.then(|| {
+        save_snapshot(&engine, true, "start-up");
+        let engine = Arc::clone(&engine);
+        let interval = std::time::Duration::from_secs(args.snapshot_interval_s);
+        std::thread::spawn(move || {
+            if interval.is_zero() {
+                let _ = stop_rx.recv();
+                return;
+            }
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stop_rx.recv_timeout(interval)
+            {
+                save_snapshot(&engine, true, "periodic");
+            }
+        })
+    });
     let executor = match args.executor {
         ExecutorKind::Inline => Executor::Inline,
         ExecutorKind::Pool => {
@@ -184,7 +229,7 @@ fn serve(args: &ServeArgs) -> Result<()> {
             Executor::Pool(ComputePool::new(Arc::clone(&engine), threads, args.queue))
         }
     };
-    let state = Arc::new(AppState::new(engine, executor));
+    let state = Arc::new(AppState::new(Arc::clone(&engine), executor));
     let io_threads = if args.io_threads == 0 {
         cores()
     } else {
@@ -202,8 +247,14 @@ fn serve(args: &ServeArgs) -> Result<()> {
             tracing::info!("shutting down");
         };
         rankd::server::serve(listener, state, shutdown).await?;
-        Ok(())
-    })
+        Ok::<_, anyhow::Error>(())
+    })?;
+    drop(stop_tx);
+    if let Some(t) = snapshotter {
+        let _ = t.join();
+        save_snapshot(&engine, true, "shutdown");
+    }
+    Ok(())
 }
 
 fn parity(artifacts: &Path, tolerance: f64) -> Result<()> {

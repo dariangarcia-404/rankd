@@ -186,6 +186,12 @@ impl Segments {
         self.base.len()
     }
 
+    /// The vectors appended since the graph was last frozen, row-major.
+    #[must_use]
+    pub fn delta(&self) -> &Chunked<f32> {
+        &self.delta
+    }
+
     /// Vectors appended since the graph was last frozen.
     #[must_use]
     pub fn delta_len(&self) -> usize {
