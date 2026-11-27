@@ -138,6 +138,9 @@ pub struct SearchScratch {
     fresh: Vec<u32>,
     /// The query folded into weights or lookup tables for a quantised walk.
     pub(crate) query_buf: Vec<f32>,
+    /// A row read from an offloaded vector file, and its bytes.
+    pub(crate) row: Vec<f32>,
+    pub(crate) row_bytes: Vec<u8>,
 }
 
 impl SearchScratch {

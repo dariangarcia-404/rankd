@@ -209,7 +209,11 @@ impl Hnsw {
         put_u32s(w, &self.upper_offsets)?;
         put_u32s(w, &self.upper)?;
         put_u32s(w, &self.layer0)?;
-        put_f32s(w, &self.vectors)?;
+        match self.vector_file() {
+            None => put_f32s(w, &self.vectors)?,
+            // The file holds the same little-endian rows.
+            Some(file) => file.copy_rows_to(w)?,
+        }
         match self.quant.as_ref() {
             None => w.write_all(&0u32.to_le_bytes())?,
             Some(q) => {
@@ -335,6 +339,7 @@ impl Hnsw {
             quant,
             labels: None,
             nodes: None,
+            offload: None,
         };
         // Validate the labels before deriving the reverse map from them.
         let mut index = index;

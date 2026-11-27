@@ -33,8 +33,16 @@ impl Hnsw {
     /// layer's connectivity repaired (see the module docs). Uses
     /// `params.threads`, `params.keep_pruned`, `params.repair` and
     /// `params.min_in_degree`. Returns a plain clone if nothing is removed.
+    ///
+    /// # Panics
+    /// Panics if the vectors are offloaded (compact
+    /// [`with_vectors_loaded`](Self::with_vectors_loaded) instead).
     #[must_use]
     pub fn compact<F: Fn(u32) -> bool>(&self, dead: F, params: &HnswParams) -> Self {
+        assert!(
+            !self.is_offloaded(),
+            "the vectors are offloaded; load them before compacting"
+        );
         let is_dead: Vec<bool> = (0..self.len as u32).map(|i| dead(self.label(i))).collect();
         if !is_dead.contains(&true) {
             return self.clone();
@@ -157,6 +165,7 @@ impl Hnsw {
             quant,
             labels: None,
             nodes: None,
+            offload: None,
         };
         index.set_labels(Some(labels.into_boxed_slice()));
         if params.repair {

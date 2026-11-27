@@ -43,7 +43,6 @@ mod compact;
 mod connectivity;
 pub mod distance;
 mod io;
-#[cfg(unix)]
 mod ondisk;
 mod quant;
 mod repair;
@@ -58,7 +57,6 @@ pub use brute::{exact_search, recall_at_k};
 pub use connectivity::LayerConnectivity;
 pub use distance::{Metric, dot, l2_squared, normalize};
 pub use io::LoadError;
-#[cfg(unix)]
 pub use ondisk::{CodeIndex, CodeIndexBytes, CodeSearchScratch, Rerank, VectorFile};
 pub use quant::{Quantization, QuantizationDrift};
 pub use search::SearchScratch;
@@ -129,10 +127,17 @@ pub struct Neighbor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
     ZeroDimension,
-    LengthNotMultipleOfDim { len: usize, dim: usize },
+    LengthNotMultipleOfDim {
+        len: usize,
+        dim: usize,
+    },
     TooManyVectors(usize),
     InvalidParam(&'static str),
-    NonFinite { index: usize },
+    NonFinite {
+        index: usize,
+    },
+    /// Reading or writing an offloaded vector file failed.
+    Io(String),
 }
 
 impl fmt::Display for BuildError {
@@ -145,6 +150,7 @@ impl fmt::Display for BuildError {
             Self::TooManyVectors(n) => write!(f, "{n} vectors exceed the u32 id space"),
             Self::InvalidParam(msg) => write!(f, "invalid parameter: {msg}"),
             Self::NonFinite { index } => write!(f, "vector {index} contains a non-finite value"),
+            Self::Io(e) => write!(f, "vector file: {e}"),
         }
     }
 }
@@ -166,7 +172,10 @@ pub struct GraphStats {
     /// [`HnswParams::repair`] it is zero after build, and every layer is
     /// strongly connected (see [`Hnsw::connectivity`]).
     pub unreachable_layer0: usize,
+    /// f32 vectors held in memory (0 when they are offloaded).
     pub vector_bytes: usize,
+    /// f32 vectors held in a file instead (see [`Hnsw::offload_vectors`]).
+    pub offloaded_vector_bytes: usize,
     pub graph_bytes: usize,
     /// Compressed codes searched by the graph walk (0 without quantisation).
     pub code_bytes: usize,
@@ -195,6 +204,9 @@ pub struct Hnsw {
     /// Node of each label (`u32::MAX` if absent), derived from `labels`
     /// when they are dense enough (see `set_labels`).
     nodes: Option<Box<[u32]>>,
+    /// Where the f32 vectors are when `vectors` is empty because they were
+    /// moved out of memory (see [`Hnsw::offload_vectors`]).
+    offload: Option<std::sync::Arc<VectorFile>>,
 }
 
 impl fmt::Debug for Hnsw {
@@ -207,6 +219,7 @@ impl fmt::Debug for Hnsw {
             .field("ef_construction", &self.ef_construction)
             .field("max_level", &self.max_level)
             .field("quantization", &self.quantization())
+            .field("offloaded", &self.is_offloaded())
             .finish_non_exhaustive()
     }
 }
@@ -350,6 +363,11 @@ impl Hnsw {
         if quantization == self.quantization() {
             return Ok(self);
         }
+        if self.is_offloaded() {
+            return Err(BuildError::InvalidParam(
+                "the vectors are offloaded; load them before changing the codec",
+            ));
+        }
         let cb = Codebook::train(
             quantization,
             &self.vectors,
@@ -380,21 +398,29 @@ impl Hnsw {
             None => (q.trained_below as usize).min(self.len),
             Some(l) => l.partition_point(|&x| x < q.trained_below),
         };
-        let mean = |nodes: std::ops::Range<usize>| -> f32 {
+        let (mut row, mut bytes) = (vec![0.0f32; self.dim], Vec::new());
+        let mut mean = |nodes: std::ops::Range<usize>| -> f32 {
             let n = nodes.len();
             if n == 0 {
                 return 0.0;
             }
             let stride = n.div_ceil(SAMPLE);
-            let picked = nodes.step_by(stride);
-            let count = picked.len();
-            let sum: f64 = picked
-                .map(|i| {
-                    let v = &self.vectors[i * self.dim..(i + 1) * self.dim];
-                    f64::from(q.codebook.error(v, &q.codes[i * len..(i + 1) * len]))
-                })
-                .sum();
-            (sum / count as f64) as f32
+            let (mut sum, mut count) = (0.0f64, 0usize);
+            for i in nodes.step_by(stride) {
+                let v = match &self.offload {
+                    None => &self.vectors[i * self.dim..(i + 1) * self.dim],
+                    Some(file) => {
+                        // A failed read leaves the node out of the sample.
+                        if file.read_row(i, &mut bytes, &mut row).is_err() {
+                            continue;
+                        }
+                        &row[..]
+                    }
+                };
+                sum += f64::from(q.codebook.error(v, &q.codes[i * len..(i + 1) * len]));
+                count += 1;
+            }
+            (sum / count.max(1) as f64) as f32
         };
         Some(QuantizationDrift {
             trained_error: mean(0..split),
@@ -407,6 +433,11 @@ impl Hnsw {
     /// (same codec, on `threads` threads, 0 = all cores) and every vector
     /// re-encoded. The graph is unchanged. Without quantisation, `self`.
     pub fn retrain_quantization(mut self, threads: usize) -> Result<Self, BuildError> {
+        if self.is_offloaded() {
+            return Err(BuildError::InvalidParam(
+                "the vectors are offloaded; load them before retraining",
+            ));
+        }
         let kind = self.quantization();
         let Some(cb) = Codebook::train(
             kind,
@@ -462,6 +493,11 @@ impl Hnsw {
         params: &HnswParams,
     ) -> Result<Self, BuildError> {
         check_params(params)?;
+        if self.is_offloaded() {
+            return Err(BuildError::InvalidParam(
+                "the vectors are offloaded; load them before extending",
+            ));
+        }
         if params.m != self.m || params.metric != self.metric {
             return Err(BuildError::InvalidParam(
                 "m and metric must match the index being extended",
@@ -615,6 +651,7 @@ impl Hnsw {
             quant: None,
             labels: None,
             nodes: None,
+            offload: None,
         };
         if params.repair {
             match params.metric {
@@ -658,14 +695,20 @@ impl Hnsw {
     /// The stored vector labelled `id`.
     ///
     /// # Panics
-    /// Panics if no node carries the label.
+    /// Panics if no node carries the label, or if the vectors are offloaded
+    /// (see [`read_vector`](Self::read_vector)).
     #[must_use]
     pub fn vector(&self, id: u32) -> &[f32] {
+        assert!(
+            !self.is_offloaded(),
+            "the vectors are in a file; use read_vector"
+        );
         let node = self.node(id).expect("no vector with this label");
         self.view().get(node)
     }
 
-    /// All stored vectors, row-major, in node order.
+    /// All stored vectors, row-major, in node order (empty if they are
+    /// offloaded).
     #[must_use]
     pub fn vectors(&self) -> &[f32] {
         &self.vectors
@@ -788,10 +831,30 @@ impl Hnsw {
                     filter,
                     scratch,
                 );
-                out.extend(scratch.results.drain().map(|c| Neighbor {
-                    id: c.id,
-                    distance: D::eval(query, vectors.get(c.id)),
-                }));
+                match &self.offload {
+                    None => out.extend(scratch.results.drain().map(|c| Neighbor {
+                        id: c.id,
+                        distance: D::eval(query, vectors.get(c.id)),
+                    })),
+                    Some(file) => {
+                        let SearchScratch {
+                            results,
+                            row,
+                            row_bytes,
+                            ..
+                        } = scratch;
+                        row.resize(self.dim, 0.0);
+                        out.extend(results.drain().map(|c| Neighbor {
+                            id: c.id,
+                            // A failed read (counted by the file) keeps
+                            // the code distance.
+                            distance: match file.read_row(c.id as usize, row_bytes, row) {
+                                Ok(()) => D::eval(query, row),
+                                Err(_) => c.dist,
+                            },
+                        }));
+                    }
+                }
             }
         }
         // Draining a max-heap yields arbitrary order; sort the (small) result set.
@@ -822,8 +885,19 @@ impl Hnsw {
 
     /// Exact top-k by linear scan over the stored vectors (ids are labels).
     #[must_use]
+    ///
+    /// # Panics
+    /// Panics if the vectors are offloaded and cannot be read.
     pub fn exact_search(&self, query: &[f32], k: usize) -> Vec<Neighbor> {
-        let mut hits = exact_search(&self.vectors, self.dim, self.metric, query, k);
+        let loaded;
+        let vectors = match &self.offload {
+            None => &self.vectors[..],
+            Some(file) => {
+                loaded = file.read_all().expect("reading the vector file");
+                &loaded[..]
+            }
+        };
+        let mut hits = exact_search(vectors, self.dim, self.metric, query, k);
         for h in &mut hits {
             h.id = self.label(h.id);
         }
@@ -864,6 +938,7 @@ impl Hnsw {
             },
             unreachable_layer0,
             vector_bytes: std::mem::size_of_val(&*self.vectors),
+            offloaded_vector_bytes: self.offload.as_ref().map_or(0, |f| f.data_bytes() as usize),
             graph_bytes: std::mem::size_of_val(&*self.layer0)
                 + std::mem::size_of_val(&*self.upper)
                 + std::mem::size_of_val(&*self.upper_offsets)
@@ -877,7 +952,12 @@ impl Hnsw {
     /// deserialising, so a corrupt file is rejected up front instead of
     /// panicking later on the query path.
     pub fn check_invariants(&self) -> Result<(), String> {
-        self.check_invariants_impl(true)
+        if let Some(f) = &self.offload
+            && (f.rows() != self.len || f.dim() != self.dim)
+        {
+            return Err("the vector file does not match the index".into());
+        }
+        self.check_invariants_impl(self.offload.is_none())
     }
 
     /// [`check_invariants`](Self::check_invariants); with `vectors` false,

@@ -409,6 +409,10 @@ impl Segments {
 
     /// The vector stored for `id`, if it is still stored (live, or deleted
     /// but not yet removed by a merge).
+    ///
+    /// # Panics
+    /// Panics for an id in the graph if its vectors are offloaded (see
+    /// [`read_vector`](Self::read_vector)).
     #[must_use]
     pub fn get_vector(&self, id: u32) -> Option<&[f32]> {
         if id >= self.delta_first {
@@ -417,6 +421,29 @@ impl Segments {
             (row < self.delta_len()).then(|| self.delta.slice(row * dim, dim))
         } else {
             self.base.node(id).map(|_| self.base.vector(id))
+        }
+    }
+
+    /// Copies the vector stored for `id` into `out` (`dim` long), reading
+    /// it from the graph's vector file if the vectors are offloaded;
+    /// `bytes` is the read buffer. `Ok(false)` if no vector is stored for
+    /// `id` (see [`get_vector`](Self::get_vector)).
+    pub fn read_vector(
+        &self,
+        id: u32,
+        bytes: &mut Vec<u8>,
+        out: &mut [f32],
+    ) -> std::io::Result<bool> {
+        if id >= self.delta_first {
+            let row = (id - self.delta_first) as usize;
+            let dim = self.dim();
+            if row >= self.delta_len() {
+                return Ok(false);
+            }
+            out.copy_from_slice(self.delta.slice(row * dim, dim));
+            Ok(true)
+        } else {
+            self.base.read_vector(id, bytes, out)
         }
     }
 
@@ -458,11 +485,25 @@ impl Segments {
     /// removed from a copy of the graph (and the graph repaired), then the
     /// live delta rows inserted. Slow; run it off the query path and install
     /// the result with [`rebase`](Self::rebase).
+    ///
+    /// If the graph's vectors are offloaded ([`Hnsw::offload_vectors`]),
+    /// they are read into memory for the merge and the result holds them;
+    /// offload it again before installing it if that is wanted.
     pub fn merge(&self, params: &HnswParams) -> Result<Merged, BuildError> {
+        let loaded;
+        let base: &Hnsw = if self.base.is_offloaded() {
+            loaded = self
+                .base
+                .with_vectors_loaded()
+                .map_err(|e| BuildError::Io(e.to_string()))?;
+            &loaded
+        } else {
+            &self.base
+        };
         // Compaction only if a graph node is tombstoned; deleted delta rows
         // are simply not inserted.
         let compacted = (self.pending > self.pending_in_delta())
-            .then(|| self.base.compact(|id| self.deleted.contains(id), params));
+            .then(|| base.compact(|id| self.deleted.contains(id), params));
         let dim = self.dim();
         let mut rows = Vec::with_capacity(self.delta.len());
         let mut labels = Vec::with_capacity(self.delta_len());
@@ -475,10 +516,10 @@ impl Segments {
         }
         let index = match (labels.is_empty(), compacted) {
             (true, Some(c)) => c,
-            (true, None) => (*self.base).clone(),
+            (true, None) => base.clone(),
             (false, c) => c
                 .as_ref()
-                .unwrap_or(&self.base)
+                .unwrap_or(base)
                 .extend_labeled(&rows, &labels, params)?,
         };
         Ok(Merged {
