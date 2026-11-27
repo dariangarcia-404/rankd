@@ -185,6 +185,7 @@ async fn inserts_beyond_the_unmerged_limit_get_503() {
             threshold: usize::MAX,
             max_delta: 1,
             threads: 1,
+            ..rankd::catalog::MergeConfig::default()
         },
         ..EngineConfig::default()
     };

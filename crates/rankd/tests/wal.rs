@@ -30,6 +30,7 @@ fn config(dir: &Path, fsync: FsyncPolicy) -> EngineConfig {
             threshold: usize::MAX,
             max_delta: 10_000,
             threads: 1,
+            ..MergeConfig::default()
         },
         ..EngineConfig::default()
     }

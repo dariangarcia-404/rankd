@@ -81,6 +81,34 @@ pub(crate) struct Quantized {
     pub codebook: Arc<Codebook>,
     /// `len * code_len` bytes, row-major.
     pub codes: Box<[u8]>,
+    /// Nodes labelled below this were in the data the codebook was learned
+    /// from; later ones were only encoded with it.
+    pub trained_below: u32,
+}
+
+/// How well an index's codebook fits the vectors added after it was
+/// learned, measured by squared quantisation error `|v - decode(code(v))|^2`
+/// (see [`crate::Hnsw::quantization_drift`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuantizationDrift {
+    /// Mean error over (a sample of) the vectors it was learned from.
+    pub trained_error: f32,
+    /// Mean error over (a sample of) the vectors added since.
+    pub new_error: f32,
+    /// Vectors added since it was learned.
+    pub new_items: usize,
+}
+
+impl QuantizationDrift {
+    /// `new_error / trained_error`: 1 when the new vectors are encoded as
+    /// well as the old, larger as the data drifts away from the codebook.
+    #[must_use]
+    pub fn ratio(&self) -> f32 {
+        if self.new_items == 0 {
+            return 1.0;
+        }
+        self.new_error / self.trained_error.max(f32::MIN_POSITIVE)
+    }
 }
 
 impl Codebook {
@@ -235,6 +263,32 @@ impl Codebook {
             }
         }
         codes
+    }
+
+    /// Squared L2 distance between `v` and the vector `code` stands for.
+    pub fn error(&self, v: &[f32], code: &[u8]) -> f32 {
+        match self {
+            Self::Sq8 { lo, step } => v
+                .iter()
+                .zip(code)
+                .zip(lo.iter().zip(&**step))
+                .map(|((&x, &c), (&l, &s))| {
+                    let d = x - (l + s * f32::from(c));
+                    d * d
+                })
+                .sum(),
+            Self::Pq {
+                sub_dim, centroids, ..
+            } => v
+                .chunks_exact(*sub_dim)
+                .zip(code)
+                .enumerate()
+                .map(|(s, (x, &c))| {
+                    let start = (s * PQ_CENTROIDS + c as usize) * sub_dim;
+                    l2_squared(x, &centroids[start..start + sub_dim])
+                })
+                .sum(),
+        }
     }
 
     /// The approximate vector a code stands for.

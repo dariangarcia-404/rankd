@@ -31,6 +31,7 @@ fn config(snapshot: Option<PathBuf>) -> EngineConfig {
             threshold: usize::MAX,
             max_delta: 10_000,
             threads: 1,
+            ..MergeConfig::default()
         },
         ..EngineConfig::default()
     }

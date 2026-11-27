@@ -8,8 +8,10 @@
 //! none, 1 SQ8, 2 PQ), then for SQ8 `lo` and `step` (`dim` f32 each), for PQ
 //! the subspace count (`u64`) and the centroids, then the codes; then the
 //! node labels: a `u32` flag (0: node `i` is labelled `i`; 1: `len` `u32`
-//! labels follow). Version 1 files (no quantiser, identity labels) are still
-//! read.
+//! labels follow). Version 3 adds, after the codes, the `u32` label below
+//! which nodes were in the data the codebook was learned from (version 2
+//! files are read as if every node was). Version 1 files (no quantiser,
+//! identity labels) are still read.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -20,7 +22,7 @@ use crate::quant::{Codebook, PQ_CENTROIDS, Quantized};
 use crate::{Hnsw, Metric};
 
 const MAGIC: &[u8; 8] = b"RKDHNSW\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -119,6 +121,7 @@ fn read_quantizer<R: Read>(
     r: &mut R,
     dim: usize,
     len: usize,
+    version: u32,
 ) -> Result<Option<Quantized>, LoadError> {
     let codebook = match read_u32(r)? {
         0 => return Ok(None),
@@ -153,9 +156,12 @@ fn read_quantizer<R: Read>(
         .checked_mul(codebook.code_len())
         .ok_or_else(|| LoadError::Corrupt("size overflow".into()))?;
     let codes = read_bytes(r, code_len)?;
+    // Version 2: set to the next label once the labels are read.
+    let trained_below = if version >= 3 { read_u32(r)? } else { u32::MAX };
     Ok(Some(Quantized {
         codebook: Arc::new(codebook),
         codes: codes.into_boxed_slice(),
+        trained_below,
     }))
 }
 
@@ -205,6 +211,7 @@ impl Hnsw {
                     }
                 }
                 w.write_all(&q.codes)?;
+                w.write_all(&q.trained_below.to_le_bytes())?;
             }
         }
         match &self.labels {
@@ -225,7 +232,7 @@ impl Hnsw {
             return Err(LoadError::BadMagic);
         }
         let version = read_u32(r)?;
-        if version != 1 && version != VERSION {
+        if !(1..=VERSION).contains(&version) {
             return Err(LoadError::UnsupportedVersion(version));
         }
         let metric = match read_u32(r)? {
@@ -260,7 +267,7 @@ impl Hnsw {
         let layer0 = read_words(r, l0_len, u32::from_le_bytes)?;
         let vectors = read_words(r, vec_len, f32::from_le_bytes)?;
         let (quant, labels) = if version >= 2 {
-            let quant = read_quantizer(r, dim, len)?;
+            let quant = read_quantizer(r, dim, len, version)?;
             let labels = match read_u32(r)? {
                 0 => None,
                 1 => Some(read_words(r, len, u32::from_le_bytes)?.into_boxed_slice()),
@@ -296,6 +303,10 @@ impl Hnsw {
             return Err(LoadError::Corrupt("invalid labels".into()));
         }
         index.set_labels(labels);
+        let next = index.next_label();
+        if let Some(q) = &mut index.quant {
+            q.trained_below = q.trained_below.min(next);
+        }
         index.check_invariants().map_err(LoadError::Corrupt)?;
         Ok(index)
     }
@@ -348,6 +359,36 @@ mod tests {
                 assert!(Hnsw::read_from(&mut &buf[..buf.len() - cut]).is_err());
             }
         }
+    }
+
+    #[test]
+    fn codebook_age_round_trips_and_version_2_reads_as_trained_on_all() {
+        use crate::{HnswParams, Quantization};
+        let p = HnswParams {
+            m: 6,
+            metric: Metric::L2,
+            threads: 1,
+            ..HnswParams::default()
+        };
+        let base = sample().with_quantization(Quantization::Sq8).unwrap();
+        let extra: Vec<f32> = base.vectors()[..40 * base.dim()]
+            .iter()
+            .map(|x| x * 3.0)
+            .collect();
+        let grown = base.extend(&extra, &p).unwrap();
+        let drift = grown.quantization_drift().unwrap();
+        assert_eq!(drift.new_items, 40);
+        let mut buf = Vec::new();
+        grown.write_to(&mut buf).unwrap();
+        let back = Hnsw::read_from(&mut buf.as_slice()).unwrap();
+        assert_eq!(back.quantization_drift(), Some(drift));
+        // Version 2: no codebook age after the codes (the last word is the
+        // label flag).
+        let n = buf.len();
+        buf.drain(n - 8..n - 4);
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let v2 = Hnsw::read_from(&mut buf.as_slice()).unwrap();
+        assert_eq!(v2.quantization_drift().unwrap().new_items, 0);
     }
 
     #[test]

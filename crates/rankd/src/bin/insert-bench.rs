@@ -119,6 +119,7 @@ fn load_engine(cli: &Cli) -> Result<Arc<Engine>> {
             threshold: cli.merge_threshold,
             max_delta: cli.max_unmerged,
             threads: cli.merge_threads,
+            ..MergeConfig::default()
         },
         ..EngineConfig::default()
     };

@@ -569,6 +569,12 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             state.auth_failures.load(Ordering::Relaxed),
         ),
         (
+            "rankd_codebook_retrains_total",
+            "counter",
+            "Merges that learned the quantisation codebook again because of drift.",
+            load(&stats.retrains),
+        ),
+        (
             "rankd_wal_replayed_total",
             "counter",
             "Changes applied from the write-ahead log at start-up.",
@@ -623,6 +629,14 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
         );
     }
+    let _ = writeln!(
+        out,
+        "# HELP rankd_codebook_drift_ratio Quantisation error of items added since the codebook \
+         was learned, relative to the items it was learned from (last merge).\n\
+         # TYPE rankd_codebook_drift_ratio gauge\n\
+         rankd_codebook_drift_ratio {}",
+        load(&stats.drift_ratio_milli) as f64 / 1e3
+    );
     let _ = writeln!(
         out,
         "# HELP rankd_index_last_merge_seconds Duration of the last merge.\n\

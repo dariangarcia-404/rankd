@@ -286,6 +286,14 @@ pub struct MergeConfig {
     pub max_delta: usize,
     /// Threads the merge inserts with (taken from the serving cores).
     pub threads: usize,
+    /// With a quantised graph walk: a merge learns the SQ8 ranges or PQ
+    /// codebooks again (from every vector in the merged graph) once the
+    /// items added since they were learned have a mean quantisation error
+    /// this many times that of the items they were learned from
+    /// ([`rankd_hnsw::QuantizationDrift::ratio`]). 0 disables retraining.
+    pub retrain_ratio: f32,
+    /// ... and at least this many items were added since.
+    pub retrain_min_items: usize,
 }
 
 impl Default for MergeConfig {
@@ -294,6 +302,8 @@ impl Default for MergeConfig {
             threshold: 1_024,
             max_delta: 4_096,
             threads: 2,
+            retrain_ratio: 2.0,
+            retrain_min_items: 1_000,
         }
     }
 }
@@ -312,6 +322,11 @@ pub struct CatalogStats {
     pub compacted: AtomicU64,
     /// Changes applied from the write-ahead log at start-up.
     pub replayed: AtomicU64,
+    /// Merges that learned the quantisation codebook again.
+    pub retrains: AtomicU64,
+    /// Codebook drift ratio of the last merged graph, times 1,000 (0
+    /// without quantisation).
+    pub drift_ratio_milli: AtomicU64,
 }
 
 /// The published catalog and its writers.
@@ -664,13 +679,40 @@ impl LiveCatalog {
             threads: self.merge.threads,
             ..self.params.clone()
         };
-        let merged = match snapshot.index.merge(&params) {
+        let mut merged = match snapshot.index.merge(&params) {
             Ok(m) => m,
             Err(e) => {
                 self.stats.merge_failures.fetch_add(1, Ordering::Relaxed);
                 return Err(e);
             }
         };
+        if let Some(drift) = merged.index.quantization_drift() {
+            let ratio = drift.ratio();
+            if self.merge.retrain_ratio > 0.0
+                && drift.new_items >= self.merge.retrain_min_items
+                && ratio > self.merge.retrain_ratio
+            {
+                let t = Instant::now();
+                merged.index = match merged.index.retrain_quantization(self.merge.threads) {
+                    Ok(index) => index,
+                    Err(e) => {
+                        self.stats.merge_failures.fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                self.stats.retrains.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    drift_ratio = ratio,
+                    new_items = drift.new_items,
+                    seconds = t.elapsed().as_secs_f64(),
+                    "quantisation codebook retrained"
+                );
+            }
+            let now = merged.index.quantization_drift().map_or(0.0, |d| d.ratio());
+            self.stats
+                .drift_ratio_milli
+                .store((f64::from(now) * 1e3) as u64, Ordering::Relaxed);
+        }
         {
             let _w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             let latest = self.current.load_full();

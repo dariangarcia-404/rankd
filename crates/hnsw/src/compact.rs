@@ -131,6 +131,7 @@ impl Hnsw {
             Quantized {
                 codebook: std::sync::Arc::clone(&q.codebook),
                 codes: codes.into_boxed_slice(),
+                trained_below: q.trained_below,
             }
         });
         let labels: Vec<u32> = survivors.iter().map(|&i| self.label(i)).collect();

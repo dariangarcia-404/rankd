@@ -345,6 +345,7 @@ fn merge_moves_inserted_items_into_the_graph() {
         threshold: usize::MAX, // merge by hand
         max_delta: 120,
         threads: 1,
+        ..MergeConfig::default()
     });
     let dim = e.user_embedding(0).unwrap().len();
     let vecs = embeddings(150, dim, 9);
@@ -391,6 +392,7 @@ fn recommend_during_inserts_and_background_merges() {
         threshold: 32,
         max_delta: 10_000,
         threads: 2,
+        ..MergeConfig::default()
     }));
     let dim = e.user_embedding(0).unwrap().len();
     let done = Arc::new(AtomicBool::new(false));
@@ -458,6 +460,7 @@ fn deleted_items_are_never_returned_before_or_after_merges() {
         threshold: usize::MAX, // merge by hand
         max_delta: 1_000,
         threads: 1,
+        ..MergeConfig::default()
     }));
     let dim = e.user_embedding(0).unwrap().len();
     let items: Vec<NewItem> = embeddings(40, dim, 21)
@@ -520,6 +523,7 @@ fn many_deletes_trigger_a_background_merge() {
         threshold: 20,
         max_delta: 1_000,
         threads: 1,
+        ..MergeConfig::default()
     }));
     for id in 0..25 {
         e.delete_item(id).unwrap();

@@ -8,6 +8,9 @@
 //! graph walk on compressed codes (same graph, codes added afterwards), and
 //! `--synthetic N` replaces the trained embeddings by N clustered random
 //! unit vectors, to see what happens when the vectors no longer fit in cache.
+//! `--drift N` inserts N items from outside the build distribution into each
+//! quantised graph and compares recall before and after the codebook is
+//! learned again.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,6 +79,16 @@ struct Cli {
     /// trained embeddings; queries are perturbed cluster centres.
     #[arg(long)]
     synthetic: Option<usize>,
+    /// Insert this many items drawn away from the build data into each
+    /// quantised graph (one run per `--drift-mix` value) and measure recall
+    /// with the build-time codebook, after retraining it, and on f32.
+    #[arg(long)]
+    drift: Option<usize>,
+    /// How far the inserted items move from the trained ones: 0 is
+    /// in-distribution (perturbed copies), 1 is entirely along the
+    /// dimensions where the trained embeddings vary least.
+    #[arg(long, value_delimiter = ',', default_value = "0,0.25,0.5,1")]
+    drift_mix: Vec<f32>,
 }
 
 fn parse_quantization(s: &str) -> Result<Quantization> {
@@ -548,6 +561,132 @@ fn delete_bench(index: &Hnsw, data: &Data, cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// Drifted inserts: each new item mixes a random trained item with a random
+/// direction in the 8 dimensions where the trained items vary least, so for
+/// `mix > 0` its values fall outside the SQ8 ranges and away from the PQ
+/// centroids learned at build time.
+fn drift_bench(index: &Hnsw, data: &Data, cli: &Cli, quantizations: &[Quantization]) -> Result<()> {
+    let count = cli.drift.unwrap_or(0);
+    let dim = data.dim;
+    let n = index.len();
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let merge_threads = rankd::catalog::MergeConfig::default().threads;
+    let params = HnswParams {
+        m: cli.m,
+        ef_construction: cli.ef_construction,
+        metric: Metric::InnerProduct,
+        threads,
+        keep_pruned: cli.keep_pruned,
+        repair: cli.repair,
+        min_in_degree: cli.min_in_degree,
+        ..HnswParams::default()
+    };
+    // Per-dimension spread of the trained items.
+    let mut var = vec![0.0f64; dim];
+    let mut mean = vec![0.0f64; dim];
+    for v in data.items.chunks_exact(dim) {
+        for (m, &x) in mean.iter_mut().zip(v) {
+            *m += f64::from(x) / n as f64;
+        }
+    }
+    for v in data.items.chunks_exact(dim) {
+        for ((s, &m), &x) in var.iter_mut().zip(&mean).zip(v) {
+            *s += (f64::from(x) - m).powi(2) / n as f64;
+        }
+    }
+    let mut order: Vec<usize> = (0..dim).collect();
+    order.sort_by(|&a, &b| var[a].total_cmp(&var[b]));
+    let quiet = &order[..8.min(dim)];
+    println!(
+        "\nDrift: {count} inserted items; quiet dimensions {quiet:?} (std {:.3} to {:.3}; \
+         median std {:.3}); merges and retraining on {merge_threads} threads (the serving \
+         default); recall against exact search over all items, one thread.",
+        var[quiet[0]].sqrt(),
+        var[quiet[quiet.len() - 1]].sqrt(),
+        var[order[dim / 2]].sqrt(),
+    );
+    println!(
+        "| mix | codec | drift ratio | codebook | user q. recall@10 ef=64 | new-item q. recall@10 ef=32 | ef=64 | recall@{k} ef={k} | retrain (s) |",
+        k = cli.candidates
+    );
+    println!("|---:|---|---:|---|---:|---:|---:|---:|---:|");
+    for &mix in &cli.drift_mix {
+        let mut rng = Rng(0xD81F7 ^ u64::from(mix.to_bits()));
+        let mut new = vec![0.0f32; count * dim];
+        for v in new.chunks_exact_mut(dim) {
+            let j = (rng.next_f32() * n as f32) as usize % n;
+            let base = &data.items[j * dim..(j + 1) * dim];
+            let mut dir = vec![0.0f32; dim];
+            for &d in quiet {
+                dir[d] = rng.normal();
+            }
+            normalize(&mut dir);
+            for (d, x) in v.iter_mut().enumerate() {
+                *x = (1.0 - mix) * base[d]
+                    + mix * dir[d]
+                    + 0.05 * rng.normal() / (dim as f32).sqrt();
+            }
+            normalize(v);
+        }
+        let mut all = data.items.clone();
+        all.extend_from_slice(&new);
+        // Queries near new items, and the usual user queries.
+        let nq = data.queries.len() / dim;
+        let mut new_queries = vec![0.0f32; nq * dim];
+        for (i, q) in new_queries.chunks_exact_mut(dim).enumerate() {
+            let src = &new[(i * count / nq) * dim..][..dim];
+            for (x, &s) in q.iter_mut().zip(src) {
+                *x = s + 0.1 * rng.normal() / (dim as f32).sqrt();
+            }
+            normalize(q);
+        }
+        let users = Data {
+            dim,
+            items: all.clone(),
+            queries: data.queries.clone(),
+        };
+        let fresh = Data {
+            dim,
+            items: all,
+            queries: new_queries,
+        };
+        let k = cli.candidates;
+        let user_truth = ground_truth(&users, 10);
+        let new_truth = ground_truth(&fresh, k.max(10));
+        for &q in quantizations.iter().filter(|&&q| q != Quantization::None) {
+            let base = index.clone().with_quantization(q)?;
+            let grown = base.extend(&new, &params)?;
+            let drift = grown
+                .quantization_drift()
+                .expect("quantised index has a drift measure");
+            let start = Instant::now();
+            let retrained = grown.clone().retrain_quantization(merge_threads)?;
+            let retrain_s = start.elapsed().as_secs_f64();
+            let f32_walk = grown.clone().with_quantization(Quantization::None)?;
+            for (label, idx, t) in [
+                ("build-time", &grown, None),
+                ("retrained", &retrained, Some(retrain_s)),
+                ("(f32 walk)", &f32_walk, None),
+            ] {
+                println!(
+                    "| {mix} | {q:?} | {} | {label} | {:.4} | {:.4} | {:.4} | {:.4} | {} |",
+                    if t.is_some() || label == "(f32 walk)" {
+                        String::new()
+                    } else {
+                        format!("{:.2}", drift.ratio())
+                    },
+                    measure(idx, &users, &user_truth, 10, 64).recall,
+                    measure(idx, &fresh, &new_truth, 10, 32).recall,
+                    measure(idx, &fresh, &new_truth, 10, 64).recall,
+                    measure(idx, &fresh, &new_truth, k, k).recall,
+                    t.map_or(String::new(), |t| format!("{t:.2}")),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let data = match cli.synthetic {
@@ -664,6 +803,9 @@ fn main() -> Result<()> {
 
     if !cli.delete_fractions.is_empty() {
         delete_bench(&index, &data, &cli)?;
+    }
+    if cli.drift.is_some() {
+        drift_bench(&index, &data, &cli, &quantizations)?;
     }
 
     if !cli.m_sweep.is_empty() {

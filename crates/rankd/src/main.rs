@@ -95,6 +95,14 @@ struct EngineArgs {
     /// Threads a background merge uses.
     #[arg(long, default_value_t = MergeConfig::default().threads)]
     merge_threads: usize,
+    /// With --quantization: retrain the SQ8 ranges or PQ codebooks at a
+    /// merge once items inserted since they were learned quantise this many
+    /// times worse than the items they were learned from (0: never).
+    #[arg(long, default_value_t = MergeConfig::default().retrain_ratio)]
+    retrain_ratio: f32,
+    /// ... and at least this many items were inserted since.
+    #[arg(long, default_value_t = MergeConfig::default().retrain_min_items)]
+    retrain_min_items: usize,
 }
 
 #[derive(Args, Clone)]
@@ -178,6 +186,8 @@ impl EngineArgs {
                 threshold: self.merge_threshold,
                 max_delta: self.max_unmerged,
                 threads: self.merge_threads,
+                retrain_ratio: self.retrain_ratio,
+                retrain_min_items: self.retrain_min_items,
             },
             wal,
         };

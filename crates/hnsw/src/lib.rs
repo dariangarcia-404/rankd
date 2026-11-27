@@ -56,7 +56,7 @@ pub use brute::{exact_search, recall_at_k};
 pub use connectivity::LayerConnectivity;
 pub use distance::{Metric, dot, l2_squared, normalize};
 pub use io::LoadError;
-pub use quant::Quantization;
+pub use quant::{Quantization, QuantizationDrift};
 pub use search::SearchScratch;
 pub use segments::{Chunked, DeleteError, Merged, Segments};
 
@@ -250,6 +250,7 @@ impl Hnsw {
             index.quant = Some(Quantized {
                 codes: cb.encode_all(&index.vectors, dim).into_boxed_slice(),
                 codebook: std::sync::Arc::new(cb),
+                trained_below: index.next_label(),
             });
         }
         Ok(index)
@@ -273,6 +274,68 @@ impl Hnsw {
         self.quant = cb.map(|cb| Quantized {
             codes: cb.encode_all(&self.vectors, self.dim).into_boxed_slice(),
             codebook: std::sync::Arc::new(cb),
+            trained_below: self.next_label(),
+        });
+        Ok(self)
+    }
+
+    /// How well the codebook fits the vectors added (by
+    /// [`extend`](Self::extend) and merges) since it was learned: the mean
+    /// squared quantisation error of those vectors against that of the
+    /// vectors it was learned from, each over at most 8,192 evenly spaced
+    /// nodes. `None` without quantisation.
+    #[must_use]
+    pub fn quantization_drift(&self) -> Option<QuantizationDrift> {
+        const SAMPLE: usize = 8_192;
+        let q = self.quant.as_ref()?;
+        let len = q.codebook.code_len();
+        // Labels increase with the node index, so the new nodes are a suffix.
+        let split = match &self.labels {
+            None => (q.trained_below as usize).min(self.len),
+            Some(l) => l.partition_point(|&x| x < q.trained_below),
+        };
+        let mean = |nodes: std::ops::Range<usize>| -> f32 {
+            let n = nodes.len();
+            if n == 0 {
+                return 0.0;
+            }
+            let stride = n.div_ceil(SAMPLE);
+            let picked = nodes.step_by(stride);
+            let count = picked.len();
+            let sum: f64 = picked
+                .map(|i| {
+                    let v = &self.vectors[i * self.dim..(i + 1) * self.dim];
+                    f64::from(q.codebook.error(v, &q.codes[i * len..(i + 1) * len]))
+                })
+                .sum();
+            (sum / count as f64) as f32
+        };
+        Some(QuantizationDrift {
+            trained_error: mean(0..split),
+            new_error: mean(split..self.len),
+            new_items: self.len - split,
+        })
+    }
+
+    /// This index with its codebook learned again from all of its vectors
+    /// (same codec, on `threads` threads, 0 = all cores) and every vector
+    /// re-encoded. The graph is unchanged. Without quantisation, `self`.
+    pub fn retrain_quantization(mut self, threads: usize) -> Result<Self, BuildError> {
+        let kind = self.quantization();
+        let Some(cb) = Codebook::train(
+            kind,
+            &self.vectors,
+            self.dim,
+            HnswParams::default().seed,
+            build_threads(threads),
+        )?
+        else {
+            return Ok(self);
+        };
+        self.quant = Some(Quantized {
+            codes: cb.encode_all(&self.vectors, self.dim).into_boxed_slice(),
+            codebook: std::sync::Arc::new(cb),
+            trained_below: self.next_label(),
         });
         Ok(self)
     }
@@ -350,6 +413,7 @@ impl Hnsw {
             index.quant = Some(Quantized {
                 codebook: std::sync::Arc::clone(&q.codebook),
                 codes: codes.into_boxed_slice(),
+                trained_below: q.trained_below,
             });
         }
         let contiguous = self.labels.is_none()
