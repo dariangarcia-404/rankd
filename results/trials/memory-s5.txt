@@ -1,0 +1,154 @@
+== memory-s5 (try 1)
+before: 18:07  up 2 days, 20:55, 2 users, load averages: 2.48 3.22 3.56
+100000 items x 64 dims, 2000 queries (user-tower outputs), metric = cosine
+build: M=16 ef_construction=200 keep_pruned=true repair=true min_in_degree=4 on 18 threads: 0.56 s; layers 4; mean base-layer degree 25.6; unreachable from entry 0; vectors 25.6 MB + graph 14.1 MB
+memory bench files written to bench-results/trials/memory-files in 2.4 s
+
+=== f32: 100000 items; load 0.01 s; accounted 39.7 MB (397 B/item); RSS 10.4 MB before load, 50.4 MB after (+40.0 MB, 400 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=f32 k=10 ef=16 depth=16 recall=0.981100 p50_us=4.25 p99_us=7.33 mean_us=4.38 reads=0.0 rss_mb=40.03 accounted_mb=39.75
+|   16 |    16 |      0.9811 |      4.2 |      7.3 |            0.0 |
+TRIAL section=memory mode=f32 k=10 ef=32 depth=32 recall=0.992100 p50_us=6.96 p99_us=10.17 mean_us=7.05 reads=0.0 rss_mb=40.03 accounted_mb=39.75
+|   32 |    32 |      0.9921 |      7.0 |     10.2 |            0.0 |
+TRIAL section=memory mode=f32 k=10 ef=64 depth=64 recall=0.997100 p50_us=12.00 p99_us=16.38 mean_us=12.20 reads=0.0 rss_mb=40.03 accounted_mb=39.75
+|   64 |    64 |      0.9971 |     12.0 |     16.4 |            0.0 |
+TRIAL section=memory mode=f32 k=10 ef=128 depth=128 recall=0.999950 p50_us=22.08 p99_us=28.42 mean_us=22.35 reads=0.0 rss_mb=40.03 accounted_mb=39.75
+|  128 |   128 |      1.0000 |     22.1 |     28.4 |            0.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=f32 k=200 ef=200 depth=200 recall=0.997507 p50_us=33.46 p99_us=42.58 mean_us=33.73 reads=0.0 rss_mb=40.03 accounted_mb=39.75
+|  200 |   200 |      0.9975 |     33.5 |     42.6 |            0.0 |
+TRIAL section=memory mode=f32 k=200 ef=300 depth=300 recall=0.999360 p50_us=47.96 p99_us=59.79 mean_us=48.27 reads=0.0 rss_mb=40.03 accounted_mb=39.75
+|  300 |   300 |      0.9994 |     48.0 |     59.8 |            0.0 |
+TRIAL section=memory mode=f32 k=200 ef=400 depth=400 recall=0.999722 p50_us=62.46 p99_us=78.21 mean_us=62.86 reads=0.0 rss_mb=40.03 accounted_mb=39.75
+|  400 |   400 |      0.9997 |     62.5 |     78.2 |            0.0 |
+RSS after the queries: 54.8 MB (+44.5 MB over before load)
+
+=== sq8-resident: 100000 items; load 0.01 s; accounted 46.1 MB (461 B/item); RSS 10.3 MB before load, 56.8 MB after (+46.4 MB, 464 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-resident k=10 ef=16 depth=16 recall=0.979500 p50_us=4.33 p99_us=7.33 mean_us=4.49 reads=0.0 rss_mb=46.45 accounted_mb=46.15
+|   16 |    16 |      0.9795 |      4.3 |      7.3 |            0.0 |
+TRIAL section=memory mode=sq8-resident k=10 ef=32 depth=32 recall=0.991600 p50_us=7.00 p99_us=10.25 mean_us=7.11 reads=0.0 rss_mb=46.45 accounted_mb=46.15
+|   32 |    32 |      0.9916 |      7.0 |     10.2 |            0.0 |
+TRIAL section=memory mode=sq8-resident k=10 ef=64 depth=64 recall=0.997000 p50_us=12.38 p99_us=17.00 mean_us=12.58 reads=0.0 rss_mb=46.45 accounted_mb=46.15
+|   64 |    64 |      0.9970 |     12.4 |     17.0 |            0.0 |
+TRIAL section=memory mode=sq8-resident k=10 ef=128 depth=128 recall=1.000000 p50_us=22.88 p99_us=29.08 mean_us=23.13 reads=0.0 rss_mb=46.45 accounted_mb=46.15
+|  128 |   128 |      1.0000 |     22.9 |     29.1 |            0.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-resident k=200 ef=200 depth=200 recall=0.987705 p50_us=34.42 p99_us=43.29 mean_us=34.66 reads=0.0 rss_mb=46.45 accounted_mb=46.15
+|  200 |   200 |      0.9877 |     34.4 |     43.3 |            0.0 |
+TRIAL section=memory mode=sq8-resident k=200 ef=300 depth=300 recall=0.999372 p50_us=49.58 p99_us=61.46 mean_us=50.04 reads=0.0 rss_mb=46.45 accounted_mb=46.15
+|  300 |   300 |      0.9994 |     49.6 |     61.5 |            0.0 |
+TRIAL section=memory mode=sq8-resident k=200 ef=400 depth=400 recall=0.999727 p50_us=64.42 p99_us=79.08 mean_us=64.86 reads=0.0 rss_mb=46.45 accounted_mb=46.15
+|  400 |   400 |      0.9997 |     64.4 |     79.1 |            0.0 |
+RSS after the queries: 61.2 MB (+50.9 MB over before load)
+
+=== sq8-disk: 100000 items; load 0.01 s; accounted 20.4 MB (204 B/item); RSS 10.4 MB before load, 31.2 MB after (+20.8 MB, 208 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk k=10 ef=16 depth=16 recall=0.979500 p50_us=8.58 p99_us=11.96 mean_us=8.78 reads=16.0 rss_mb=20.84 accounted_mb=20.45
+|   16 |    16 |      0.9795 |      8.6 |     12.0 |           16.0 |
+TRIAL section=memory mode=sq8-disk k=10 ef=32 depth=32 recall=0.991600 p50_us=15.50 p99_us=20.71 mean_us=15.73 reads=32.0 rss_mb=20.84 accounted_mb=20.45
+|   32 |    32 |      0.9916 |     15.5 |     20.7 |           32.0 |
+TRIAL section=memory mode=sq8-disk k=10 ef=64 depth=64 recall=0.997000 p50_us=29.67 p99_us=37.38 mean_us=29.95 reads=64.0 rss_mb=20.84 accounted_mb=20.45
+|   64 |    64 |      0.9970 |     29.7 |     37.4 |           64.0 |
+TRIAL section=memory mode=sq8-disk k=10 ef=128 depth=128 recall=1.000000 p50_us=57.17 p99_us=70.96 mean_us=57.64 reads=128.0 rss_mb=20.84 accounted_mb=20.45
+|  128 |   128 |      1.0000 |     57.2 |     71.0 |          128.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk k=200 ef=200 depth=200 recall=0.987705 p50_us=90.67 p99_us=117.00 mean_us=92.15 reads=200.0 rss_mb=20.84 accounted_mb=20.45
+|  200 |   200 |      0.9877 |     90.7 |    117.0 |          200.0 |
+TRIAL section=memory mode=sq8-disk k=200 ef=300 depth=300 recall=0.999372 p50_us=131.38 p99_us=160.42 mean_us=132.68 reads=300.0 rss_mb=20.84 accounted_mb=20.45
+|  300 |   300 |      0.9994 |    131.4 |    160.4 |          300.0 |
+TRIAL section=memory mode=sq8-disk k=200 ef=400 depth=400 recall=0.999727 p50_us=173.83 p99_us=207.46 mean_us=175.30 reads=400.0 rss_mb=20.84 accounted_mb=20.45
+|  400 |   400 |      0.9997 |    173.8 |    207.5 |          400.0 |
+RSS after the queries: 35.6 MB (+25.2 MB over before load)
+
+=== sq8-disk2: 100000 items; load 0.01 s; accounted 20.4 MB (204 B/item); RSS 10.3 MB before load, 31.2 MB after (+20.9 MB, 209 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk2 k=10 ef=16 depth=16 recall=0.979500 p50_us=8.58 p99_us=12.29 mean_us=8.80 reads=16.0 rss_mb=20.86 accounted_mb=20.45
+|   16 |    16 |      0.9795 |      8.6 |     12.3 |           16.0 |
+TRIAL section=memory mode=sq8-disk2 k=10 ef=32 depth=20 recall=0.991600 p50_us=12.42 p99_us=17.75 mean_us=12.71 reads=20.0 rss_mb=20.86 accounted_mb=20.45
+|   32 |    20 |      0.9916 |     12.4 |     17.8 |           20.0 |
+TRIAL section=memory mode=sq8-disk2 k=10 ef=64 depth=20 recall=0.997000 p50_us=17.17 p99_us=22.21 mean_us=17.42 reads=20.0 rss_mb=20.86 accounted_mb=20.45
+|   64 |    20 |      0.9970 |     17.2 |     22.2 |           20.0 |
+TRIAL section=memory mode=sq8-disk2 k=10 ef=128 depth=20 recall=1.000000 p50_us=27.08 p99_us=33.83 mean_us=27.33 reads=20.0 rss_mb=20.86 accounted_mb=20.45
+|  128 |    20 |      1.0000 |     27.1 |     33.8 |           20.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk2 k=200 ef=200 depth=200 recall=0.987705 p50_us=88.58 p99_us=110.58 mean_us=89.38 reads=200.0 rss_mb=20.86 accounted_mb=20.45
+|  200 |   200 |      0.9877 |     88.6 |    110.6 |          200.0 |
+TRIAL section=memory mode=sq8-disk2 k=200 ef=300 depth=300 recall=0.999372 p50_us=132.21 p99_us=172.71 mean_us=134.51 reads=300.0 rss_mb=20.86 accounted_mb=20.45
+|  300 |   300 |      0.9994 |    132.2 |    172.7 |          300.0 |
+TRIAL section=memory mode=sq8-disk2 k=200 ef=400 depth=400 recall=0.999727 p50_us=174.50 p99_us=210.33 mean_us=176.38 reads=400.0 rss_mb=20.86 accounted_mb=20.45
+|  400 |   400 |      0.9997 |    174.5 |    210.3 |          400.0 |
+RSS after the queries: 35.6 MB (+25.2 MB over before load)
+
+=== sq8-codes: 100000 items; load 0.01 s; accounted 20.4 MB (204 B/item); RSS 10.3 MB before load, 31.2 MB after (+20.8 MB, 208 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-codes k=10 ef=16 depth=16 recall=0.955900 p50_us=4.12 p99_us=7.08 mean_us=4.29 reads=0.0 rss_mb=20.82 accounted_mb=20.45
+|   16 |    16 |      0.9559 |      4.1 |      7.1 |            0.0 |
+TRIAL section=memory mode=sq8-codes k=10 ef=32 depth=32 recall=0.966550 p50_us=6.71 p99_us=9.96 mean_us=6.83 reads=0.0 rss_mb=20.82 accounted_mb=20.45
+|   32 |    32 |      0.9666 |      6.7 |     10.0 |            0.0 |
+TRIAL section=memory mode=sq8-codes k=10 ef=64 depth=64 recall=0.971300 p50_us=11.62 p99_us=16.17 mean_us=11.87 reads=0.0 rss_mb=20.82 accounted_mb=20.45
+|   64 |    64 |      0.9713 |     11.6 |     16.2 |            0.0 |
+TRIAL section=memory mode=sq8-codes k=10 ef=128 depth=128 recall=0.974200 p50_us=21.21 p99_us=27.46 mean_us=21.48 reads=0.0 rss_mb=20.82 accounted_mb=20.45
+|  128 |   128 |      0.9742 |     21.2 |     27.5 |            0.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-codes k=200 ef=200 depth=200 recall=0.987705 p50_us=32.21 p99_us=40.38 mean_us=32.50 reads=0.0 rss_mb=20.82 accounted_mb=20.45
+|  200 |   200 |      0.9877 |     32.2 |     40.4 |            0.0 |
+TRIAL section=memory mode=sq8-codes k=200 ef=300 depth=300 recall=0.988620 p50_us=46.21 p99_us=56.92 mean_us=46.57 reads=0.0 rss_mb=20.82 accounted_mb=20.45
+|  300 |   300 |      0.9886 |     46.2 |     56.9 |            0.0 |
+TRIAL section=memory mode=sq8-codes k=200 ef=400 depth=400 recall=0.988822 p50_us=59.83 p99_us=72.21 mean_us=60.23 reads=0.0 rss_mb=20.82 accounted_mb=20.45
+|  400 |   400 |      0.9888 |     59.8 |     72.2 |            0.0 |
+RSS after the queries: 35.6 MB (+25.2 MB over before load)
+
+=== pq32-disk: 100000 items; load 0.01 s; accounted 17.3 MB (173 B/item); RSS 10.3 MB before load, 24.8 MB after (+14.5 MB, 145 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=pq32-disk k=10 ef=16 depth=16 recall=0.708950 p50_us=14.46 p99_us=19.21 mean_us=14.71 reads=16.0 rss_mb=14.50 accounted_mb=17.31
+|   16 |    16 |      0.7090 |     14.5 |     19.2 |           16.0 |
+TRIAL section=memory mode=pq32-disk k=10 ef=32 depth=32 recall=0.885650 p50_us=22.08 p99_us=28.25 mean_us=22.31 reads=32.0 rss_mb=14.50 accounted_mb=17.31
+|   32 |    32 |      0.8857 |     22.1 |     28.2 |           32.0 |
+TRIAL section=memory mode=pq32-disk k=10 ef=64 depth=64 recall=0.972350 p50_us=36.92 p99_us=44.79 mean_us=37.25 reads=64.0 rss_mb=14.50 accounted_mb=17.31
+|   64 |    64 |      0.9724 |     36.9 |     44.8 |           64.0 |
+TRIAL section=memory mode=pq32-disk k=10 ef=128 depth=128 recall=0.996550 p50_us=65.71 p99_us=84.17 mean_us=66.38 reads=128.0 rss_mb=14.50 accounted_mb=17.31
+|  128 |   128 |      0.9966 |     65.7 |     84.2 |          128.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=pq32-disk k=200 ef=200 depth=200 recall=0.803105 p50_us=98.79 p99_us=121.08 mean_us=99.47 reads=200.0 rss_mb=14.50 accounted_mb=17.31
+|  200 |   200 |      0.8031 |     98.8 |    121.1 |          200.0 |
+TRIAL section=memory mode=pq32-disk k=200 ef=300 depth=300 recall=0.928940 p50_us=143.67 p99_us=171.79 mean_us=144.50 reads=300.0 rss_mb=14.50 accounted_mb=17.31
+|  300 |   300 |      0.9289 |    143.7 |    171.8 |          300.0 |
+TRIAL section=memory mode=pq32-disk k=200 ef=400 depth=400 recall=0.971217 p50_us=187.54 p99_us=223.79 mean_us=188.73 reads=400.0 rss_mb=14.50 accounted_mb=17.31
+|  400 |   400 |      0.9712 |    187.5 |    223.8 |          400.0 |
+RSS after the queries: 29.3 MB (+18.9 MB over before load)
+
+=== pq16-codes: 100000 items; load 0.01 s; accounted 15.7 MB (157 B/item); RSS 10.3 MB before load, 26.3 MB after (+16.0 MB, 160 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=pq16-codes k=10 ef=16 depth=16 recall=0.251950 p50_us=8.79 p99_us=14.42 mean_us=9.16 reads=0.0 rss_mb=16.02 accounted_mb=15.71
+|   16 |    16 |      0.2520 |      8.8 |     14.4 |            0.0 |
+TRIAL section=memory mode=pq16-codes k=10 ef=32 depth=32 recall=0.247400 p50_us=12.21 p99_us=19.42 mean_us=12.63 reads=0.0 rss_mb=16.02 accounted_mb=15.71
+|   32 |    32 |      0.2474 |     12.2 |     19.4 |            0.0 |
+TRIAL section=memory mode=pq16-codes k=10 ef=64 depth=64 recall=0.241050 p50_us=18.08 p99_us=27.04 mean_us=18.41 reads=0.0 rss_mb=16.02 accounted_mb=15.71
+|   64 |    64 |      0.2411 |     18.1 |     27.0 |            0.0 |
+TRIAL section=memory mode=pq16-codes k=10 ef=128 depth=128 recall=0.237750 p50_us=30.92 p99_us=43.42 mean_us=31.21 reads=0.0 rss_mb=16.02 accounted_mb=15.71
+|  128 |   128 |      0.2378 |     30.9 |     43.4 |            0.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=pq16-codes k=200 ef=200 depth=200 recall=0.549063 p50_us=42.92 p99_us=58.04 mean_us=43.13 reads=0.0 rss_mb=16.02 accounted_mb=15.71
+|  200 |   200 |      0.5491 |     42.9 |     58.0 |            0.0 |
+TRIAL section=memory mode=pq16-codes k=200 ef=300 depth=300 recall=0.540237 p50_us=59.29 p99_us=72.71 mean_us=59.18 reads=0.0 rss_mb=16.02 accounted_mb=15.71
+|  300 |   300 |      0.5402 |     59.3 |     72.7 |            0.0 |
+TRIAL section=memory mode=pq16-codes k=200 ef=400 depth=400 recall=0.536495 p50_us=75.04 p99_us=89.75 mean_us=74.79 reads=0.0 rss_mb=16.02 accounted_mb=15.71
+|  400 |   400 |      0.5365 |     75.0 |     89.8 |            0.0 |
+RSS after the queries: 30.8 MB (+20.5 MB over before load)
+after: 18:07  up 2 days, 20:55, 2 users, load averages: 2.40 3.18 3.54
+other cpu max / llm cpu max during the run: 204 0

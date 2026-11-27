@@ -1,0 +1,124 @@
+== drift-s2 (try 1)
+before: 17:51  up 2 days, 20:39, 2 users, load averages: 2.76 3.35 3.92
+100000 items x 64 dims, 2000 queries (user-tower outputs), metric = cosine
+build: M=16 ef_construction=200 keep_pruned=true repair=true min_in_degree=4 on 18 threads: 0.60 s; layers 6; mean base-layer degree 25.6; unreachable from entry 0; vectors 25.6 MB + graph 14.2 MB
+
+=== walk on Sq8: codes 6.4 MB (64 B/item), codebook 0.5 KB, trained+encoded in 0.00 s; walk working set 206 B/item (graph 142 + codes), resident 462 B/item (f32 256 + graph + codes)
+TRIAL section=quantization codec=Sq8 k=10 ef=64 recall=0.997350 p50_us=13.54 p99_us=19.83 mean_us=13.79
+
+k = 10, single thread, Sq8:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 64           |    0.9973 |      13.5 |      19.8 |      13.8 |        72496 |
+TRIAL section=quantization codec=Sq8 k=200 ef=200 recall=0.987582 p50_us=37.62 p99_us=47.79 mean_us=37.99
+
+k = 200 (serving candidate set), single thread, Sq8:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.9876 |      37.6 |      47.8 |      38.0 |        26326 |
+
+=== walk on Pq { subspaces: 32 }: codes 3.2 MB (32 B/item), codebook 65.5 KB, trained+encoded in 1.39 s; walk working set 174 B/item (graph 142 + codes), resident 430 B/item (f32 256 + graph + codes)
+TRIAL section=quantization codec=Pq{subspaces:32} k=10 ef=64 recall=0.972950 p50_us=18.92 p99_us=25.42 mean_us=19.14
+
+k = 10, single thread, Pq { subspaces: 32 }:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 64           |    0.9730 |      18.9 |      25.4 |      19.1 |        52254 |
+TRIAL section=quantization codec=Pq{subspaces:32} k=200 ef=200 recall=0.800722 p50_us=42.83 p99_us=53.00 mean_us=43.13
+
+k = 200 (serving candidate set), single thread, Pq { subspaces: 32 }:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.8007 |      42.8 |      53.0 |      43.1 |        23184 |
+
+=== walk on Pq { subspaces: 16 }: codes 1.6 MB (16 B/item), codebook 65.5 KB, trained+encoded in 0.90 s; walk working set 158 B/item (graph 142 + codes), resident 414 B/item (f32 256 + graph + codes)
+TRIAL section=quantization codec=Pq{subspaces:16} k=10 ef=64 recall=0.674350 p50_us=18.62 p99_us=25.46 mean_us=19.00
+
+k = 10, single thread, Pq { subspaces: 16 }:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 64           |    0.6744 |      18.6 |      25.5 |      19.0 |        52644 |
+TRIAL section=quantization codec=Pq{subspaces:16} k=200 ef=200 recall=0.539137 p50_us=44.62 p99_us=56.17 mean_us=44.58
+
+k = 200 (serving candidate set), single thread, Pq { subspaces: 16 }:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.5391 |      44.6 |      56.2 |      44.6 |        22432 |
+
+Drift: 10000 inserted items; quiet dimensions [38, 5, 28, 23, 21, 24, 42, 58] (std 0.062 to 0.071; median std 0.097); merges and retraining on 2 threads (the serving default); recall against exact search over all items, one thread.
+| mix | codec | drift ratio | codebook | user q. recall@10 ef=64 | new-item q. recall@10 ef=32 | ef=64 | recall@200 ef=200 | retrain (s) |
+|---:|---|---:|---|---:|---:|---:|---:|---:|
+| 0 | Sq8 | 1.00 | build-time | 0.9969 | 0.9978 | 0.9985 | 0.9792 |  |
+TRIAL section=drift mix=0 codec=Sq8 codebook=build-time user_recall10_ef64=0.996900 new_recall10_ef32=0.997800 new_recall10_ef64=0.998450 new_recall_k_efk=0.979242 drift_ratio=1.0009
+| 0 | Sq8 |  | retrained | 0.9969 | 0.9978 | 0.9985 | 0.9793 | 0.01 |
+TRIAL section=drift mix=0 codec=Sq8 codebook=retrained user_recall10_ef64=0.996900 new_recall10_ef32=0.997750 new_recall10_ef64=0.998450 new_recall_k_efk=0.979290 retrain_s=0.006
+| 0 | Sq8 |  | (f32 walk) | 0.9969 | 0.9978 | 0.9985 | 0.9989 |  |
+TRIAL section=drift mix=0 codec=Sq8 codebook=f32_walk user_recall10_ef64=0.996950 new_recall10_ef32=0.997800 new_recall10_ef64=0.998450 new_recall_k_efk=0.998870
+| 0 | Pq { subspaces: 32 } | 1.02 | build-time | 0.9724 | 0.9414 | 0.9876 | 0.8241 |  |
+TRIAL section=drift mix=0 codec=Pq{subspaces:32} codebook=build-time user_recall10_ef64=0.972350 new_recall10_ef32=0.941400 new_recall10_ef64=0.987550 new_recall_k_efk=0.824113 drift_ratio=1.0227
+| 0 | Pq { subspaces: 32 } |  | retrained | 0.9635 | 0.9426 | 0.9851 | 0.8248 | 4.10 |
+TRIAL section=drift mix=0 codec=Pq{subspaces:32} codebook=retrained user_recall10_ef64=0.963500 new_recall10_ef32=0.942550 new_recall10_ef64=0.985100 new_recall_k_efk=0.824825 retrain_s=4.104
+| 0 | Pq { subspaces: 32 } |  | (f32 walk) | 0.9969 | 0.9978 | 0.9985 | 0.9989 |  |
+TRIAL section=drift mix=0 codec=Pq{subspaces:32} codebook=f32_walk user_recall10_ef64=0.996950 new_recall10_ef32=0.997800 new_recall10_ef64=0.998450 new_recall_k_efk=0.998870
+| 0 | Pq { subspaces: 16 } | 1.02 | build-time | 0.6834 | 0.6465 | 0.7745 | 0.5870 |  |
+TRIAL section=drift mix=0 codec=Pq{subspaces:16} codebook=build-time user_recall10_ef64=0.683400 new_recall10_ef32=0.646450 new_recall10_ef64=0.774500 new_recall_k_efk=0.587043 drift_ratio=1.0194
+| 0 | Pq { subspaces: 16 } |  | retrained | 0.6280 | 0.6500 | 0.7766 | 0.5893 | 2.80 |
+TRIAL section=drift mix=0 codec=Pq{subspaces:16} codebook=retrained user_recall10_ef64=0.628000 new_recall10_ef32=0.650050 new_recall10_ef64=0.776550 new_recall_k_efk=0.589290 retrain_s=2.803
+| 0 | Pq { subspaces: 16 } |  | (f32 walk) | 0.9969 | 0.9978 | 0.9985 | 0.9989 |  |
+TRIAL section=drift mix=0 codec=Pq{subspaces:16} codebook=f32_walk user_recall10_ef64=0.996950 new_recall10_ef32=0.997800 new_recall10_ef64=0.998450 new_recall_k_efk=0.998870
+| 0.25 | Sq8 | 8.04 | build-time | 0.9580 | 0.9955 | 0.9972 | 0.9783 |  |
+TRIAL section=drift mix=0.25 codec=Sq8 codebook=build-time user_recall10_ef64=0.957950 new_recall10_ef32=0.995500 new_recall10_ef64=0.997150 new_recall_k_efk=0.978285 drift_ratio=8.0387
+| 0.25 | Sq8 |  | retrained | 0.9578 | 0.9961 | 0.9968 | 0.9785 | 0.00 |
+TRIAL section=drift mix=0.25 codec=Sq8 codebook=retrained user_recall10_ef64=0.957750 new_recall10_ef32=0.996100 new_recall10_ef64=0.996750 new_recall_k_efk=0.978477 retrain_s=0.003
+| 0.25 | Sq8 |  | (f32 walk) | 0.9580 | 0.9961 | 0.9973 | 0.9980 |  |
+TRIAL section=drift mix=0.25 codec=Sq8 codebook=f32_walk user_recall10_ef64=0.958000 new_recall10_ef32=0.996050 new_recall10_ef64=0.997250 new_recall_k_efk=0.998017
+| 0.25 | Pq { subspaces: 32 } | 2.22 | build-time | 0.9398 | 0.9387 | 0.9811 | 0.8213 |  |
+TRIAL section=drift mix=0.25 codec=Pq{subspaces:32} codebook=build-time user_recall10_ef64=0.939750 new_recall10_ef32=0.938700 new_recall10_ef64=0.981100 new_recall_k_efk=0.821272 drift_ratio=2.2167
+| 0.25 | Pq { subspaces: 32 } |  | retrained | 0.9434 | 0.9408 | 0.9875 | 0.8225 | 4.18 |
+TRIAL section=drift mix=0.25 codec=Pq{subspaces:32} codebook=retrained user_recall10_ef64=0.943350 new_recall10_ef32=0.940750 new_recall10_ef64=0.987500 new_recall_k_efk=0.822535 retrain_s=4.183
+| 0.25 | Pq { subspaces: 32 } |  | (f32 walk) | 0.9580 | 0.9961 | 0.9973 | 0.9980 |  |
+TRIAL section=drift mix=0.25 codec=Pq{subspaces:32} codebook=f32_walk user_recall10_ef64=0.958000 new_recall10_ef32=0.996050 new_recall10_ef64=0.997250 new_recall_k_efk=0.998017
+| 0.25 | Pq { subspaces: 16 } | 1.54 | build-time | 0.6277 | 0.6225 | 0.7501 | 0.5788 |  |
+TRIAL section=drift mix=0.25 codec=Pq{subspaces:16} codebook=build-time user_recall10_ef64=0.627750 new_recall10_ef32=0.622500 new_recall10_ef64=0.750050 new_recall_k_efk=0.578845 drift_ratio=1.5447
+| 0.25 | Pq { subspaces: 16 } |  | retrained | 0.6159 | 0.6363 | 0.7638 | 0.5777 | 2.86 |
+TRIAL section=drift mix=0.25 codec=Pq{subspaces:16} codebook=retrained user_recall10_ef64=0.615850 new_recall10_ef32=0.636300 new_recall10_ef64=0.763850 new_recall_k_efk=0.577700 retrain_s=2.865
+| 0.25 | Pq { subspaces: 16 } |  | (f32 walk) | 0.9580 | 0.9961 | 0.9973 | 0.9980 |  |
+TRIAL section=drift mix=0.25 codec=Pq{subspaces:16} codebook=f32_walk user_recall10_ef64=0.958000 new_recall10_ef32=0.996050 new_recall10_ef64=0.997250 new_recall_k_efk=0.998015
+| 0.5 | Sq8 | 850.42 | build-time | 0.6501 | 0.7095 | 0.7732 | 0.7314 |  |
+TRIAL section=drift mix=0.5 codec=Sq8 codebook=build-time user_recall10_ef64=0.650100 new_recall10_ef32=0.709550 new_recall10_ef64=0.773150 new_recall_k_efk=0.731410 drift_ratio=850.4244
+| 0.5 | Sq8 |  | retrained | 0.7997 | 0.9895 | 0.9931 | 0.9693 | 0.00 |
+TRIAL section=drift mix=0.5 codec=Sq8 codebook=retrained user_recall10_ef64=0.799650 new_recall10_ef32=0.989450 new_recall10_ef64=0.993100 new_recall_k_efk=0.969255 retrain_s=0.003
+| 0.5 | Sq8 |  | (f32 walk) | 0.8008 | 0.9896 | 0.9931 | 0.9865 |  |
+TRIAL section=drift mix=0.5 codec=Sq8 codebook=f32_walk user_recall10_ef64=0.800800 new_recall10_ef32=0.989550 new_recall10_ef64=0.993100 new_recall_k_efk=0.986482
+| 0.5 | Pq { subspaces: 32 } | 23.68 | build-time | 0.4348 | 0.2505 | 0.2988 | 0.5854 |  |
+TRIAL section=drift mix=0.5 codec=Pq{subspaces:32} codebook=build-time user_recall10_ef64=0.434800 new_recall10_ef32=0.250450 new_recall10_ef64=0.298750 new_recall_k_efk=0.585445 drift_ratio=23.6763
+| 0.5 | Pq { subspaces: 32 } |  | retrained | 0.7760 | 0.9765 | 0.9884 | 0.8217 | 4.11 |
+TRIAL section=drift mix=0.5 codec=Pq{subspaces:32} codebook=retrained user_recall10_ef64=0.776000 new_recall10_ef32=0.976500 new_recall10_ef64=0.988350 new_recall_k_efk=0.821708 retrain_s=4.110
+| 0.5 | Pq { subspaces: 32 } |  | (f32 walk) | 0.8006 | 0.9895 | 0.9931 | 0.9864 |  |
+TRIAL section=drift mix=0.5 codec=Pq{subspaces:32} codebook=f32_walk user_recall10_ef64=0.800600 new_recall10_ef32=0.989450 new_recall10_ef64=0.993050 new_recall_k_efk=0.986447
+| 0.5 | Pq { subspaces: 16 } | 5.31 | build-time | 0.2431 | 0.1035 | 0.1276 | 0.3955 |  |
+TRIAL section=drift mix=0.5 codec=Pq{subspaces:16} codebook=build-time user_recall10_ef64=0.243050 new_recall10_ef32=0.103500 new_recall10_ef64=0.127600 new_recall_k_efk=0.395513 drift_ratio=5.3127
+| 0.5 | Pq { subspaces: 16 } |  | retrained | 0.6203 | 0.8970 | 0.9595 | 0.5984 | 2.84 |
+TRIAL section=drift mix=0.5 codec=Pq{subspaces:16} codebook=retrained user_recall10_ef64=0.620300 new_recall10_ef32=0.896950 new_recall10_ef64=0.959450 new_recall_k_efk=0.598445 retrain_s=2.842
+| 0.5 | Pq { subspaces: 16 } |  | (f32 walk) | 0.8008 | 0.9897 | 0.9933 | 0.9865 |  |
+TRIAL section=drift mix=0.5 codec=Pq{subspaces:16} codebook=f32_walk user_recall10_ef64=0.800800 new_recall10_ef32=0.989700 new_recall10_ef64=0.993250 new_recall_k_efk=0.986540
+| 1 | Sq8 | 3820.88 | build-time | 0.3187 | 0.6119 | 0.7880 | 0.6110 |  |
+TRIAL section=drift mix=1 codec=Sq8 codebook=build-time user_recall10_ef64=0.318750 new_recall10_ef32=0.611850 new_recall10_ef64=0.788000 new_recall_k_efk=0.611047 drift_ratio=3820.8809
+| 1 | Sq8 |  | retrained | 0.5794 | 0.9990 | 0.9995 | 0.9908 | 0.00 |
+TRIAL section=drift mix=1 codec=Sq8 codebook=retrained user_recall10_ef64=0.579400 new_recall10_ef32=0.999000 new_recall10_ef64=0.999500 new_recall_k_efk=0.990772 retrain_s=0.003
+| 1 | Sq8 |  | (f32 walk) | 0.5801 | 0.9980 | 0.9990 | 1.0000 |  |
+TRIAL section=drift mix=1 codec=Sq8 codebook=f32_walk user_recall10_ef64=0.580100 new_recall10_ef32=0.998000 new_recall10_ef64=0.999000 new_recall_k_efk=0.999992
+| 1 | Pq { subspaces: 32 } | 69.28 | build-time | 0.1054 | 0.5334 | 0.7194 | 0.5481 |  |
+TRIAL section=drift mix=1 codec=Pq{subspaces:32} codebook=build-time user_recall10_ef64=0.105400 new_recall10_ef32=0.533400 new_recall10_ef64=0.719350 new_recall_k_efk=0.548143 drift_ratio=69.2783
+| 1 | Pq { subspaces: 32 } |  | retrained | 0.6049 | 0.9717 | 0.9951 | 0.8894 | 4.21 |
+TRIAL section=drift mix=1 codec=Pq{subspaces:32} codebook=retrained user_recall10_ef64=0.604850 new_recall10_ef32=0.971650 new_recall10_ef64=0.995100 new_recall_k_efk=0.889353 retrain_s=4.214
+| 1 | Pq { subspaces: 32 } |  | (f32 walk) | 0.5866 | 0.9980 | 0.9990 | 1.0000 |  |
+TRIAL section=drift mix=1 codec=Pq{subspaces:32} codebook=f32_walk user_recall10_ef64=0.586600 new_recall10_ef32=0.998000 new_recall10_ef64=0.999000 new_recall_k_efk=0.999992
+| 1 | Pq { subspaces: 16 } | 11.72 | build-time | 0.0533 | 0.5156 | 0.7081 | 0.5390 |  |
+TRIAL section=drift mix=1 codec=Pq{subspaces:16} codebook=build-time user_recall10_ef64=0.053350 new_recall10_ef32=0.515650 new_recall10_ef64=0.708100 new_recall_k_efk=0.538980 drift_ratio=11.7195
+| 1 | Pq { subspaces: 16 } |  | retrained | 0.6045 | 0.8921 | 0.9680 | 0.8211 | 2.92 |
+TRIAL section=drift mix=1 codec=Pq{subspaces:16} codebook=retrained user_recall10_ef64=0.604500 new_recall10_ef32=0.892100 new_recall10_ef64=0.967950 new_recall_k_efk=0.821055 retrain_s=2.924
+| 1 | Pq { subspaces: 16 } |  | (f32 walk) | 0.5791 | 0.9985 | 0.9990 | 1.0000 |  |
+TRIAL section=drift mix=1 codec=Pq{subspaces:16} codebook=f32_walk user_recall10_ef64=0.579100 new_recall10_ef32=0.998500 new_recall10_ef64=0.999000 new_recall_k_efk=0.999992
+after: 17:52  up 2 days, 20:40, 2 users, load averages: 3.60 3.57 3.97
+other cpu max / llm cpu max during the run: 168 0

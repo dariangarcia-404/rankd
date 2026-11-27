@@ -1,0 +1,86 @@
+== deletes-s3 (try 1)
+before: 17:57  up 2 days, 20:45, 2 users, load averages: 2.89 3.34 3.75
+100000 items x 64 dims, 2000 queries (user-tower outputs), metric = cosine
+build: M=16 ef_construction=200 keep_pruned=true repair=true min_in_degree=4 on 18 threads: 0.55 s; layers 5; mean base-layer degree 25.6; unreachable from entry 0; vectors 25.6 MB + graph 14.2 MB
+
+=== walk on None: codes 0.0 MB (0 B/item), codebook 0.0 KB, trained+encoded in 0.00 s; walk working set 398 B/item (graph 142 + f32 vectors), resident 398 B/item (f32 256 + graph + codes)
+TRIAL section=quantization codec=None k=10 ef=64 recall=0.998300 p50_us=13.38 p99_us=18.29 mean_us=13.50
+
+k = 10, single thread, None:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 64           |    0.9983 |      13.4 |      18.3 |      13.5 |        74048 |
+| exact (scan) |    1.0000 |     348.3 |     366.6 |     346.4 |         2887 |
+TRIAL section=quantization codec=None k=200 ef=200 recall=0.997167 p50_us=34.33 p99_us=42.75 mean_us=34.62
+
+k = 200 (serving candidate set), single thread, None:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.9972 |      34.3 |      42.8 |      34.6 |        28882 |
+| exact (scan) |    1.0000 |     394.8 |     413.5 |     394.8 |         2533 |
+
+Deletes (recall against exact search over the surviving items; one thread; compaction and fresh build on 18 threads):
+| deleted | index | recall@10 ef=64 | p50 / p99 µs | recall@200 ef=200 | p50 / p99 µs | time (s) |
+|---:|---|---:|---:|---:|---:|---:|
+TRIAL section=deletes fraction=0.01 index=tombstones k=10 ef=64 recall=0.998300 p50_us=12.17 p99_us=17.38 mean_us=12.30 time_s=0.003
+TRIAL section=deletes fraction=0.01 index=tombstones k=200 ef=200 recall=0.997172 p50_us=33.38 p99_us=41.71 mean_us=33.68 time_s=0.003
+| 1% (983) | tombstones | 0.9983 | 12.2 / 17.4 | 0.9972 | 33.4 / 41.7 | 0.00 |
+TRIAL section=deletes fraction=0.01 index=compacted k=10 ef=64 recall=0.998300 p50_us=12.04 p99_us=17.08 mean_us=12.17 time_s=0.047
+TRIAL section=deletes fraction=0.01 index=compacted k=200 ef=200 recall=0.997245 p50_us=33.42 p99_us=41.17 mean_us=33.66 time_s=0.047
+| 1% (983) | compacted | 0.9983 | 12.0 / 17.1 | 0.9972 | 33.4 / 41.2 | 0.05 |
+TRIAL section=deletes fraction=0.01 index=fresh_build k=10 ef=64 recall=0.997450 p50_us=12.25 p99_us=18.12 mean_us=12.47 time_s=0.541
+TRIAL section=deletes fraction=0.01 index=fresh_build k=200 ef=200 recall=0.997700 p50_us=33.50 p99_us=44.12 mean_us=33.84 time_s=0.541
+| 1% (983) | fresh build | 0.9974 | 12.2 / 18.1 | 0.9977 | 33.5 / 44.1 | 0.54 |
+|  | compacted graph: 99017 nodes, vectors 25.3 MB, graph 14.0 MB, all layers strongly connected: true | | | | | |
+TRIAL section=deletes fraction=0.05 index=tombstones k=10 ef=64 recall=0.998850 p50_us=12.79 p99_us=17.92 mean_us=12.89 time_s=0.002
+TRIAL section=deletes fraction=0.05 index=tombstones k=200 ef=200 recall=0.997267 p50_us=34.62 p99_us=43.46 mean_us=34.97 time_s=0.002
+| 5% (5057) | tombstones | 0.9989 | 12.8 / 17.9 | 0.9973 | 34.6 / 43.5 | 0.00 |
+TRIAL section=deletes fraction=0.05 index=compacted k=10 ef=64 recall=0.998950 p50_us=12.42 p99_us=17.38 mean_us=12.56 time_s=0.060
+TRIAL section=deletes fraction=0.05 index=compacted k=200 ef=200 recall=0.997615 p50_us=34.29 p99_us=42.29 mean_us=34.64 time_s=0.060
+| 5% (5057) | compacted | 0.9990 | 12.4 / 17.4 | 0.9976 | 34.3 / 42.3 | 0.06 |
+TRIAL section=deletes fraction=0.05 index=fresh_build k=10 ef=64 recall=0.998450 p50_us=12.42 p99_us=16.83 mean_us=12.49 time_s=0.515
+TRIAL section=deletes fraction=0.05 index=fresh_build k=200 ef=200 recall=0.997357 p50_us=33.79 p99_us=41.21 mean_us=34.01 time_s=0.515
+| 5% (5057) | fresh build | 0.9984 | 12.4 / 16.8 | 0.9974 | 33.8 / 41.2 | 0.51 |
+|  | compacted graph: 94943 nodes, vectors 24.3 MB, graph 13.4 MB, all layers strongly connected: true | | | | | |
+TRIAL section=deletes fraction=0.1 index=tombstones k=10 ef=64 recall=0.998850 p50_us=13.33 p99_us=18.33 mean_us=13.43 time_s=0.003
+TRIAL section=deletes fraction=0.1 index=tombstones k=200 ef=200 recall=0.997512 p50_us=36.54 p99_us=45.83 mean_us=36.79 time_s=0.003
+| 10% (10119) | tombstones | 0.9989 | 13.3 / 18.3 | 0.9975 | 36.5 / 45.8 | 0.00 |
+TRIAL section=deletes fraction=0.1 index=compacted k=10 ef=64 recall=0.998300 p50_us=12.50 p99_us=17.62 mean_us=12.57 time_s=0.071
+TRIAL section=deletes fraction=0.1 index=compacted k=200 ef=200 recall=0.997830 p50_us=34.54 p99_us=43.71 mean_us=34.85 time_s=0.071
+| 10% (10119) | compacted | 0.9983 | 12.5 / 17.6 | 0.9978 | 34.5 / 43.7 | 0.07 |
+TRIAL section=deletes fraction=0.1 index=fresh_build k=10 ef=64 recall=0.999100 p50_us=12.42 p99_us=18.67 mean_us=12.60 time_s=0.480
+TRIAL section=deletes fraction=0.1 index=fresh_build k=200 ef=200 recall=0.997815 p50_us=33.79 p99_us=41.62 mean_us=34.09 time_s=0.480
+| 10% (10119) | fresh build | 0.9991 | 12.4 / 18.7 | 0.9978 | 33.8 / 41.6 | 0.48 |
+|  | compacted graph: 89881 nodes, vectors 23.0 MB, graph 12.7 MB, all layers strongly connected: true | | | | | |
+TRIAL section=deletes fraction=0.15 index=tombstones k=10 ef=64 recall=0.998800 p50_us=14.25 p99_us=19.04 mean_us=14.36 time_s=0.005
+TRIAL section=deletes fraction=0.15 index=tombstones k=200 ef=200 recall=0.997495 p50_us=38.58 p99_us=48.08 mean_us=38.86 time_s=0.005
+| 15% (15170) | tombstones | 0.9988 | 14.2 / 19.0 | 0.9975 | 38.6 / 48.1 | 0.00 |
+TRIAL section=deletes fraction=0.15 index=compacted k=10 ef=64 recall=0.997900 p50_us=12.79 p99_us=18.25 mean_us=12.90 time_s=0.073
+TRIAL section=deletes fraction=0.15 index=compacted k=200 ef=200 recall=0.997645 p50_us=34.92 p99_us=46.21 mean_us=35.22 time_s=0.073
+| 15% (15170) | compacted | 0.9979 | 12.8 / 18.2 | 0.9976 | 34.9 / 46.2 | 0.07 |
+TRIAL section=deletes fraction=0.15 index=fresh_build k=10 ef=64 recall=0.997850 p50_us=12.50 p99_us=18.08 mean_us=12.73 time_s=0.448
+TRIAL section=deletes fraction=0.15 index=fresh_build k=200 ef=200 recall=0.997660 p50_us=33.92 p99_us=40.67 mean_us=34.11 time_s=0.448
+| 15% (15170) | fresh build | 0.9979 | 12.5 / 18.1 | 0.9977 | 33.9 / 40.7 | 0.45 |
+|  | compacted graph: 84830 nodes, vectors 21.7 MB, graph 12.0 MB, all layers strongly connected: true | | | | | |
+TRIAL section=deletes fraction=0.3 index=tombstones k=10 ef=64 recall=0.999250 p50_us=16.67 p99_us=22.12 mean_us=16.79 time_s=0.010
+TRIAL section=deletes fraction=0.3 index=tombstones k=200 ef=200 recall=0.997640 p50_us=45.67 p99_us=58.83 mean_us=45.82 time_s=0.010
+| 30% (30214) | tombstones | 0.9993 | 16.7 / 22.1 | 0.9976 | 45.7 / 58.8 | 0.01 |
+TRIAL section=deletes fraction=0.3 index=compacted k=10 ef=64 recall=0.997500 p50_us=12.46 p99_us=17.62 mean_us=12.61 time_s=0.078
+TRIAL section=deletes fraction=0.3 index=compacted k=200 ef=200 recall=0.997552 p50_us=33.88 p99_us=42.71 mean_us=34.11 time_s=0.078
+| 30% (30214) | compacted | 0.9975 | 12.5 / 17.6 | 0.9976 | 33.9 / 42.7 | 0.08 |
+TRIAL section=deletes fraction=0.3 index=fresh_build k=10 ef=64 recall=0.998450 p50_us=12.50 p99_us=18.12 mean_us=12.67 time_s=0.351
+TRIAL section=deletes fraction=0.3 index=fresh_build k=200 ef=200 recall=0.997970 p50_us=34.04 p99_us=41.46 mean_us=34.24 time_s=0.351
+| 30% (30214) | fresh build | 0.9985 | 12.5 / 18.1 | 0.9980 | 34.0 / 41.5 | 0.35 |
+|  | compacted graph: 69786 nodes, vectors 17.9 MB, graph 9.9 MB, all layers strongly connected: true | | | | | |
+TRIAL section=deletes fraction=0.5 index=tombstones k=10 ef=64 recall=0.999450 p50_us=21.54 p99_us=27.92 mean_us=21.58 time_s=0.015
+TRIAL section=deletes fraction=0.5 index=tombstones k=200 ef=200 recall=0.998260 p50_us=59.12 p99_us=71.88 mean_us=59.16 time_s=0.015
+| 50% (50276) | tombstones | 0.9995 | 21.5 / 27.9 | 0.9983 | 59.1 / 71.9 | 0.01 |
+TRIAL section=deletes fraction=0.5 index=compacted k=10 ef=64 recall=0.999050 p50_us=12.33 p99_us=16.67 mean_us=12.40 time_s=0.060
+TRIAL section=deletes fraction=0.5 index=compacted k=200 ef=200 recall=0.997910 p50_us=33.29 p99_us=40.71 mean_us=33.40 time_s=0.060
+| 50% (50276) | compacted | 0.9991 | 12.3 / 16.7 | 0.9979 | 33.3 / 40.7 | 0.06 |
+TRIAL section=deletes fraction=0.5 index=fresh_build k=10 ef=64 recall=0.998050 p50_us=12.33 p99_us=18.12 mean_us=12.49 time_s=0.233
+TRIAL section=deletes fraction=0.5 index=fresh_build k=200 ef=200 recall=0.998082 p50_us=33.54 p99_us=40.42 mean_us=33.69 time_s=0.233
+| 50% (50276) | fresh build | 0.9981 | 12.3 / 18.1 | 0.9981 | 33.5 / 40.4 | 0.23 |
+|  | compacted graph: 49724 nodes, vectors 12.7 MB, graph 7.0 MB, all layers strongly connected: true | | | | | |
+after: 17:57  up 2 days, 20:45, 2 users, load averages: 4.42 3.65 3.86
+other cpu max / llm cpu max during the run: 119 0
