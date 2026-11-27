@@ -561,7 +561,9 @@ impl Segments {
         scratch: &mut SearchScratch,
         out: &mut Vec<Neighbor>,
     ) {
-        if self.deleted.count == 0 {
+        // Deleted ids that a merge already removed can never be found, so
+        // the tombstone test is only needed while some are still stored.
+        if self.pending == 0 {
             self.search_live(query, k, ef, filter, scratch, out);
         } else {
             let live = |id: u32| !self.deleted.contains(id) && filter(id);

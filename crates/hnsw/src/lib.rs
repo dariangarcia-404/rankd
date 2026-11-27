@@ -188,7 +188,8 @@ pub struct Hnsw {
     quant: Option<Quantized>,
     /// Label of each node; `None` means node `i` is labelled `i`.
     labels: Option<Box<[u32]>>,
-    /// Node of each label (`u32::MAX` if absent), derived from `labels`.
+    /// Node of each label (`u32::MAX` if absent), derived from `labels`
+    /// when they are dense enough (see `set_labels`).
     nodes: Option<Box<[u32]>>,
 }
 
@@ -366,15 +367,19 @@ impl Hnsw {
     }
 
     /// Installs `labels` (strictly increasing, one per node) and derives the
-    /// reverse map.
+    /// reverse map: a dense array when the labels are dense enough (at most
+    /// twice as many slots as nodes, the usual case of a few deletes),
+    /// otherwise lookups binary-search the labels.
     pub(crate) fn set_labels(&mut self, labels: Option<Box<[u32]>>) {
-        self.nodes = labels.as_ref().map(|l| {
+        self.nodes = labels.as_ref().and_then(|l| {
             let size = l.last().map_or(0, |&m| m as usize + 1);
-            let mut nodes = vec![u32::MAX; size];
-            for (i, &label) in l.iter().enumerate() {
-                nodes[label as usize] = i as u32;
-            }
-            nodes.into_boxed_slice()
+            (size <= 2 * l.len() + 1024).then(|| {
+                let mut nodes = vec![u32::MAX; size];
+                for (i, &label) in l.iter().enumerate() {
+                    nodes[label as usize] = i as u32;
+                }
+                nodes.into_boxed_slice()
+            })
         });
         self.labels = labels;
     }
@@ -393,9 +398,10 @@ impl Hnsw {
     #[inline]
     #[must_use]
     pub fn node(&self, label: u32) -> Option<u32> {
-        match &self.nodes {
-            None => ((label as usize) < self.len).then_some(label),
-            Some(n) => n.get(label as usize).copied().filter(|&i| i != u32::MAX),
+        match (&self.nodes, &self.labels) {
+            (Some(n), _) => n.get(label as usize).copied().filter(|&i| i != u32::MAX),
+            (None, Some(l)) => l.binary_search(&label).ok().map(|i| i as u32),
+            (None, None) => ((label as usize) < self.len).then_some(label),
         }
     }
 
@@ -1107,6 +1113,29 @@ mod tests {
         assert_eq!(grown.stats().codebook_bytes, idx.stats().codebook_bytes);
         let hit = grown.search(grown.vector(1_200), 1, 64);
         assert_eq!(hit[0].distance, 0.0);
+    }
+
+    #[test]
+    fn sparse_labels_are_looked_up_without_a_dense_map() {
+        let dim = 4;
+        let data = grid(200, dim);
+        let p = HnswParams {
+            metric: Metric::L2,
+            threads: 1,
+            ..HnswParams::default()
+        };
+        let idx = Hnsw::build(data[..100 * dim].to_vec(), dim, &p).unwrap();
+        let labels: Vec<u32> = (0..100).map(|i| 1_000_000_000 + 7 * i).collect();
+        let grown = idx.extend_labeled(&data[100 * dim..], &labels, &p).unwrap();
+        grown.check_invariants().unwrap();
+        assert!(grown.nodes.is_none(), "dense map for sparse labels");
+        assert_eq!(grown.node(1_000_000_007), Some(101));
+        assert_eq!(grown.node(1_000_000_008), None);
+        assert_eq!(grown.next_label(), 1_000_000_694);
+        let v = grown.vector(1_000_000_693).to_vec();
+        assert_eq!(grown.search(&v, 1, 32)[0].id, 1_000_000_693);
+        // Labels must keep increasing.
+        assert!(grown.extend_labeled(&data[..dim], &[5], &p).is_err());
     }
 
     #[test]
