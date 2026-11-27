@@ -162,7 +162,8 @@ crates/hnsw/     rankd-hnsw: the ANN index. No dependencies.
   src/search.rs     greedy descent, beam search, neighbour selection heuristic
   src/repair.rs     post-build repair: in-degree floor, strong connectivity
   src/connectivity.rs per-layer reachability diagnostics
-  src/quant.rs      SQ8 and PQ codebooks, asymmetric code distances, drift measure
+  src/quant.rs      SQ8, PQ and OPQ codebooks, asymmetric code distances, drift measure
+  src/ondisk.rs     CodeIndex: codes and graph only, f32 re-score from a file
   src/compact.rs    removal of deleted nodes, re-linking their neighbourhoods
   src/segments.rs   inserts and deletes: frozen graph + exact delta + tombstones
   src/lib.rs        frozen read-only layout, labels, search API, extend, invariants
@@ -182,7 +183,8 @@ crates/rankd/    serving engine
   tests/            parity, pipeline, HTTP, snapshot and write-ahead log tests
                     on committed tiny fixtures; kill -9 tests on the binary
 train/           data generation, training, export (PyTorch), ground truth export
-scripts/         bench.sh and bench-storage.sh reproduce the Results section
+scripts/         bench.sh, bench-storage.sh and bench-trials.sh reproduce the Results
+                 section; trials.py aggregates repeated runs
 ```
 
 ## Results
@@ -207,6 +209,7 @@ criterion section with:
 ```sh
 GEOMETRY=1 scripts/bench.sh   # writes bench-results/; about 15 minutes
 scripts/bench-storage.sh      # quantisation, deletes, snapshots, ablation, WAL, drift; about 13 minutes
+scripts/bench-trials.sh       # 5 seeds of quantisation, memory, deletes, drift, OPQ; about 2 hours
 cargo bench                   # criterion micro-benchmarks
 ```
 
@@ -228,6 +231,13 @@ script at commit `fd6895b` (`ONLY="wal drift deletes snapshots"`; parts
 started at load 2.3 to 2.9). On that day the same f32 index search took
 26.8 µs p50 at ef_search=64 instead of 12.9 to 14.0, so its latencies
 are only comparable within a table; recall is unaffected.
+
+[Memory without the f32 vectors](#memory-without-the-f32-vectors),
+[OPQ](#opq) and [Repeated trials](#repeated-trials) come from
+`scripts/bench-trials.sh` (5 seeds per part, means with 95% intervals;
+every part discarded and re-run if other processes got busy while it
+ran). Their f32 baseline matched the main index table (13.0 ± 0.2 µs p50
+at ef_search=64).
 
 ### Model quality
 
@@ -452,15 +462,100 @@ What this says:
   one case where codes win on raw latency at a given beam (36.5 µs at
   ef=64 against 45.6), but at equal recall it is still behind f32
   (recall@10 1.0 at 63.6 µs against 0.9993 at 45.6 µs).
-* **None of it saves memory in this process**, because the f32 vectors stay
-  resident for the re-score, MMR, merges and snapshots: resident bytes per
-  item go up by the code size. The saving is real only if the f32 copy
-  moves to SSD (see What I would do for production). That is the honest
-  case for SQ8: the walk's working set drops from 398 to 206 bytes per
-  item, so at 10^8 items the hot set is 21 GB instead of 40 GB.
+* **None of it saves memory in the serving engine**, because there the
+  f32 vectors stay resident for the re-score, MMR, merges and snapshots:
+  resident bytes per item go up by the code size. The index crate's
+  `CodeIndex` drops them and halves the resident set (209 instead of 400
+  bytes per item with SQ8, same recall, re-scoring from a file); see
+  [Memory without the f32 vectors](#memory-without-the-f32-vectors).
 
 The serving default stays f32; `--quantization sq8` is a safe choice with a
 beam of 32 or more.
+
+### Memory without the f32 vectors
+
+`index-bench --memory-modes` (run by `scripts/bench-trials.sh`): the index
+above, with its codes, is saved to disk with a separate vector file, and
+each storage mode is then loaded and queried in a fresh process, so that
+the resident set size (`ps`, after loading) belongs to that mode alone.
+The code modes load through `CodeIndex::read_from`, which skips the
+vectors in the file without allocating them. Mean and 95% interval over 5
+seeds (see [Repeated trials](#repeated-trials)); one thread; 100,000
+items; raw output in [`results/trials/`](results/trials/) (`memory-*`).
+
+| mode | resident (RSS) | recall@10 ef=64 | p50 / p99 µs | recall@200 ef=300 | p50 / p99 µs | vector-file reads per query (k=10 / k=200) |
+|---|---:|---:|---:|---:|---:|---:|
+| f32 (today's default) | 40.0 MB | 0.9974 ± 0.0007 | 12.1 / 16.9 | 0.9994 ± 0.0001 | 48.2 / 59.8 | 0 |
+| SQ8 walk, f32 resident (today's `--quantization sq8`) | 46.5 MB | 0.9973 ± 0.0007 | 12.4 / 17.1 | 0.9994 ± 0.0001 | 49.8 / 61.2 | 0 |
+| SQ8 walk, whole beam re-scored from the file | 20.9 MB | 0.9973 ± 0.0007 | 29.8 / 37.3 | 0.9994 ± 0.0001 | 133.5 / 166.7 | 64 / 300 |
+| SQ8 walk, best 2k re-scored from the file | 20.9 MB | 0.9973 ± 0.0007 | 17.4 / 22.6 | 0.9994 ± 0.0001 | 133.4 / 168.3 | 20 / 300 |
+| SQ8 codes only, no re-score | 20.8 MB | 0.9716 ± 0.0007 | 11.7 / 16.3 | 0.9886 ± 0.0001 | 46.6 / 57.7 | 0 |
+| PQ32 walk, whole beam re-scored from the file | 14.5 MB | 0.9743 ± 0.0020 | 36.9 / 45.1 | 0.9304 ± 0.0028 | 144.6 / 176.4 | 64 / 300 |
+| PQ16 codes only | 16.0 MB | 0.2437 ± 0.0134 | 18.4 / 26.8 | 0.5361 ± 0.0055 | 59.7 / 73.5 | 0 |
+
+(Latency intervals are within ±0.3 to ±1.5 µs at p50 and ±0.4 to ±8 µs
+at p99; RSS varied by less than 0.05 MB. The other beam widths are in
+[`results/trials/memory-summary.txt`](results/trials/memory-summary.txt).)
+
+What this says:
+
+* **Dropping the f32 copy halves resident memory at no recall cost**:
+  20.9 MB instead of 40.0 (209 instead of 400 bytes per item: 142 of
+  graph, 64 of codes), against 46.5 MB for today's SQ8 mode. The RSS
+  matches the arrays' sizes to within 0.5 MB, except for the PQ32 mode,
+  whose RSS (14.5 MB) is below the 17.3 MB its arrays take; I have not
+  found out why.
+* **What it costs is one `pread` per re-scored candidate**, about 0.45 µs
+  each here, so for k=10 re-scoring only the best 20 by code distance
+  (`2k`) is the setting to use: the same recall as re-scoring the whole
+  beam (in every trial, to four decimals) at 17.4 against 12.1 µs p50 for
+  f32, +44%. For the serving path's k=200 every candidate in the beam
+  has to be re-scored to keep recall, and the reads make it 2.8 times
+  slower than f32 (133 against 48 µs at ef=300).
+* **These are warm-cache numbers.** The 25.6 MB vector file sits in the
+  operating system's page cache after the first queries, and that memory
+  is not counted in the process's RSS (but is still RAM, given back
+  under pressure). On a real SSD with a cold cache each read would cost
+  tens of microseconds; this machine offers no unprivileged way to drop
+  the cache, so that was not measured.
+* **Codes alone are not enough**: SQ8 without a re-score plateaus at
+  recall@10 0.974 and recall@200 0.989, and PQ16 codes get *worse* with a
+  wider beam (more candidates for the coarse distances to misorder).
+  PQ32 saves another 6 MB but needs a wider beam for the same recall, as
+  in the section above.
+
+The serving engine does not use this yet: merges, MMR, the drift check
+and snapshots all read f32 vectors from the in-memory index, so the
+server still holds them (see [Known gaps](#known-gaps)).
+
+### OPQ
+
+`index-bench --quantization pq16,opq16,pq32,opq32`, 5 seeds (the seed
+also changes the graph and the k-means initialisation), same graph walked
+on each code, beam re-scored in f32
+([`results/trials/opq-summary.txt`](results/trials/opq-summary.txt)):
+
+| ef_search | PQ16 recall@10 | OPQ16 | PQ32 | OPQ32 |
+|---:|---:|---:|---:|---:|
+| 32 | 0.493 ± 0.019 | 0.745 ± 0.036 | 0.889 ± 0.004 | 0.891 ± 0.013 |
+| 64 | 0.651 ± 0.017 | 0.886 ± 0.024 | 0.974 ± 0.002 | 0.974 ± 0.006 |
+| 128 | 0.794 ± 0.020 | 0.964 ± 0.010 | 0.9971 ± 0.0006 | 0.9963 ± 0.0016 |
+| 256 | 0.898 ± 0.017 | 0.993 ± 0.003 | 0.9998 ± 0.0003 | 0.9999 ± 0.0002 |
+| recall@200, ef=400 | 0.743 ± 0.006 | 0.930 ± 0.003 | 0.973 ± 0.002 | 0.974 ± 0.002 |
+| p50 µs at ef=64 | 19.1 ± 0.6 | 17.2 ± 0.2 | 19.7 ± 0.4 | 20.1 ± 0.2 |
+
+**OPQ helps where PQ was worst, and nowhere else.** At 16 bytes (4
+dimensions per subspace) the rotation lifts recall@10 at ef=64 from 0.65
+to 0.89 and recall@200 at ef=400 from 0.74 to 0.93, and the walk is no
+slower (17.2 against 19.1 µs p50; probably because better distances let
+the beam search stop sooner, which pays for the 64 x 64 rotation of the
+query). At 32 bytes (2 dimensions per
+subspace) every difference is inside the intervals. Neither beats SQ8,
+which reaches 0.997 at ef=64 in 12 µs for 64 bytes; OPQ16 at 16 bytes is
+the most compact code here with usable recall, but needs a beam of 128 to
+256 for it. Training and encoding take 5.2 s for OPQ16 and 8.1 s for OPQ32 on
+18 cores, against 0.9 and 1.4 s for PQ (8 rounds of PQ training plus the
+rotation updates), which a drift retrain at merge time would also pay.
 
 ### Deletes
 
@@ -529,8 +624,10 @@ even at load below 3, so only its recall is comparable):
 | 50% | 0.9993 | 0.9996 | 0.9996 | 0.9988 | 0.9981 / 0.9982 |
 
 At 15% the new rule is still 0.0014 below a fresh build, and at 30%
-0.0005 below the old rule (10 of 20,000 neighbours), within what I would
-expect from run-to-run variation but not measured as such.
+0.0005 below the old rule (10 of 20,000 neighbours). Over 5 seeds
+([Repeated trials](#repeated-trials)) compacted recall is within the
+fresh build's 95% interval at every share, so those gaps were
+run-to-run variation.
 
 ### Snapshots
 
@@ -654,6 +751,100 @@ in the raw file.) What this says:
   1): items in the quiet dimensions enter many users' exact top 10 but sit
   in a region of the graph the walk from the users' side rarely reaches.
   That is graph navigability, not the codebook, and retraining cannot fix it.
+
+### Repeated trials
+
+The quantisation, delete and drift tables above come from one run each.
+`scripts/bench-trials.sh` repeats them (and the memory and OPQ parts)
+with 5 seeds; a seed changes the graph build (level assignment), the PQ
+k-means initialisation, which ids are deleted and which items drift, so
+the spread includes the data-dependent part, not only timer noise.
+`scripts/trials.py` reports the mean and a 95% confidence interval for
+the mean (Student's t, 4 degrees of freedom), written `mean ± half-width`.
+Each part waited for a 1-minute load average below 3 and no local LLM
+server using CPU, and sampled the other processes' CPU use every 5 s while
+it ran; a part during which that reached 250% of a core (in practice
+system indexing daemons at 110 to 240%), or an LLM server used any CPU,
+was discarded and run again (one of 25 was; it is kept as
+`opq-s1.discarded-1.txt`). A first attempt that only checked the load
+average before each part measured f32 search at 2.3 times its idle
+latency, because a local LLM server started right after the check; that
+run was thrown away and is why the sampler exists; a second, with a
+limit of 150%, was stopped when the indexing daemons alone kept
+discarding the drift part. All parts ran on the
+binary of commit `d707b62` (the commit in `machine.txt` adds only test and
+script changes); raw output and summaries are in
+[`results/trials/`](results/trials/).
+
+The f32 baseline, for comparison with the single-run tables (which were
+measured on other days): recall@10 at ef=64 0.9975 ± 0.0007 at
+13.0 ± 0.2 µs p50, recall@200 at ef=200 0.9975 ± 0.0003 at 34.0 ± 0.5 µs.
+
+**Quantisation** (k=10 at ef=64; k=200 at ef=200 and 400):
+
+| codec | recall@10 | p50 µs | recall@200 ef=200 | recall@200 ef=400 | p50 µs ef=400 |
+|---|---:|---:|---:|---:|---:|
+| f32 | 0.9975 ± 0.0007 | 13.0 ± 0.2 | 0.9975 ± 0.0003 | 0.9998 ± 0.0001 | 62.0 ± 1.5 |
+| SQ8 | 0.9974 ± 0.0008 | 12.2 ± 0.3 | 0.9876 ± 0.0002 | 0.9998 ± 0.0001 | 64.0 ± 1.6 |
+| PQ32 | 0.974 ± 0.002 | 19.1 ± 0.5 | 0.804 ± 0.002 | 0.973 ± 0.002 | 77.4 ± 2.6 |
+| PQ16 | 0.651 ± 0.017 | 19.3 ± 1.1 | 0.545 ± 0.006 | 0.743 ± 0.006 | 80.8 ± 1.8 |
+
+The single-run conclusions hold: SQ8 matches f32 recall from ef=32 on
+and is 6% faster for k=10 (12.2 ± 0.3 against 13.0 ± 0.2 µs, intervals
+apart), and for k=200 it is no faster (64.0 ± 1.6 against 62.0 ± 1.5 at
+ef=400, intervals overlapping); PQ loses at every setting. PQ16's recall
+varies most between seeds (± 0.017), i.e. with the k-means
+initialisation.
+
+**Deletes** (recall@10 at ef=64, p50 µs; recall@200 at ef=200 in the
+raw summary, where every row lies between 0.9975 and 0.9985):
+
+| deleted | tombstones | compacted | fresh build | tombstone p50 vs fresh |
+|---:|---:|---:|---:|---:|
+| 1% | 0.9975 ± 0.0007 | 0.9975 ± 0.0008 | 0.9974 ± 0.0006 | 12.4 vs 12.5 µs |
+| 5% | 0.9978 ± 0.0010 | 0.9977 ± 0.0011 | 0.9971 ± 0.0015 | 13.0 vs 12.5 |
+| 10% | 0.9980 ± 0.0009 | 0.9976 ± 0.0008 | 0.9982 ± 0.0011 | 13.6 vs 12.6 (+8%) |
+| 15% | 0.9982 ± 0.0006 | 0.9972 ± 0.0012 | 0.9974 ± 0.0022 | 14.3 vs 12.6 (+14%) |
+| 30% | 0.9991 ± 0.0005 | 0.9970 ± 0.0016 | 0.9982 ± 0.0013 | 16.6 vs 12.6 (+32%) |
+| 50% | 0.9998 ± 0.0002 | 0.9980 ± 0.0007 | 0.9991 ± 0.0009 | 21.3 vs 12.4 (+72%) |
+
+With the compaction fix, compacted recall is within the fresh build's
+interval at every share, so the 0.0014 gap at 15% and the 0.0005 at 30%
+that the single run showed were run-to-run variation, as suspected.
+Compaction restores fresh-build latency (12.3 to 12.9 µs p50 at every
+share) in 0.05 to 0.08 s, against 0.24 to 0.56 s to rebuild. The
+tombstone latency costs reproduce the single run (+8%, +32%, +72% at 10,
+30 and 50%, against +8%, +32%, +68%).
+
+**Codebook drift** (recall@10 at ef=64 for queries near the new items;
+build-time codebook / retrained / f32 walk):
+
+| mix | codec | drift ratio | new-item recall@10 | user-query recall@10 |
+|---:|---|---:|---:|---:|
+| 0 | SQ8 | 1.00 ± 0.00 | 0.998 / 0.998 / 0.998 | 0.996 / 0.996 / 0.997 |
+| 0 | PQ32 | 1.01 ± 0.01 | 0.987 / 0.985 / 0.998 | 0.969 / 0.968 / 0.997 |
+| 0.25 | SQ8 | 8.0 ± 0.3 | 0.999 / 0.999 / 0.999 | 0.952 / 0.952 / 0.953 |
+| 0.25 | PQ32 | 2.20 ± 0.04 | 0.980 / 0.987 / 0.999 | 0.932 / 0.935 / 0.953 |
+| 0.25 | PQ16 | 1.56 ± 0.02 | 0.751 / 0.764 / 0.999 | 0.615 / 0.604 / 0.953 |
+| 0.5 | SQ8 | 850 ± 2 | 0.774 / 0.992 / 0.993 | 0.652 / 0.782 / 0.783 |
+| 0.5 | PQ32 | 23.6 ± 0.5 | 0.304 / 0.989 / 0.992 | 0.464 / 0.775 / 0.783 |
+| 0.5 | PQ16 | 5.34 ± 0.05 | 0.125 / 0.957 / 0.993 | 0.265 / 0.628 / 0.783 |
+| 1 | SQ8 | 3,827 ± 10 | 0.787 / 0.998 / 0.998 | 0.41 / 0.69 / 0.69 (± 0.18) |
+| 1 | PQ32 | 69 ± 2 | 0.722 / 0.992 / 0.999 | 0.22 / 0.69 / 0.69 (± 0.17) |
+| 1 | PQ16 | 11.8 ± 0.1 | 0.693 / 0.959 / 0.999 | 0.09 / 0.70 / 0.69 (± 0.18) |
+
+New-item intervals are ± 0.001 to ± 0.012 (± 0.02 for PQ16 at mix 1),
+user-query intervals ± 0.001 to ± 0.03 except at mix 1. Every conclusion
+of the single run holds: retraining restores the walk once the error
+ratio is 5 or more, and in-distribution inserts give a ratio of 1.00 to
+1.01. Two things the single run could not show: the gain from retraining
+PQ32 at mix 0.25 (+0.006 new-item recall, ratio 2.2) is outside the
+intervals and so real, while PQ16's (+0.013 at ratio 1.56) is also real,
+so a threshold of 2 does leave a measurable gain on the table there; and
+user-query recall at mix 1 depends heavily on which items drift (0.69 ±
+0.18 even on f32), so the single run's 0.57 was one draw from a wide
+distribution. A PQ retrain takes 4.0 ± 0.1 s (PQ32) and 2.7 ± 0.2 s
+(PQ16) on two threads.
 
 ### Embedding geometry decides ANN recall
 
@@ -878,10 +1069,32 @@ lookups. The `ef` nodes left in the beam are re-scored with the f32 vectors,
 so every returned distance is exact and the beam width is the re-rank
 depth. Construction, repair and merges use f32, so the graph is identical
 with or without codes and the codec can be switched at load time without a
-rebuild. The f32 copy stays in memory: the re-score, MMR, merges and
-snapshots need it. That makes quantisation a bandwidth and cache-footprint
-optimisation of the walk, not a memory saving, in this process; the
-measured effect is in [Compressed embeddings](#compressed-embeddings).
+rebuild. In the serving engine the f32 copy stays in memory: the
+re-score, MMR, merges and snapshots need it, so there quantisation is a
+bandwidth and cache-footprint optimisation of the walk, not a memory
+saving; the measured effect is in
+[Compressed embeddings](#compressed-embeddings).
+
+The index crate also has a read-only form that does save memory,
+[`CodeIndex`](crates/hnsw/src/ondisk.rs): the graph, the codes and the
+labels, without the f32 vectors. It is loaded straight from an index file
+(the vectors section is skipped, never allocated), walks on the codes,
+and then either re-scores the best candidates exactly with rows read from
+a vector file by `pread` (one 256-byte read per candidate; `mmap` would
+need `unsafe`), for the whole beam or only the best `r * k`, or returns
+code distances with no f32 at all. It cannot be extended, merged or
+compacted, which is why the server does not use it yet; see
+[Memory without the f32 vectors](#memory-without-the-f32-vectors).
+
+**OPQ.** Plain PQ cuts each vector into contiguous slices, whatever the
+directions the data varies in. OPQ (Ge et al., 2013, the non-parametric
+variant) learns an orthogonal rotation first, alternating eight times
+between training PQ on the rotated sample and setting the rotation to the
+orthogonal Procrustes solution that best maps the vectors onto their
+reconstructions (the polar factor of `sum y x^T`, by Newton-Schulz
+iteration in f64). A rotation preserves inner products and distances, so
+a query is rotated once (a 64 x 64 matrix-vector product) and scored with
+ordinary PQ tables; codes are the same size.
 
 **Deletes: tombstones, then compaction at merge time.** A delete sets a bit
 in a persistent, chunk-shared bit set (copy one 8 KB chunk and the chunk
@@ -1041,9 +1254,11 @@ across candidates and do not inherit the logging policy's position effect.
 * Feature store: an online key-value store for user and item features with
   freshness tracking, and point-in-time correct joins for training data, so
   the ranker sees at training time exactly what it will see at serving time.
-* Memory: keep only the codes in RAM and the f32 vectors on SSD, read for
-  the re-score of the final beam (the DiskANN layout); with `unsafe`
-  forbidden here that means `pread`, not `mmap`.
+* Memory: serve from a `CodeIndex` (codes and graph in RAM, f32 on SSD,
+  read for the re-score) and give merges, MMR and snapshots their own
+  path to the vector file, so the server never holds the f32 copy; at
+  10^8 items also batch the re-score reads (`io_uring` or a thread pool),
+  since one synchronous `pread` per candidate does not hide SSD latency.
 * Index updates: merges copy the whole graph, which is fine at 10^5 items
   and too slow at 10^7, where the graph would be split into segments merged
   LSM-style, each with its own snapshot, so the write-ahead log could be
@@ -1122,17 +1337,29 @@ across candidates and do not inherit the logging policy's position effect.
   tokens. A token from `RANKD_AUTH_TOKEN` cannot be rotated and is visible
   to the same user through the process environment; the file is the better
   source.
-* Quantisation keeps the f32 vectors resident (see Design decisions), so it
-  adds memory rather than saving it here. Codebooks are retrained only at
+* The serving engine still keeps the f32 vectors resident when it walks on
+  codes, so there quantisation adds memory rather than saving it. The
+  index crate's `CodeIndex` halves resident memory (SQ8 codes plus graph,
+  f32 re-scored from a file by `pread`, same recall), but it is read-only
+  and not wired into the server, whose merges, MMR, drift check and
+  snapshots read the in-memory f32 copy; and its latency was measured
+  only with the vector file in the page cache (+44% for k=10 with a
+  2k re-score, 2.8x for k=200), not with cold SSD reads, which would cost
+  far more per candidate. Codebooks are retrained only at
   merges, and only when the quantisation-error ratio crosses a fixed
   threshold, which was chosen from one synthetic drift pattern (items pulled
   toward the least-varying dimensions); other kinds of drift may degrade
   recall at a lower ratio or not at all at a higher one. A PQ retrain takes
   seconds on the two merge threads and delays that merge's install.
-* PQ, as implemented (plain PQ on the raw vectors, used for graph
-  navigation), is not competitive on this data; OPQ rotations or residual
-  coding were not tried. The quantisation, drift and delete numbers come
-  from one run each, with no repeated trials or confidence intervals.
+* PQ is not competitive on this data for graph navigation. OPQ (a learned
+  rotation) fixes most of PQ16's loss (recall@10 0.65 to 0.89 at ef=64)
+  and changes nothing measurable for PQ32, and neither reaches SQ8;
+  residual coding was not tried. The quantisation, memory, OPQ, drift and
+  delete numbers now have 5 trials with 95% intervals, but 5 seeds of one
+  synthetic dataset on one laptop: the intervals say how much a rerun on
+  this setup moves, not how the results transfer. The 1,000,000-vector
+  synthetic quantisation table, the inserts, snapshot, WAL, HTTP and
+  pipeline numbers are still single runs.
 * The ablation scores against the generator's ground truth, which has no
   notion of diversity or novelty, so it can only show what MMR costs, not
   what it buys.
@@ -1169,7 +1396,12 @@ deletes and deferred merges checked against a model of the live set:
 deleted ids never come back, a full-width beam is exact over the live set
 before and after compaction, merged graphs are valid and strongly connected
 on every layer; a stale merge cannot be installed), for quantised search
-(exact re-scored distances, filters, exactness of a full beam, round trips),
+(exact re-scored distances, filters, exactness of a full beam, round trips,
+OPQ included; the OPQ rotation is the polar factor of a known matrix and
+lowers PQ's error on correlated data), for the code-only index (re-scoring
+the whole beam from the vector file gives exactly the resident index's
+results, after compaction too; loading skips the vectors; mismatched or
+truncated vector files and unquantised indexes are refused),
 for snapshots (every truncation of a sample file and random byte
 corruption are rejected; a write failing half-way and a temp file left by a
 crash leave the previous snapshot loadable), for the write-ahead log
@@ -1182,7 +1414,8 @@ record's included), a length pointing past the end of the file, a log from
 other artifacts, a log of a newer version and a log that starts after the
 snapshot ends stop start-up; version 1 logs, whole or torn, are replayed
 and rewritten in the current format), `kill -9` tests that start the
-`rankd` binary, write over HTTP (sequentially, and from four threads while
+`rankd` binary (and kill it on drop, so a failing test leaves no server
+behind), write over HTTP (sequentially, and from four threads while
 periodic snapshots cut the log), kill it with SIGKILL three times and check
 every acknowledged insert and delete after each restart, auth tests
 (missing, malformed and wrong tokens get identical 401s and change nothing,
