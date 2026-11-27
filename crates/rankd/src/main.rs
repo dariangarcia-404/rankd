@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rankd::catalog::MergeConfig;
 use rankd::server::{AppState, ComputePool, Executor};
 use rankd::{Engine, EngineConfig, Request, Scratch};
-use rankd_hnsw::{HnswParams, Metric, dot};
+use rankd_hnsw::{HnswParams, Metric, Quantization, dot};
 
 #[derive(Parser)]
 #[command(version, about = "Two-stage recommender serving engine")]
@@ -66,6 +66,13 @@ struct EngineArgs {
     /// Default HNSW beam width for requests that do not set one.
     #[arg(long, default_value_t = 128)]
     ef_search: usize,
+    /// Vectors the graph walk searches: f32, int8 scalar codes, or product
+    /// codes. The final beam is always re-scored with the f32 vectors.
+    #[arg(long, value_enum, default_value = "none")]
+    quantization: QuantKind,
+    /// PQ code bytes per item (must divide the embedding dimension).
+    #[arg(long, default_value_t = 16)]
+    pq_subspaces: usize,
     /// Load the index from this file if present, otherwise build and save it.
     #[arg(long)]
     index_cache: Option<PathBuf>,
@@ -91,6 +98,13 @@ impl EngineArgs {
                 ef_construction: self.ef_construction,
                 metric: Metric::InnerProduct,
                 threads: self.build_threads,
+                quantization: match self.quantization {
+                    QuantKind::None => Quantization::None,
+                    QuantKind::Sq8 => Quantization::Sq8,
+                    QuantKind::Pq => Quantization::Pq {
+                        subspaces: self.pq_subspaces,
+                    },
+                },
                 ..HnswParams::default()
             },
             default_ef_search: self.ef_search,
@@ -111,12 +125,20 @@ impl EngineArgs {
             index_build_s = engine.index_build_time().map(|d| d.as_secs_f64()),
             load_s = start.elapsed().as_secs_f64(),
             index_levels = stats.max_level + 1,
-            index_mb = (stats.vector_bytes + stats.graph_bytes) as f64 / 1e6,
+            index_mb = (stats.vector_bytes + stats.graph_bytes + stats.code_bytes) as f64 / 1e6,
+            quantization = ?engine.items().index().base().quantization(),
             ranker_mb = engine.ranker().parameter_bytes() as f64 / 1e6,
             "engine ready"
         );
         Ok(engine)
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum QuantKind {
+    None,
+    Sq8,
+    Pq,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

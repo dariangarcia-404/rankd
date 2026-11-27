@@ -11,7 +11,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use crate::Hnsw;
 use crate::distance::Distance;
 use crate::rng::SplitMix64;
-use crate::search::{Cand, Layers, SearchScratch, Vectors, greedy, search_layer, select_neighbors};
+use crate::search::{
+    Cand, Exact, Layers, SearchScratch, Vectors, greedy, search_layer, select_neighbors,
+};
 
 /// Hard cap on the number of layers. With m >= 2 the chance of a node drawing
 /// a level this high is below 2^-31.
@@ -195,6 +197,7 @@ impl<'v> BuildGraph<'v> {
     fn insert<D: Distance>(&self, q: u32, scratch: &mut InsertScratch) {
         let level = self.levels[q as usize] as usize;
         let query = self.vectors.get(q);
+        let exact = Exact::<D>::new(self.vectors, query);
 
         // A node that raises the top level keeps the entry lock for its whole
         // insert, so no other insert can start from a half-linked entry point.
@@ -216,7 +219,7 @@ impl<'v> BuildGraph<'v> {
             id: entry.node,
         };
         for l in (level + 1..=entry.level).rev() {
-            cur = greedy::<D, _>(self, self.vectors, query, cur, l);
+            cur = greedy(self, &exact, cur, l);
         }
 
         let no_filter = |_: u32| true;
@@ -224,10 +227,9 @@ impl<'v> BuildGraph<'v> {
             scratch.selected.resize_with(level + 1, Vec::new);
         }
         for l in (0..=level.min(entry.level)).rev() {
-            search_layer::<D, _, _>(
+            search_layer(
                 self,
-                self.vectors,
-                query,
+                &exact,
                 cur,
                 self.ef_construction,
                 l,

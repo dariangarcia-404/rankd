@@ -3,14 +3,22 @@
 //! Little-endian, versioned, no padding. Loading validates every structural
 //! invariant ([`Hnsw::check_invariants`]) before returning, so the query path
 //! can index arrays without further checks on untrusted files.
+//!
+//! Version 2 appends the quantiser after the f32 vectors: a `u32` kind (0
+//! none, 1 SQ8, 2 PQ), then for SQ8 `lo` and `step` (`dim` f32 each), for PQ
+//! the subspace count (`u64`) and the centroids, then the codes. Version 1
+//! files (no quantiser) are still read.
 
 use std::fmt;
 use std::io::{self, Read, Write};
 
+use std::sync::Arc;
+
+use crate::quant::{Codebook, PQ_CENTROIDS, Quantized};
 use crate::{Hnsw, Metric};
 
 const MAGIC: &[u8; 8] = b"RKDHNSW\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -87,6 +95,68 @@ fn read_words<R: Read, T>(
     Ok(chunks.iter().map(|c| conv(*c)).collect())
 }
 
+fn put_f32s<W: Write>(w: &mut W, xs: &[f32]) -> io::Result<()> {
+    for x in xs {
+        w.write_all(&x.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_bytes<R: Read>(r: &mut R, n: usize) -> Result<Vec<u8>, LoadError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(n)
+        .map_err(|_| LoadError::Corrupt(format!("cannot allocate {n} bytes")))?;
+    r.take(n as u64).read_to_end(&mut buf)?;
+    if buf.len() != n {
+        return Err(LoadError::Corrupt("unexpected end of file".into()));
+    }
+    Ok(buf)
+}
+
+fn read_quantizer<R: Read>(
+    r: &mut R,
+    dim: usize,
+    len: usize,
+) -> Result<Option<Quantized>, LoadError> {
+    let codebook = match read_u32(r)? {
+        0 => return Ok(None),
+        1 => {
+            let lo = read_words(r, dim, f32::from_le_bytes)?;
+            let step = read_words(r, dim, f32::from_le_bytes)?;
+            if !lo.iter().all(|x| x.is_finite()) || !step.iter().all(|s| s.is_finite() && *s > 0.0)
+            {
+                return Err(LoadError::Corrupt("invalid SQ8 scales".into()));
+            }
+            Codebook::Sq8 {
+                lo: lo.into_boxed_slice(),
+                step: step.into_boxed_slice(),
+            }
+        }
+        2 => {
+            let subspaces = read_u64(r)?;
+            if subspaces == 0 || !dim.is_multiple_of(subspaces) {
+                return Err(LoadError::Corrupt("invalid PQ subspace count".into()));
+            }
+            let sub_dim = dim / subspaces;
+            let centroids = read_words(r, subspaces * PQ_CENTROIDS * sub_dim, f32::from_le_bytes)?;
+            Codebook::Pq {
+                subspaces,
+                sub_dim,
+                centroids: centroids.into_boxed_slice(),
+            }
+        }
+        other => return Err(LoadError::Corrupt(format!("unknown quantiser {other}"))),
+    };
+    let code_len = len
+        .checked_mul(codebook.code_len())
+        .ok_or_else(|| LoadError::Corrupt("size overflow".into()))?;
+    let codes = read_bytes(r, code_len)?;
+    Ok(Some(Quantized {
+        codebook: Arc::new(codebook),
+        codes: codes.into_boxed_slice(),
+    }))
+}
+
 impl Hnsw {
     /// Writes the index in the rankd binary format.
     pub fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
@@ -112,8 +182,28 @@ impl Hnsw {
         put_u32s(w, &self.upper_offsets)?;
         put_u32s(w, &self.upper)?;
         put_u32s(w, &self.layer0)?;
-        for x in &*self.vectors {
-            w.write_all(&x.to_le_bytes())?;
+        put_f32s(w, &self.vectors)?;
+        match self.quant.as_ref() {
+            None => w.write_all(&0u32.to_le_bytes())?,
+            Some(q) => {
+                match &*q.codebook {
+                    Codebook::Sq8 { lo, step } => {
+                        w.write_all(&1u32.to_le_bytes())?;
+                        put_f32s(w, lo)?;
+                        put_f32s(w, step)?;
+                    }
+                    Codebook::Pq {
+                        subspaces,
+                        centroids,
+                        ..
+                    } => {
+                        w.write_all(&2u32.to_le_bytes())?;
+                        w.write_all(&(*subspaces as u64).to_le_bytes())?;
+                        put_f32s(w, centroids)?;
+                    }
+                }
+                w.write_all(&q.codes)?;
+            }
         }
         Ok(())
     }
@@ -126,7 +216,7 @@ impl Hnsw {
             return Err(LoadError::BadMagic);
         }
         let version = read_u32(r)?;
-        if version != VERSION {
+        if version != 1 && version != VERSION {
             return Err(LoadError::UnsupportedVersion(version));
         }
         let metric = match read_u32(r)? {
@@ -160,6 +250,11 @@ impl Hnsw {
         let upper = read_words(r, upper_len, u32::from_le_bytes)?;
         let layer0 = read_words(r, l0_len, u32::from_le_bytes)?;
         let vectors = read_words(r, vec_len, f32::from_le_bytes)?;
+        let quant = if version >= 2 {
+            read_quantizer(r, dim, len)?
+        } else {
+            None
+        };
 
         let index = Self {
             dim,
@@ -174,6 +269,7 @@ impl Hnsw {
             upper: upper.into_boxed_slice(),
             entry_point,
             max_level,
+            quant,
         };
         index.check_invariants().map_err(LoadError::Corrupt)?;
         Ok(index)
@@ -211,6 +307,39 @@ mod tests {
     }
 
     #[test]
+    fn quantized_round_trip_and_truncation() {
+        use crate::Quantization;
+        for q in [Quantization::Sq8, Quantization::Pq { subspaces: 3 }] {
+            let idx = sample().with_quantization(q).unwrap();
+            let mut buf = Vec::new();
+            idx.write_to(&mut buf).unwrap();
+            let back = Hnsw::read_from(&mut buf.as_slice()).unwrap();
+            assert_eq!(back.quantization(), q);
+            for id in [0u32, 17, 599] {
+                let v = idx.vector(id);
+                assert_eq!(idx.search(v, 10, 50), back.search(v, 10, 50));
+            }
+            for cut in [1, 100, buf.len() / 2] {
+                assert!(Hnsw::read_from(&mut &buf[..buf.len() - cut]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn reads_version_1_files() {
+        let idx = sample();
+        let mut buf = Vec::new();
+        idx.write_to(&mut buf).unwrap();
+        // A version 1 file is a version 2 file without quantiser, minus the
+        // trailing kind word.
+        buf.truncate(buf.len() - 4);
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let back = Hnsw::read_from(&mut buf.as_slice()).unwrap();
+        let q = idx.vector(5);
+        assert_eq!(idx.search(q, 10, 50), back.search(q, 10, 50));
+    }
+
+    #[test]
     fn rejects_truncated_and_garbled_files() {
         let idx = sample();
         let mut buf = Vec::new();
@@ -226,7 +355,8 @@ mod tests {
         // Corrupt a neighbour id in the base layer: must be caught by validation.
         let mut corrupt = buf.clone();
         let vec_bytes = idx.len() * idx.dim() * 4;
-        let l0_start = buf.len() - vec_bytes - idx.len() * (1 + 2 * idx.m()) * 4;
+        // Layout tail: base layer, vectors, quantiser kind (4 bytes).
+        let l0_start = buf.len() - 4 - vec_bytes - idx.len() * (1 + 2 * idx.m()) * 4;
         corrupt[l0_start + 4..l0_start + 8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             Hnsw::read_from(&mut corrupt.as_slice()),

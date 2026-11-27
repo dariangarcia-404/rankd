@@ -33,6 +33,7 @@ mod build;
 mod connectivity;
 pub mod distance;
 mod io;
+mod quant;
 mod repair;
 mod rng;
 mod search;
@@ -45,12 +46,14 @@ pub use brute::{exact_search, recall_at_k};
 pub use connectivity::LayerConnectivity;
 pub use distance::{Metric, dot, l2_squared, normalize};
 pub use io::LoadError;
+pub use quant::Quantization;
 pub use search::SearchScratch;
 pub use segments::{Chunked, Segments};
 
 use build::BuildGraph;
 use distance::{Distance, InnerProductDistance, L2Distance};
-use search::{Cand, Layers, Vectors, greedy, search_layer};
+use quant::{Codebook, PQ_CENTROIDS, PqDistance, Quantized, Sq8Ip, Sq8L2};
+use search::{Cand, Exact, Layers, QueryDistance, Vectors, greedy, search_layer};
 
 const KEEP_PRUNED_DEFAULT: bool = true;
 const MIN_IN_DEGREE_DEFAULT: usize = 4;
@@ -80,6 +83,10 @@ pub struct HnswParams {
     /// at half the list capacity of each layer). 0 skips that pass and only
     /// restores strong connectivity.
     pub min_in_degree: usize,
+    /// Compressed copy of the vectors that the graph walk searches; the
+    /// final beam is re-scored with the f32 vectors (see the `quant`
+    /// module). Construction always uses the f32 vectors.
+    pub quantization: Quantization,
 }
 
 impl Default for HnswParams {
@@ -93,6 +100,7 @@ impl Default for HnswParams {
             keep_pruned: KEEP_PRUNED_DEFAULT,
             repair: true,
             min_in_degree: MIN_IN_DEGREE_DEFAULT,
+            quantization: Quantization::None,
         }
     }
 }
@@ -146,6 +154,10 @@ pub struct GraphStats {
     pub unreachable_layer0: usize,
     pub vector_bytes: usize,
     pub graph_bytes: usize,
+    /// Compressed codes searched by the graph walk (0 without quantisation).
+    pub code_bytes: usize,
+    /// The quantiser's learned parameters (scales or PQ centroids).
+    pub codebook_bytes: usize,
 }
 
 /// A frozen HNSW index. Immutable and `Sync`; build a new one to change it.
@@ -163,6 +175,7 @@ pub struct Hnsw {
     upper: Box<[u32]>,
     entry_point: u32,
     max_level: usize,
+    quant: Option<Quantized>,
 }
 
 impl fmt::Debug for Hnsw {
@@ -174,6 +187,7 @@ impl fmt::Debug for Hnsw {
             .field("m", &self.m)
             .field("ef_construction", &self.ef_construction)
             .field("max_level", &self.max_level)
+            .field("quantization", &self.quantization())
             .finish_non_exhaustive()
     }
 }
@@ -208,8 +222,52 @@ impl Hnsw {
         }
         check_params(params)?;
         let len = check_vectors(&data, dim, 0)?;
+        let codebook = Codebook::train(
+            params.quantization,
+            &data,
+            dim,
+            params.seed,
+            build_threads(params.threads),
+        )?;
         let levels = build::assign_levels(len, params.m, params.seed);
-        Ok(Self::construct(data, dim, levels, params, None))
+        let mut index = Self::construct(data, dim, levels, params, None);
+        if let Some(cb) = codebook {
+            index.quant = Some(Quantized {
+                codes: cb.encode_all(&index.vectors, dim).into_boxed_slice(),
+                codebook: std::sync::Arc::new(cb),
+            });
+        }
+        Ok(index)
+    }
+
+    /// This index with its graph walk switched to `quantization`: a codebook
+    /// is learned from the stored vectors (on all cores) and every vector
+    /// encoded; the graph is unchanged. [`Quantization::None`] drops the
+    /// codes.
+    pub fn with_quantization(mut self, quantization: Quantization) -> Result<Self, BuildError> {
+        if quantization == self.quantization() {
+            return Ok(self);
+        }
+        let cb = Codebook::train(
+            quantization,
+            &self.vectors,
+            self.dim,
+            HnswParams::default().seed,
+            build_threads(0),
+        )?;
+        self.quant = cb.map(|cb| Quantized {
+            codes: cb.encode_all(&self.vectors, self.dim).into_boxed_slice(),
+            codebook: std::sync::Arc::new(cb),
+        });
+        Ok(self)
+    }
+
+    /// How the graph walk's vectors are stored.
+    #[must_use]
+    pub fn quantization(&self) -> Quantization {
+        self.quant
+            .as_ref()
+            .map_or(Quantization::None, |q| q.codebook.kind())
     }
 
     /// A new index holding this index's vectors followed by `data`
@@ -220,8 +278,8 @@ impl Hnsw {
     /// queries meanwhile.
     ///
     /// `params.m` and `params.metric` must match this index; this index's
-    /// `ef_construction` is used. Extending an empty index is the same as
-    /// [`build`](Self::build).
+    /// `ef_construction` is used. The new vectors are encoded with this
+    /// index's codebook, if it has one (`params.quantization` is ignored).
     pub fn extend(&self, data: &[f32], params: &HnswParams) -> Result<Self, BuildError> {
         check_params(params)?;
         if params.m != self.m || params.metric != self.metric {
@@ -242,13 +300,17 @@ impl Hnsw {
             ef_construction: self.ef_construction,
             ..params.clone()
         };
-        Ok(Self::construct(
-            vectors,
-            self.dim,
-            levels,
-            &params,
-            Some(self),
-        ))
+        let mut index = Self::construct(vectors, self.dim, levels, &params, Some(self));
+        if let Some(q) = &self.quant {
+            let mut codes = Vec::with_capacity(index.len * q.codebook.code_len());
+            codes.extend_from_slice(&q.codes);
+            codes.extend(q.codebook.encode_all(data, self.dim));
+            index.quant = Some(Quantized {
+                codebook: std::sync::Arc::clone(&q.codebook),
+                codes: codes.into_boxed_slice(),
+            });
+        }
+        Ok(index)
     }
 
     /// Inserts every node not already in `base`, freezes, and repairs.
@@ -260,10 +322,7 @@ impl Hnsw {
         base: Option<&Self>,
     ) -> Self {
         let len = data.len() / dim;
-        let threads = match params.threads {
-            0 => std::thread::available_parallelism().map_or(1, usize::from),
-            t => t,
-        };
+        let threads = build_threads(params.threads);
         let vectors = Vectors { data: &data, dim };
         let graph = match base {
             None => BuildGraph::new(
@@ -295,6 +354,7 @@ impl Hnsw {
             upper: frozen.upper,
             entry_point: frozen.entry_point,
             max_level: frozen.max_level,
+            quant: None,
         };
         if params.repair {
             match params.metric {
@@ -421,22 +481,80 @@ impl Hnsw {
         scratch: &mut SearchScratch,
         out: &mut Vec<Neighbor>,
     ) {
+        let ef = ef.max(k);
         let vectors = self.view();
+        match &self.quant {
+            None => {
+                self.walk(&Exact::<D>::new(vectors, query), ef, filter, scratch);
+                out.extend(scratch.results.drain().map(|c| Neighbor {
+                    id: c.id,
+                    distance: c.dist,
+                }));
+            }
+            Some(q) => {
+                // Walk on the codes, then re-score the whole beam exactly.
+                let mut buf = std::mem::take(&mut scratch.query_buf);
+                let offset = q.codebook.prepare(self.metric, query, &mut buf);
+                let codes = &*q.codes;
+                match (&*q.codebook, self.metric) {
+                    (Codebook::Sq8 { .. }, Metric::InnerProduct) => {
+                        let weights = &buf[..];
+                        let dist = Sq8Ip {
+                            codes,
+                            weights,
+                            offset,
+                        };
+                        self.walk(&dist, ef, filter, scratch);
+                    }
+                    (Codebook::Sq8 { .. }, Metric::L2) => {
+                        let (query, weights) = buf.split_at(self.dim);
+                        let dist = Sq8L2 {
+                            codes,
+                            query,
+                            weights,
+                        };
+                        self.walk(&dist, ef, filter, scratch);
+                    }
+                    (Codebook::Pq { .. }, _) => {
+                        let tables = buf.as_chunks::<PQ_CENTROIDS>().0;
+                        let dist = PqDistance {
+                            codes,
+                            tables,
+                            offset,
+                        };
+                        self.walk(&dist, ef, filter, scratch);
+                    }
+                }
+                scratch.query_buf = buf;
+                out.extend(scratch.results.drain().map(|c| Neighbor {
+                    id: c.id,
+                    distance: D::eval(query, vectors.get(c.id)),
+                }));
+            }
+        }
+        // Draining a max-heap yields arbitrary order; sort the (small) result set.
+        out.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
+        out.truncate(k);
+    }
+
+    /// Greedy descent through the upper layers, then a beam of `ef` on the
+    /// base layer; leaves the beam in `scratch.results`.
+    #[inline(always)]
+    fn walk<Q: QueryDistance, F: Fn(u32) -> bool>(
+        &self,
+        dist: &Q,
+        ef: usize,
+        filter: &F,
+        scratch: &mut SearchScratch,
+    ) {
         let mut cur = Cand {
-            dist: D::eval(query, vectors.get(self.entry_point)),
+            dist: dist.dist(self.entry_point),
             id: self.entry_point,
         };
         for level in (1..=self.max_level).rev() {
-            cur = greedy::<D, _>(self, vectors, query, cur, level);
+            cur = greedy(self, dist, cur, level);
         }
-        search_layer::<D, _, _>(self, vectors, query, cur, ef.max(k), 0, scratch, filter);
-        // Draining a max-heap yields arbitrary order; sort the (small) result set.
-        out.extend(scratch.results.drain().map(|c| Neighbor {
-            id: c.id,
-            distance: c.dist,
-        }));
-        out.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
-        out.truncate(k);
+        search_layer(self, dist, cur, ef, 0, scratch, filter);
     }
 
     /// Exact top-k by linear scan over the stored vectors.
@@ -482,6 +600,8 @@ impl Hnsw {
                 + std::mem::size_of_val(&*self.upper)
                 + std::mem::size_of_val(&*self.upper_offsets)
                 + std::mem::size_of_val(&*self.levels),
+            code_bytes: self.quant.as_ref().map_or(0, |q| q.codes.len()),
+            codebook_bytes: self.quant.as_ref().map_or(0, |q| q.codebook.bytes()),
         }
     }
 
@@ -496,6 +616,11 @@ impl Hnsw {
             || self.layer0.len() != n * (1 + 2 * self.m)
         {
             return Err("array lengths are inconsistent".into());
+        }
+        if let Some(q) = &self.quant
+            && q.codes.len() != n * q.codebook.code_len()
+        {
+            return Err("code array has wrong length".into());
         }
         if n == 0 {
             return Ok(());
@@ -563,6 +688,13 @@ impl Hnsw {
             }
         }
         Ok(())
+    }
+}
+
+fn build_threads(threads: usize) -> usize {
+    match threads {
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
+        t => t,
     }
 }
 
@@ -767,6 +899,73 @@ mod tests {
         }
         let recall = total / (n / 40) as f64;
         assert!(recall > 0.95, "recall {recall}");
+    }
+
+    #[test]
+    fn quantized_walk_keeps_recall_with_a_wider_beam() {
+        let dim = 32;
+        let n = 4_000;
+        let mut data = grid(n, dim);
+        for v in data.chunks_exact_mut(dim) {
+            for x in v.iter_mut() {
+                *x -= 0.5;
+            }
+            normalize(v);
+        }
+        let base = Hnsw::build(data, dim, &HnswParams::default()).unwrap();
+        let queries: Vec<Vec<f32>> = (0..n as u32)
+            .step_by(40)
+            .map(|id| base.vector(id).iter().map(|x| x + 0.01).collect())
+            .collect();
+        let recall = |idx: &Hnsw, ef: usize| {
+            queries
+                .iter()
+                .map(|q| recall_at_k(&idx.search(q, 10, ef), &idx.exact_search(q, 10)))
+                .sum::<f64>()
+                / queries.len() as f64
+        };
+        let exact = recall(&base, 64);
+        for (q, floor) in [
+            (Quantization::Sq8, exact - 0.01),
+            (Quantization::Pq { subspaces: 16 }, 0.9),
+        ] {
+            let idx = base.clone().with_quantization(q).unwrap();
+            idx.check_invariants().unwrap();
+            let r = recall(&idx, 64);
+            assert!(r >= floor, "{q:?}: recall {r} vs f32 {exact}");
+            assert_eq!(idx.stats().code_bytes, n * q.code_len(dim));
+        }
+        // Dropping the codes restores the f32 walk exactly.
+        let back = base
+            .clone()
+            .with_quantization(Quantization::Sq8)
+            .unwrap()
+            .with_quantization(Quantization::None)
+            .unwrap();
+        assert_eq!(back.stats().code_bytes, 0);
+        assert_eq!(
+            back.search(&queries[0], 10, 64),
+            base.search(&queries[0], 10, 64)
+        );
+    }
+
+    #[test]
+    fn extend_encodes_new_vectors_with_the_existing_codebook() {
+        let dim = 8;
+        let data = grid(1_500, dim);
+        let p = HnswParams {
+            metric: Metric::L2,
+            threads: 1,
+            quantization: Quantization::Sq8,
+            ..HnswParams::default()
+        };
+        let idx = Hnsw::build(data[..1_000 * dim].to_vec(), dim, &p).unwrap();
+        let grown = idx.extend(&data[1_000 * dim..], &p).unwrap();
+        grown.check_invariants().unwrap();
+        assert_eq!(grown.quantization(), Quantization::Sq8);
+        assert_eq!(grown.stats().codebook_bytes, idx.stats().codebook_bytes);
+        let hit = grown.search(grown.vector(1_200), 1, 64);
+        assert_eq!(hit[0].distance, 0.0);
     }
 
     #[test]

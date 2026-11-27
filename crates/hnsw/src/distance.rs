@@ -78,6 +78,60 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     reduce(acc) + tail
 }
 
+/// `<w, c>` with the bytes of `c` widened to f32: the SQ8 kernel, with the
+/// query already folded into `w` (see `crate::quant`).
+///
+/// # Panics
+/// Panics if the lengths differ.
+#[inline]
+#[must_use]
+pub fn dot_u8(w: &[f32], c: &[u8]) -> f32 {
+    assert_eq!(w.len(), c.len(), "dot_u8: length mismatch");
+    let (w_chunks, w_tail) = w.as_chunks::<LANES>();
+    let (c_chunks, c_tail) = c.as_chunks::<LANES>();
+    let mut acc = [0.0f32; LANES];
+    for (x, y) in w_chunks.iter().zip(c_chunks) {
+        for i in 0..LANES {
+            acc[i] = mul_add(x[i], f32::from(y[i]), acc[i]);
+        }
+    }
+    let mut tail = 0.0f32;
+    for (x, y) in w_tail.iter().zip(c_tail) {
+        tail = mul_add(*x, f32::from(*y), tail);
+    }
+    reduce(acc) + tail
+}
+
+/// `sum(w * (q - c)^2)` with the bytes of `c` widened to f32: the SQ8 L2
+/// kernel, with `q` already in code units (see `crate::quant`).
+///
+/// # Panics
+/// Panics if the lengths differ.
+#[inline]
+#[must_use]
+pub fn l2_u8(q: &[f32], w: &[f32], c: &[u8]) -> f32 {
+    assert!(
+        q.len() == c.len() && w.len() == c.len(),
+        "l2_u8: length mismatch"
+    );
+    let (q_chunks, q_tail) = q.as_chunks::<LANES>();
+    let (w_chunks, w_tail) = w.as_chunks::<LANES>();
+    let (c_chunks, c_tail) = c.as_chunks::<LANES>();
+    let mut acc = [0.0f32; LANES];
+    for ((x, wt), y) in q_chunks.iter().zip(w_chunks).zip(c_chunks) {
+        for i in 0..LANES {
+            let d = x[i] - f32::from(y[i]);
+            acc[i] = mul_add(wt[i] * d, d, acc[i]);
+        }
+    }
+    let mut tail = 0.0f32;
+    for ((x, wt), y) in q_tail.iter().zip(w_tail).zip(c_tail) {
+        let d = x - f32::from(*y);
+        tail += wt * d * d;
+    }
+    reduce(acc) + tail
+}
+
 /// Pairwise tree reduction; keeps the summation order fixed and the error low.
 #[inline]
 fn reduce(mut acc: [f32; LANES]) -> f32 {
@@ -200,6 +254,24 @@ mod tests {
             let b = seq(n, 0.3);
             let expected: f32 = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum();
             assert!((l2_squared(&a, &b) - expected).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn byte_kernels_match_definitions() {
+        for n in [0, 1, 15, 16, 17, 64, 100] {
+            let w = seq(n, 0.25);
+            let q = seq(n, 3.0);
+            let c: Vec<u8> = (0..n).map(|i| ((i * 37) % 256) as u8).collect();
+            let dot_ref: f32 = w.iter().zip(&c).map(|(x, &y)| x * f32::from(y)).sum();
+            assert!((dot_u8(&w, &c) - dot_ref).abs() < 1e-2 * dot_ref.abs().max(1.0));
+            let l2_ref: f32 = q
+                .iter()
+                .zip(&w)
+                .zip(&c)
+                .map(|((x, wt), &y)| wt * (x - f32::from(y)).powi(2))
+                .sum();
+            assert!((l2_u8(&q, &w, &c) - l2_ref).abs() < 1e-3 * l2_ref.abs().max(1.0));
         }
     }
 

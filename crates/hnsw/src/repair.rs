@@ -39,7 +39,7 @@
 use crate::Hnsw;
 use crate::connectivity::Reach;
 use crate::distance::Distance;
-use crate::search::{Cand, Layers, SearchScratch, greedy, search_layer};
+use crate::search::{Cand, Exact, Layers, SearchScratch, greedy, search_layer};
 
 /// Rounds of local strong-connectivity repair before falling back to linking
 /// the strongly connected components into a cycle. Each round fixes every
@@ -402,10 +402,11 @@ impl Hnsw {
             dist: D::eval(query, vectors.get(self.entry_point)),
             id: self.entry_point,
         };
+        let exact = Exact::<D>::new(vectors, query);
         for l in (level + 1..=self.max_level).rev() {
-            cur = greedy::<D, _>(self, vectors, query, cur, l);
+            cur = greedy(self, &exact, cur, l);
         }
-        search_layer::<D, _, _>(self, vectors, query, cur, ef, level, scratch, &filter);
+        search_layer(self, &exact, cur, ef, level, scratch, &filter);
         out.extend(scratch.results.drain());
         out.sort_unstable();
     }

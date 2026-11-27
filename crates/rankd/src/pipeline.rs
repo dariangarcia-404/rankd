@@ -223,8 +223,13 @@ impl Engine {
         let features = FeatureStore::load(dir, &manifest)?;
         let (n, dim) = (manifest.n_items, manifest.item_embeddings.dim);
 
+        // A cached graph is reused whatever its quantisation; the codes are
+        // re-derived if the configured one differs (the graph does not
+        // depend on it).
         let cached = match &config.index_cache {
-            Some(path) if path.exists() => Some(load_index(path, n, dim)?),
+            Some(path) if path.exists() => {
+                Some(load_index(path, n, dim)?.with_quantization(config.hnsw.quantization)?)
+            }
             _ => None,
         };
         let (index, index_build_time) = match cached {

@@ -1,7 +1,7 @@
 //! Property tests for the HNSW index.
 
 use proptest::prelude::*;
-use rankd_hnsw::{Hnsw, HnswParams, Metric, exact_search, recall_at_k};
+use rankd_hnsw::{Hnsw, HnswParams, Metric, Quantization, exact_search, recall_at_k};
 
 /// A random dataset: (dim, row-major data). Values come from a small alphabet
 /// part of the time so duplicates and exact ties are common.
@@ -25,7 +25,18 @@ fn params(m: usize, ef_construction: usize, metric: Metric, threads: usize) -> H
         keep_pruned: true,
         repair: true,
         min_in_degree: 4,
+        quantization: Quantization::None,
     }
+}
+
+/// SQ8, or PQ with one or two dimensions per subspace.
+fn quantization(dim: usize) -> impl Strategy<Value = Quantization> {
+    let pq = if dim.is_multiple_of(2) { dim / 2 } else { dim };
+    prop_oneof![
+        Just(Quantization::Sq8),
+        Just(Quantization::Pq { subspaces: pq }),
+        Just(Quantization::Pq { subspaces: dim }),
+    ]
 }
 
 /// Whether every node on the base layer can reach every other.
@@ -181,12 +192,50 @@ proptest! {
         prop_assert_eq!(hits.len(), k.min(allowed));
     }
 
+    /// A quantised walk re-scores its beam with the f32 vectors, so results
+    /// carry exact distances, respect the filter, and a beam as wide as the
+    /// index is exact, whatever the code error.
+    #[test]
+    fn quantized_search_rescores_exactly(
+        ((dim, data), q) in dataset(150, 8).prop_flat_map(|(dim, data)| {
+            (Just((dim, data)), quantization(dim))
+        }),
+        metric in metric(),
+        k in 1usize..20,
+        modulus in 1u32..4,
+        pick in any::<prop::sample::Index>(),
+    ) {
+        let n = data.len() / dim;
+        let p = HnswParams { quantization: q, ..params(6, 40, metric, 1) };
+        let idx = Hnsw::build(data.clone(), dim, &p).unwrap();
+        prop_assert_eq!(idx.quantization(), q);
+        prop_assert_eq!(idx.check_invariants(), Ok(()));
+        let query = idx.vector(pick.index(n) as u32).to_vec();
+        let hits = idx.search_filtered(&query, k, 16, |id| id % modulus == 0);
+        for w in hits.windows(2) {
+            prop_assert!(w[0].distance <= w[1].distance);
+        }
+        for h in &hits {
+            prop_assert!(h.id % modulus == 0);
+            prop_assert_eq!(h.distance, metric.distance(&query, idx.vector(h.id)));
+        }
+        if metric == Metric::L2 {
+            prop_assert!(strongly_connected(&idx));
+            let approx = idx.search(&query, k, n);
+            let exact = exact_search(&data, dim, metric, &query, k);
+            prop_assert!((recall_at_k(&approx, &exact) - 1.0).abs() < 1e-12);
+        }
+    }
+
     #[test]
     fn serialisation_round_trips(
-        (dim, data) in dataset(120, 6),
+        ((dim, data), q) in dataset(120, 6).prop_flat_map(|(dim, data)| {
+            (Just((dim, data)), prop_oneof![Just(Quantization::None), quantization(dim)])
+        }),
         metric in metric(),
     ) {
-        let idx = Hnsw::build(data, dim, &params(4, 16, metric, 1)).unwrap();
+        let p = HnswParams { quantization: q, ..params(4, 16, metric, 1) };
+        let idx = Hnsw::build(data, dim, &p).unwrap();
         let mut buf = Vec::new();
         idx.write_to(&mut buf).unwrap();
         let back = Hnsw::read_from(&mut buf.as_slice()).unwrap();

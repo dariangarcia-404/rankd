@@ -3,6 +3,11 @@
 //!
 //! Ground truth is exact brute-force search. Recall@k follows ann-benchmarks:
 //! the fraction of returned items within the true k-th distance.
+//!
+//! `--quantization f32,sq8,pq16` repeats the recall/latency tables with the
+//! graph walk on compressed codes (same graph, codes added afterwards), and
+//! `--synthetic N` replaces the trained embeddings by N clustered random
+//! unit vectors, to see what happens when the vectors no longer fit in cache.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -13,7 +18,8 @@ use rankd::artifacts::{Manifest, TensorFile};
 use rankd::features::FeatureStore;
 use rankd::model::UserTower;
 use rankd_hnsw::{
-    Hnsw, HnswParams, LayerConnectivity, Metric, Neighbor, SearchScratch, exact_search, recall_at_k,
+    Hnsw, HnswParams, LayerConnectivity, Metric, Neighbor, Quantization, SearchScratch,
+    exact_search, normalize, recall_at_k,
 };
 
 #[derive(Parser)]
@@ -56,6 +62,76 @@ struct Cli {
     /// a beam as wide as the index, then exit.
     #[arg(long)]
     diagnose: bool,
+    /// Graph-walk vector formats to compare on the same graph: f32, sq8, or
+    /// pq<bytes> (e.g. pq16).
+    #[arg(long, value_delimiter = ',', default_value = "f32")]
+    quantization: Vec<String>,
+    /// Use this many synthetic clustered unit vectors (64-d) instead of the
+    /// trained embeddings; queries are perturbed cluster centres.
+    #[arg(long)]
+    synthetic: Option<usize>,
+}
+
+fn parse_quantization(s: &str) -> Result<Quantization> {
+    Ok(match s {
+        "f32" | "none" => Quantization::None,
+        "sq8" => Quantization::Sq8,
+        _ => {
+            let n = s
+                .strip_prefix("pq")
+                .and_then(|n| n.parse().ok())
+                .with_context(|| format!("unknown quantization {s:?}"))?;
+            Quantization::Pq { subspaces: n }
+        }
+    })
+}
+
+/// SplitMix64, for reproducible synthetic data.
+struct Rng(u64);
+
+impl Rng {
+    fn next_f32(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Approximately standard normal (sum of four uniforms).
+    fn normal(&mut self) -> f32 {
+        ((0..4).map(|_| self.next_f32()).sum::<f32>() - 2.0) * 3.0f32.sqrt()
+    }
+}
+
+/// `n` unit vectors around `n / 100` random centres, and `queries` vectors
+/// near random centres. The spread is set so that clusters overlap.
+fn synthetic(n: usize, queries: usize) -> Data {
+    let dim = 64;
+    let mut rng = Rng(0xDA7A);
+    let n_centres = (n / 100).max(1);
+    let mut centres: Vec<f32> = (0..n_centres * dim).map(|_| rng.normal()).collect();
+    for c in centres.chunks_exact_mut(dim) {
+        normalize(c);
+    }
+    let mut sample = |count: usize, spread: f32| {
+        let mut out = vec![0.0f32; count * dim];
+        for v in out.chunks_exact_mut(dim) {
+            let c = (rng.next_f32() * n_centres as f32) as usize % n_centres;
+            for (x, &m) in v.iter_mut().zip(&centres[c * dim..(c + 1) * dim]) {
+                *x = m + spread * rng.normal() / (dim as f32).sqrt();
+            }
+            normalize(v);
+        }
+        out
+    };
+    let items = sample(n, 0.6);
+    let queries = sample(queries, 0.8);
+    Data {
+        dim,
+        items,
+        queries,
+    }
 }
 
 struct Data {
@@ -353,17 +429,30 @@ fn diagnose(cli: &Cli, data: &Data) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let data = load(&cli)?;
+    let data = match cli.synthetic {
+        Some(n) => synthetic(n, cli.queries),
+        None => load(&cli)?,
+    };
+    let quantizations = cli
+        .quantization
+        .iter()
+        .map(|s| parse_quantization(s))
+        .collect::<Result<Vec<_>>>()?;
     if cli.diagnose {
         return diagnose(&cli, &data);
     }
     let n = data.items.len() / data.dim;
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     println!(
-        "{} items x {} dims, {} queries (user-tower outputs), metric = cosine",
+        "{} items x {} dims, {} queries ({}), metric = cosine",
         n,
         data.dim,
-        data.queries.len() / data.dim
+        data.queries.len() / data.dim,
+        if cli.synthetic.is_some() {
+            "synthetic clustered unit vectors"
+        } else {
+            "user-tower outputs"
+        }
     );
 
     let (index, build_time) = build(&data, &cli, cli.m, 0)?;
@@ -396,25 +485,61 @@ fn main() -> Result<()> {
     let kmax = cli.candidates.max(10);
     let truth = ground_truth(&data, kmax);
 
-    let mut rows = Vec::new();
-    for &ef in &cli.ef {
-        rows.push((ef.to_string(), measure(&index, &data, &truth, 10, ef)));
-    }
-    rows.push(("exact (scan)".into(), brute_force_latency(&data, 10)));
-    print_table("k = 10, single thread:", 10, &rows);
+    for &q in &quantizations {
+        let start = Instant::now();
+        let index = index.clone().with_quantization(q)?;
+        let encode = start.elapsed();
+        let s = index.stats();
+        let per_item = |bytes: usize| bytes as f64 / n as f64;
+        println!(
+            "\n=== walk on {q:?}: codes {:.1} MB ({:.0} B/item), codebook {:.1} KB, trained+encoded in {:.2} s; \
+             walk working set {:.0} B/item (graph {:.0} + {}), resident {:.0} B/item (f32 {:.0} + graph + codes)",
+            s.code_bytes as f64 / 1e6,
+            per_item(s.code_bytes),
+            s.codebook_bytes as f64 / 1e3,
+            encode.as_secs_f64(),
+            per_item(
+                s.graph_bytes
+                    + if q == Quantization::None {
+                        s.vector_bytes
+                    } else {
+                        s.code_bytes
+                    }
+            ),
+            per_item(s.graph_bytes),
+            if q == Quantization::None {
+                "f32 vectors"
+            } else {
+                "codes"
+            },
+            per_item(s.vector_bytes + s.graph_bytes + s.code_bytes),
+            per_item(s.vector_bytes),
+        );
 
-    let k = cli.candidates;
-    let mut rows = Vec::new();
-    for &ef in &cli.serving_ef {
-        let ef = ef.max(k);
-        rows.push((ef.to_string(), measure(&index, &data, &truth, k, ef)));
+        let mut rows = Vec::new();
+        for &ef in &cli.ef {
+            rows.push((ef.to_string(), measure(&index, &data, &truth, 10, ef)));
+        }
+        if q == Quantization::None {
+            rows.push(("exact (scan)".into(), brute_force_latency(&data, 10)));
+        }
+        print_table(&format!("k = 10, single thread, {q:?}:"), 10, &rows);
+
+        let k = cli.candidates;
+        let mut rows = Vec::new();
+        for &ef in &cli.serving_ef {
+            let ef = ef.max(k);
+            rows.push((ef.to_string(), measure(&index, &data, &truth, k, ef)));
+        }
+        if q == Quantization::None {
+            rows.push(("exact (scan)".into(), brute_force_latency(&data, k)));
+        }
+        print_table(
+            &format!("k = {k} (serving candidate set), single thread, {q:?}:"),
+            k,
+            &rows,
+        );
     }
-    rows.push(("exact (scan)".into(), brute_force_latency(&data, k)));
-    print_table(
-        &format!("k = {k} (serving candidate set), single thread:"),
-        k,
-        &rows,
-    );
 
     if !cli.m_sweep.is_empty() {
         println!(

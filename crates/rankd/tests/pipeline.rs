@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rankd::catalog::{InsertError, MergeConfig};
 use rankd::model::{RankerBatch, RankerScratch};
 use rankd::{Engine, EngineConfig, EngineError, NewItem, Request, Scratch};
+use rankd_hnsw::Quantization;
 
 fn engine() -> Engine {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
@@ -175,6 +176,26 @@ fn rejects_bad_requests() {
             ),
             "{req:?}"
         );
+    }
+}
+
+/// With a beam as wide as the index, a quantised walk re-scored in f32
+/// returns exactly what the f32 walk returns, end to end.
+#[test]
+fn quantized_retrieval_with_a_full_beam_matches_f32() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
+    let reference = engine();
+    for q in [Quantization::Sq8, Quantization::Pq { subspaces: 16 }] {
+        let mut config = EngineConfig::default();
+        config.hnsw.quantization = q;
+        let e = Engine::load(&dir, config).unwrap();
+        assert_eq!(e.items().index().base().quantization(), q);
+        let mut req = Request::for_user(7);
+        req.ef_search = Some(300);
+        let mut s = Scratch::default();
+        let got = e.recommend(&req, &mut s).unwrap();
+        let want = reference.recommend(&req, &mut s).unwrap();
+        assert_eq!(got.items, want.items, "{q:?}");
     }
 }
 

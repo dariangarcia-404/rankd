@@ -329,6 +329,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             "ef_construction": graph.ef_construction(),
             "default_ef_search": e.config().default_ef_search,
             "graph_items": graph.len(),
+            "quantization": format!("{:?}", graph.quantization()),
             "unmerged_items": items.index().delta_len(),
             "merging": e.catalog().merging(),
         },

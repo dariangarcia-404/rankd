@@ -4,7 +4,7 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use rankd_hnsw::distance::{dot, dot_naive, l2_squared};
+use rankd_hnsw::distance::{dot, dot_naive, dot_u8, l2_squared};
 
 fn data(n: usize, salt: usize) -> Vec<f32> {
     (0..n)
@@ -25,6 +25,10 @@ fn bench(c: &mut Criterion) {
         });
         g.bench_with_input(BenchmarkId::new("l2_squared", dim), &dim, |bch, _| {
             bch.iter(|| l2_squared(black_box(&a), black_box(&b)));
+        });
+        let codes: Vec<u8> = (0..dim).map(|i| (i * 37 % 256) as u8).collect();
+        g.bench_with_input(BenchmarkId::new("dot_u8 (sq8)", dim), &dim, |bch, _| {
+            bch.iter(|| dot_u8(black_box(&a), black_box(&codes)));
         });
     }
     g.finish();

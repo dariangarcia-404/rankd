@@ -2,6 +2,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::marker::PhantomData;
 use std::ops::Deref;
 
 use crate::distance::Distance;
@@ -58,6 +59,45 @@ impl<'a> Vectors<'a> {
     }
 }
 
+/// Distance from the current query to a node, by id. The graph walk is
+/// generic over it so that the same loop runs on full-precision vectors
+/// ([`Exact`]) and on compressed codes (`crate::quant`).
+pub(crate) trait QueryDistance {
+    /// Number of nodes (the visited set is sized to it).
+    fn len(&self) -> usize;
+    fn dist(&self, id: u32) -> f32;
+}
+
+/// Exact distance on the stored f32 vectors.
+pub(crate) struct Exact<'a, D> {
+    vectors: Vectors<'a>,
+    query: &'a [f32],
+    _metric: PhantomData<D>,
+}
+
+impl<'a, D: Distance> Exact<'a, D> {
+    #[inline(always)]
+    pub fn new(vectors: Vectors<'a>, query: &'a [f32]) -> Self {
+        Self {
+            vectors,
+            query,
+            _metric: PhantomData,
+        }
+    }
+}
+
+impl<D: Distance> QueryDistance for Exact<'_, D> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.vectors.data.len() / self.vectors.dim
+    }
+
+    #[inline(always)]
+    fn dist(&self, id: u32) -> f32 {
+        D::eval(self.query, self.vectors.get(id))
+    }
+}
+
 /// Generation-stamped visited set: clearing is O(1) except once every 2^32
 /// searches, so a search costs nothing proportional to the index size.
 #[derive(Debug, Default)]
@@ -96,6 +136,8 @@ pub struct SearchScratch {
     pub(crate) candidates: BinaryHeap<Reverse<Cand>>,
     pub(crate) results: BinaryHeap<Cand>,
     fresh: Vec<u32>,
+    /// The query folded into weights or lookup tables for a quantised walk.
+    pub(crate) query_buf: Vec<f32>,
 }
 
 impl SearchScratch {
@@ -108,10 +150,9 @@ impl SearchScratch {
 /// Greedy descent on one layer: move to the closest neighbour until no
 /// neighbour improves. Used on the sparse upper layers (ef = 1).
 #[inline]
-pub(crate) fn greedy<D: Distance, G: Layers>(
+pub(crate) fn greedy<G: Layers, Q: QueryDistance>(
     graph: &G,
-    vectors: Vectors<'_>,
-    query: &[f32],
+    query: &Q,
     mut cur: Cand,
     level: usize,
 ) -> Cand {
@@ -119,7 +160,7 @@ pub(crate) fn greedy<D: Distance, G: Layers>(
         let mut improved = false;
         let links = graph.links(cur.id, level);
         for &nb in links.iter() {
-            let d = D::eval(query, vectors.get(nb));
+            let d = query.dist(nb);
             if d < cur.dist {
                 cur = Cand { dist: d, id: nb };
                 improved = true;
@@ -139,10 +180,9 @@ pub(crate) fn greedy<D: Distance, G: Layers>(
 /// expanded, so filtering does not disconnect the graph; it only keeps them
 /// out of the result set.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn search_layer<D: Distance, G: Layers, F: Fn(u32) -> bool>(
+pub(crate) fn search_layer<G: Layers, Q: QueryDistance, F: Fn(u32) -> bool>(
     graph: &G,
-    vectors: Vectors<'_>,
-    query: &[f32],
+    query: &Q,
     entry: Cand,
     ef: usize,
     level: usize,
@@ -154,10 +194,11 @@ pub(crate) fn search_layer<D: Distance, G: Layers, F: Fn(u32) -> bool>(
         candidates,
         results,
         fresh,
+        ..
     } = scratch;
     candidates.clear();
     results.clear();
-    visited.reset(vectors.data.len() / vectors.dim);
+    visited.reset(query.len());
 
     visited.check_and_mark(entry.id);
     candidates.push(Reverse(entry));
@@ -186,7 +227,7 @@ pub(crate) fn search_layer<D: Distance, G: Layers, F: Fn(u32) -> bool>(
             );
         }
         for &nb in fresh.iter() {
-            let d = D::eval(query, vectors.get(nb));
+            let d = query.dist(nb);
             if results.len() < ef || d < bound {
                 let cand = Cand { dist: d, id: nb };
                 candidates.push(Reverse(cand));
