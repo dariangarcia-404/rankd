@@ -329,3 +329,34 @@ fn replay_merges_to_bound_the_delta() {
     back.items().index().base().check_invariants().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A log whose records the snapshot entirely covers (and goes beyond) is
+/// cut at start-up, so the next change does not leave a gap in its
+/// numbering.
+#[test]
+fn a_log_the_snapshot_covers_is_cut_at_start_up() {
+    let dir = temp_dir("wal-covered");
+    let c = config(&dir, FsyncPolicy::Never);
+    let wal_path = dir.join("catalog.wal");
+    let e = Engine::load(&fixture(), c.clone()).unwrap();
+    make_changes(&e);
+    let old = std::fs::read(&wal_path).unwrap();
+    e.delete_item(9).unwrap();
+    e.save_snapshot(false).unwrap();
+    drop(e);
+    // As if the cut after the snapshot never happened and the last record
+    // were lost: the log ends at 8, the snapshot holds 9.
+    std::fs::write(&wal_path, &old).unwrap();
+    let back = Engine::load(&fixture(), c.clone()).unwrap();
+    assert_eq!(back.wal_replay().unwrap().applied, 0);
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().len(),
+        wal::HEADER_LEN as u64
+    );
+    back.delete_item(10).unwrap();
+    drop(back);
+    let again = Engine::load(&fixture(), c).unwrap();
+    assert_eq!(again.wal_replay().unwrap().applied, 1);
+    assert_eq!(again.items().seq(), 10);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

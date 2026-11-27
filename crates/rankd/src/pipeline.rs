@@ -270,8 +270,9 @@ fn replay_wal(
         torn_bytes: opened.torn_bytes,
         ..ReplayReport::default()
     };
+    let snapshot_seq = catalog.load().seq();
     if let Some(&(first, _)) = opened.records.first() {
-        let have = catalog.load().seq();
+        let have = snapshot_seq;
         if first > have + 1 {
             return Err(err(format!(
                 "the log starts at change {first} but the catalog holds changes up to {have}; \
@@ -290,7 +291,19 @@ fn replay_wal(
             report.merges += 1;
         }
     }
-    catalog.attach_wal(opened.wal);
+    let wal = opened.wal;
+    // A log whose every record the snapshot already holds (a cut after the
+    // last snapshot did not happen) is cut now, so that the next append's
+    // number follows the file's last one. Never when records were applied:
+    // those exist only in the log.
+    if report.applied == 0
+        && wal.last_seq() <= snapshot_seq
+        && wal.file_len() > crate::wal::HEADER_LEN as u64
+    {
+        wal.truncate_through(snapshot_seq)
+            .map_err(|e: WalError| err(e.to_string()))?;
+    }
+    catalog.attach_wal(wal);
     catalog.merge_if_due();
     Ok(report)
 }
