@@ -82,6 +82,13 @@ pub struct Ranker {
 
 impl Ranker {
     pub fn load(dir: &Path, manifest: &Manifest) -> Result<Self, ArtifactError> {
+        Self::from_tensors(TensorFile::load(dir, &manifest.ranker.file)?, manifest)
+    }
+
+    /// Builds the ranker from an already parsed tensor file (for callers
+    /// without a filesystem, such as the wasm32 demo), with the same checks
+    /// as [`load`](Self::load).
+    pub fn from_tensors(mut f: TensorFile, manifest: &Manifest) -> Result<Self, ArtifactError> {
         let spec = &manifest.ranker;
         let d = spec.emb_dim;
         let n_dense = manifest.dense_features.len();
@@ -98,7 +105,6 @@ impl Ranker {
                 d + N_INTER
             )));
         }
-        let mut f = TensorFile::load(dir, &spec.file)?;
         let mut table = |name: &str, rows: usize| -> Result<Embedding, ArtifactError> {
             Ok(Embedding::new(
                 f.take_f32(&format!("{name}.weight"), &[rows, d])?,

@@ -9,20 +9,30 @@
 //! readers ([`catalog`]). Per-request buffers live in [`Scratch`].
 
 pub mod artifacts;
+#[cfg(feature = "server")]
 pub mod auth;
+#[cfg(feature = "server")]
 pub mod catalog;
 pub mod features;
+#[cfg(feature = "server")]
 pub mod metrics;
 pub mod mmr;
 pub mod model;
 pub mod parity;
+#[cfg(feature = "server")]
 pub mod pipeline;
+#[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "server")]
 pub mod snapshot;
+#[cfg(feature = "server")]
 pub mod tls;
+#[cfg(feature = "server")]
 pub mod wal;
 
+#[cfg(feature = "server")]
 pub use catalog::{InsertError, NewItem};
+#[cfg(feature = "server")]
 pub use pipeline::{
     Engine, EngineConfig, EngineError, Recommendation, ReplayReport, Request, Response, Scratch,
     StageTimings, VectorStorage, WalConfig,
