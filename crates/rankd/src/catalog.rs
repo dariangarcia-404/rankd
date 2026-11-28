@@ -182,16 +182,27 @@ impl Catalog {
         self,
         f: impl FnOnce(Hnsw) -> Result<Hnsw, BuildError>,
     ) -> Result<Self, BuildError> {
-        let graph = f(Arc::unwrap_or_clone(Arc::clone(self.index.base())))?;
-        let deleted: Vec<u32> = self.index.deleted_ids().collect();
-        let index = Segments::from_parts(
-            Arc::new(graph),
-            self.index.delta_first(),
-            &self.index.delta().to_vec(),
-            &deleted,
-        )
-        .expect("parts of a valid collection");
-        Ok(Self { index, ..self })
+        let Self {
+            index,
+            trained,
+            inserted,
+            seq,
+        } = self;
+        let deleted: Vec<u32> = index.deleted_ids().collect();
+        let (delta_first, delta) = (index.delta_first(), index.delta().to_vec());
+        let base = Arc::clone(index.base());
+        // The last reference, unless someone else holds the graph: then it
+        // is copied.
+        drop(index);
+        let graph = f(Arc::unwrap_or_clone(base))?;
+        let index = Segments::from_parts(Arc::new(graph), delta_first, &delta, &deleted)
+            .expect("parts of a valid collection");
+        Ok(Self {
+            index,
+            trained,
+            inserted,
+            seq,
+        })
     }
 
     #[must_use]

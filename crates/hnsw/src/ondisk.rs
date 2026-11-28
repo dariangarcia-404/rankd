@@ -100,9 +100,9 @@ impl VectorFile {
     }
 
     /// Writes `vectors` to a new file in `dir` and opens it; on Unix the
-    /// file is unlinked at once, so it lives exactly as long as the
-    /// returned value (and its clones' owners) keep it open, and a crash
-    /// never leaves it behind. Not flushed to stable storage: it is a
+    /// file is unlinked as soon as it is created, so it lives exactly as
+    /// long as the returned value keeps it open, and a crash never leaves
+    /// it behind. Not flushed to stable storage: it is a
     /// cache of data held elsewhere (a snapshot or the artifacts).
     pub fn create_temporary(dir: &Path, vectors: &[f32], dim: usize) -> io::Result<Self> {
         assert!(dim > 0 && vectors.len().is_multiple_of(dim));
@@ -116,17 +116,14 @@ impl VectorFile {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        let written = (|| {
-            let mut w = BufWriter::with_capacity(1 << 20, &file);
-            write_header_and_rows(&mut w, vectors, dim)?;
-            w.flush()
-        })();
+        // Unlinked before anything is written, so that even a crash in the
+        // middle of the write leaves nothing behind.
         #[cfg(unix)]
-        let removed = std::fs::remove_file(&path);
-        #[cfg(not(unix))]
-        let removed: io::Result<()> = Ok(());
-        written?;
-        removed?;
+        std::fs::remove_file(&path)?;
+        let mut w = BufWriter::with_capacity(1 << 20, &file);
+        write_header_and_rows(&mut w, vectors, dim)?;
+        w.flush()?;
+        drop(w);
         Self::from_file(file)
     }
 
@@ -707,6 +704,25 @@ mod tests {
             assert_eq!(off.search(q, 10, 32), resident.search(q, 10, 32));
             assert_eq!(off.exact_search(q, 5), resident.exact_search(q, 5));
         }
+        // The re-score's rows are kept for the caller, by label.
+        let mut scratch = SearchScratch::default();
+        let mut hits = Vec::new();
+        let compacted = off
+            .with_vectors_loaded()
+            .unwrap()
+            .compact(|id| id % 3 == 0, &params)
+            .offload_to_dir(&dir)
+            .unwrap();
+        compacted.search_with(&queries[..dim], 10, 32, &|_| true, &mut scratch, &mut hits);
+        for h in &hits {
+            assert_eq!(scratch.rescored_row(h.id).unwrap(), resident.vector(h.id));
+        }
+        assert!(scratch.rescored_row(0).is_none(), "deleted, never read");
+        resident.search_with(&queries[..dim], 10, 32, &|_| true, &mut scratch, &mut hits);
+        assert!(
+            scratch.rescored_row(hits[0].id).is_none(),
+            "resident: nothing read"
+        );
         let reads = off.vector_file().unwrap().reads.load(Ordering::Relaxed);
         assert!(reads >= 40 * 32, "{reads}");
         let (mut bytes, mut row) = (Vec::new(), vec![0.0; dim]);

@@ -765,6 +765,7 @@ impl Hnsw {
     ) {
         assert_eq!(query.len(), self.dim, "query dimension mismatch");
         out.clear();
+        scratch.clear_rescored();
         if self.len == 0 || k == 0 {
             return;
         }
@@ -773,6 +774,20 @@ impl Hnsw {
                 self.search_impl::<InnerProductDistance, F>(query, k, ef, filter, scratch, out);
             }
             Metric::L2 => self.search_impl::<L2Distance, F>(query, k, ef, filter, scratch, out),
+        }
+        if !scratch.rescored_ids.is_empty() {
+            if let Some(labels) = &self.labels {
+                for id in &mut scratch.rescored_ids {
+                    *id = labels[*id as usize];
+                }
+            }
+            let SearchScratch {
+                rescored_ids,
+                rescored_sorted,
+                ..
+            } = scratch;
+            rescored_sorted.extend(rescored_ids.iter().enumerate().map(|(p, &l)| (l, p as u32)));
+            rescored_sorted.sort_unstable();
         }
     }
 
@@ -841,6 +856,8 @@ impl Hnsw {
                             results,
                             row,
                             row_bytes,
+                            rescored_ids,
+                            rescored_rows,
                             ..
                         } = scratch;
                         row.resize(self.dim, 0.0);
@@ -849,7 +866,13 @@ impl Hnsw {
                             // A failed read (counted by the file) keeps
                             // the code distance.
                             distance: match file.read_row(c.id as usize, row_bytes, row) {
-                                Ok(()) => D::eval(query, row),
+                                Ok(()) => {
+                                    // Kept for callers that need the rows
+                                    // (see `SearchScratch::rescored_row`).
+                                    rescored_ids.push(c.id);
+                                    rescored_rows.extend_from_slice(row);
+                                    D::eval(query, row)
+                                }
                                 Err(_) => c.dist,
                             },
                         }));

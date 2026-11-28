@@ -141,12 +141,37 @@ pub struct SearchScratch {
     /// A row read from an offloaded vector file, and its bytes.
     pub(crate) row: Vec<f32>,
     pub(crate) row_bytes: Vec<u8>,
+    /// The rows the last search of an offloaded index read for its
+    /// re-score: ids (labels), rows, and (id, position) sorted by id.
+    pub(crate) rescored_ids: Vec<u32>,
+    pub(crate) rescored_rows: Vec<f32>,
+    pub(crate) rescored_sorted: Vec<(u32, u32)>,
 }
 
 impl SearchScratch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The vector of `id` if the last search read it from an offloaded
+    /// index's vector file to re-score it (so a caller that needs the
+    /// candidates' vectors need not read them again).
+    #[must_use]
+    pub fn rescored_row(&self, id: u32) -> Option<&[f32]> {
+        let i = self
+            .rescored_sorted
+            .binary_search_by_key(&id, |&(l, _)| l)
+            .ok()?;
+        let dim = self.rescored_rows.len() / self.rescored_ids.len().max(1);
+        let p = self.rescored_sorted[i].1 as usize;
+        Some(&self.rescored_rows[p * dim..(p + 1) * dim])
+    }
+
+    pub(crate) fn clear_rescored(&mut self) {
+        self.rescored_ids.clear();
+        self.rescored_rows.clear();
+        self.rescored_sorted.clear();
     }
 }
 

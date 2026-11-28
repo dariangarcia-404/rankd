@@ -733,9 +733,15 @@ impl Engine {
             let dim = index.dim();
             s.pool_vectors.resize(pool.len() * dim, 0.0);
             for (p, row) in pool.iter().zip(s.pool_vectors.chunks_exact_mut(dim)) {
-                index
-                    .read_vector(item_ids[*p], &mut s.row_bytes, row)
-                    .map_err(EngineError::VectorFile)?;
+                // Usually read already by the retrieval's re-score.
+                match s.search.rescored_row(item_ids[*p]) {
+                    Some(v) => row.copy_from_slice(v),
+                    None => {
+                        index
+                            .read_vector(item_ids[*p], &mut s.row_bytes, row)
+                            .map_err(EngineError::VectorFile)?;
+                    }
+                }
             }
             let rows = &s.pool_vectors;
             mmr(
