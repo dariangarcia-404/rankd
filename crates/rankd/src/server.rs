@@ -136,6 +136,8 @@ pub struct AppState {
     /// Requests refused with 401 or 403.
     auth_failures: AtomicU64,
     limiter: FailureLimiter,
+    /// The served TLS certificate, for its reload counters.
+    tls: Option<Arc<crate::tls::CertResolver>>,
 }
 
 impl AppState {
@@ -151,6 +153,16 @@ impl AppState {
             auth: Auth::Open,
             auth_failures: AtomicU64::new(0),
             limiter: FailureLimiter::default(),
+            tls: None,
+        }
+    }
+
+    /// This state reporting `resolver`'s certificate reloads in `/metrics`.
+    #[must_use]
+    pub fn with_tls(self, resolver: Arc<crate::tls::CertResolver>) -> Self {
+        Self {
+            tls: Some(resolver),
+            ..self
         }
     }
 
@@ -728,6 +740,22 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
                 "counter",
                 "Re-reads of the token file that found no valid token (the current one was kept).",
                 tokens.reload_failures.load(Ordering::Relaxed),
+            ),
+        ]);
+    }
+    if let Some(tls) = &state.tls {
+        extra.extend([
+            (
+                "rankd_tls_cert_reloads_total",
+                "counter",
+                "Times the TLS certificate and key were re-read and a different certificate installed.",
+                tls.reloads.load(Ordering::Relaxed),
+            ),
+            (
+                "rankd_tls_cert_reload_failures_total",
+                "counter",
+                "Re-reads of the TLS certificate and key that found no valid pair (the current one was kept).",
+                tls.reload_failures.load(Ordering::Relaxed),
             ),
         ]);
     }

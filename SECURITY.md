@@ -32,7 +32,15 @@ in place, all covered by tests (see the README's Testing section):
   same 401; repeated failures lock the client out with a doubling backoff.
 * Optional TLS (`--tls-cert`, `--tls-key`, rustls), with a handshake
   timeout and a cap on handshakes in progress; a server with tokens on a
-  non-loopback address without TLS logs a warning.
+  non-loopback address without TLS logs a warning. The certificate and key
+  are re-read on `SIGHUP` and when they change; a pair that does not parse
+  or whose key does not match the certificate is refused, logged and
+  counted, and the current certificate keeps serving. A new certificate
+  empties the TLS session cache, so no client resumes a session made under
+  the old one (relevant when rotating a compromised key).
+* `rankd health --tls` checks the server's certificate against
+  `--ca-cert`; `--insecure-skip-verify` (no certificate check) is refused
+  for any address that is not loopback.
 * Request bodies are parsed strictly (unknown fields rejected), insert
   batches are bounded, and inserts are refused with 503 when merges fall
   behind.
@@ -49,5 +57,8 @@ Known limits (also in the README's Known gaps): no general request-rate
 limiting (only failed authentication is limited); per-address lockouts
 can be triggered by a neighbour behind the same NAT or proxy; the
 `/health` and `/metrics` routes are open unless `--auth-reads` is set and
-reveal catalog sizes; `rankd health` (the container health check) speaks
-plain HTTP only.
+reveal catalog sizes; TLS has no client-certificate authentication, no
+OCSP stapling and no SNI-based certificate selection, and a reload does not
+check the new certificate's chain or expiry (it only checks that the key
+matches); connections opened before a certificate rotation keep the old
+session until they close.

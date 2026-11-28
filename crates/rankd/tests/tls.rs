@@ -1,14 +1,17 @@
 //! HTTPS: a self-signed certificate generated at test time, the server's
 //! TLS listener in-process and on the real binary, clients that trust the
-//! certificate, one that does not, and one that speaks plain HTTP.
+//! certificate, one that does not, and one that speaks plain HTTP;
+//! replacing the certificate while serving (and refusing bad pairs); and
+//! `rankd health --tls`.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rankd::auth::{Auth, Token};
+use rankd::auth::{Auth, ReloadRetry, Token};
 use rankd::server::{AppState, Executor};
+use rankd::tls::{CertReload, CertResolver};
 use rankd::{Engine, EngineConfig};
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -228,6 +231,372 @@ fn the_binary_serves_https() {
         .block_on(https(addr, &client(Some(&der)), &get("/health", None)))
         .unwrap();
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    drop(child);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A further self-signed certificate (a different key) in `dir`, under
+/// other file names; returns (cert, key, DER).
+fn another(dir: &Path, tag: &str) -> (PathBuf, PathBuf, CertificateDer<'static>) {
+    let sub = dir.join(tag);
+    std::fs::create_dir_all(&sub).unwrap();
+    self_signed(&sub)
+}
+
+/// Replaces `dst` with `src`'s contents through a rename, as renewal tools
+/// do.
+fn install(src: &Path, dst: &Path) {
+    let tmp = dst.with_extension("tmp");
+    std::fs::copy(src, &tmp).unwrap();
+    std::fs::rename(&tmp, dst).unwrap();
+}
+
+/// Sends `request` on an open connection and reads one response (headers
+/// and a `Content-Length` body), leaving the connection open.
+async fn exchange<S>(tls: &mut S, request: &str) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(10), tls.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            n > 0,
+            "connection closed: {}",
+            String::from_utf8_lossy(&buf)
+        );
+        buf.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let len: usize = text[..end]
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                return text.into_owned();
+            }
+        }
+    }
+}
+
+fn quick() -> ReloadRetry {
+    ReloadRetry {
+        attempts: 3,
+        delay: Duration::from_millis(10),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn certificate_reload_in_process() {
+    let dir = temp_dir("reload");
+    let (cert, key, old) = self_signed(&dir);
+    let (new_cert, new_key, new) = another(&dir, "new");
+    let (stray_cert, _, _) = another(&dir, "stray");
+    let resolver = Arc::new(
+        CertResolver::from_files(&cert, &key)
+            .unwrap()
+            .with_retry(quick()),
+    );
+    let config = rankd::tls::config_with(Arc::clone(&resolver)).unwrap();
+    let engine = Arc::new(Engine::load(&fixture(), EngineConfig::default()).unwrap());
+    let state = Arc::new(
+        AppState::new(Arc::clone(&engine), Executor::Inline).with_tls(Arc::clone(&resolver)),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(rankd::server::serve_tls(
+        listener,
+        config,
+        state,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    let (trusts_old, trusts_new) = (client(Some(&old)), client(Some(&new)));
+    let keep_alive = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    // A connection made with the old certificate, kept open.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut open = trusts_old
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let resp = exchange(&mut open, keep_alive).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(
+        https(addr, &trusts_new, &get("/health", None))
+            .await
+            .is_err()
+    );
+
+    // A certificate whose key is still the old one: refused, old one kept.
+    install(&new_cert, &cert);
+    let r = Arc::clone(&resolver);
+    let err = tokio::task::spawn_blocking(move || r.reload())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("valid pair"), "{err:#}");
+    let resp = https(addr, &trusts_old, &get("/health", None))
+        .await
+        .unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+    // A truncated certificate: refused, old one kept.
+    let pem = std::fs::read_to_string(&new_cert).unwrap();
+    std::fs::write(&cert, &pem[..pem.len() * 2 / 3]).unwrap();
+    install(&new_key, &key);
+    let r = Arc::clone(&resolver);
+    assert!(
+        tokio::task::spawn_blocking(move || r.reload())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let resp = https(addr, &trusts_old, &get("/health", None))
+        .await
+        .unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    // A key file that holds a certificate: refused.
+    install(&new_cert, &cert);
+    install(&stray_cert, &key);
+    let r = Arc::clone(&resolver);
+    assert!(
+        tokio::task::spawn_blocking(move || r.reload())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(resolver.chain()[0], old);
+
+    // The complete new pair, picked up because the files changed.
+    install(&new_key, &key);
+    let r = Arc::clone(&resolver);
+    let done = tokio::task::spawn_blocking(move || r.reload_if_changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done, Some(CertReload::Replaced));
+    let resp = https(addr, &trusts_new, &get("/health", None))
+        .await
+        .unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    // The same client config, which holds tickets from earlier
+    // connections: the swap emptied the server's session cache, so it
+    // cannot resume and the full handshake shows it the new certificate.
+    let err = https(addr, &trusts_old, &get("/health", None)).await;
+    assert!(err.is_err(), "{err:?}");
+    // The connection made before the swap still works.
+    let resp = exchange(&mut open, keep_alive).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    // Counted in /metrics.
+    let resp = https(addr, &trusts_new, &get("/metrics", None))
+        .await
+        .unwrap();
+    assert!(resp.contains("rankd_tls_cert_reloads_total 1\n"), "{resp}");
+    assert!(
+        resp.contains("rankd_tls_cert_reload_failures_total 3\n"),
+        "{resp}"
+    );
+
+    drop(open);
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server did not shut down")
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Starts `rankd serve` over TLS with `extra` flags; returns the child and
+/// its address, and a channel of its later log lines.
+fn spawn_tls_server(
+    cert: &Path,
+    key: &Path,
+    extra: &[&str],
+) -> (Child, SocketAddr, std::sync::mpsc::Receiver<String>) {
+    use std::io::BufRead;
+    let mut child = Child(
+        std::process::Command::new(env!("CARGO_BIN_EXE_rankd"))
+            .args(["serve", "--artifacts"])
+            .arg(fixture())
+            .args(["--addr", "127.0.0.1:0", "--io-threads", "2", "--tls-cert"])
+            .arg(cert)
+            .arg("--tls-key")
+            .arg(key)
+            .args(extra)
+            .env_remove("RANKD_AUTH_TOKEN")
+            .env_remove("RANKD_AUTH_TOKEN_FILE")
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = child.0.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let addr = loop {
+        let line = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        if let Some(rest) = line.split("listening addr=").nth(1) {
+            break rest.split_whitespace().next().unwrap().parse().unwrap();
+        }
+    };
+    (child, addr, rx)
+}
+
+/// Runs `rankd health` with `args`; returns whether it exited 0, and its
+/// stderr.
+fn health(addr: SocketAddr, args: &[&std::ffi::OsStr]) -> (bool, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rankd"))
+        .args(["health", "--addr", &addr.to_string()])
+        .args(args)
+        .env_remove("RANKD_AUTH_TOKEN")
+        .env_remove("RANKD_AUTH_TOKEN_FILE")
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn health_check_over_tls() {
+    let dir = temp_dir("health");
+    let (cert, key, _) = self_signed(&dir);
+    let (stray_cert, _, _) = another(&dir, "stray");
+    let (_child, addr, _logs) = spawn_tls_server(&cert, &key, &[]);
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+
+    // Trusting the server's certificate (valid for 127.0.0.1 and localhost).
+    let (ok, err) = health(addr, &[os("--tls"), os("--ca-cert"), cert.as_os_str()]);
+    assert!(ok, "{err}");
+    let (ok, err) = health(
+        addr,
+        &[
+            os("--tls"),
+            os("--ca-cert"),
+            cert.as_os_str(),
+            os("--tls-server-name"),
+            os("localhost"),
+        ],
+    );
+    assert!(ok, "{err}");
+    // A name the certificate is not for.
+    let (ok, _) = health(
+        addr,
+        &[
+            os("--tls"),
+            os("--ca-cert"),
+            cert.as_os_str(),
+            os("--tls-server-name"),
+            os("example.com"),
+        ],
+    );
+    assert!(!ok);
+    // Trusting some other certificate.
+    let (ok, err) = health(
+        addr,
+        &[os("--tls"), os("--ca-cert"), stray_cert.as_os_str()],
+    );
+    assert!(!ok);
+    assert!(err.contains("unhealthy"), "{err}");
+    // --tls with no trust configured is refused.
+    let (ok, err) = health(addr, &[os("--tls")]);
+    assert!(!ok);
+    assert!(err.contains("--ca-cert"), "{err}");
+    // Plain HTTP (the default) to the TLS port.
+    let (ok, _) = health(addr, &[]);
+    assert!(!ok);
+    // Skipping verification works on loopback ...
+    let (ok, err) = health(addr, &[os("--tls"), os("--insecure-skip-verify")]);
+    assert!(ok, "{err}");
+    // ... and nowhere else (checked before connecting).
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rankd"))
+        .args([
+            "health",
+            "--addr",
+            "192.0.2.1:8443",
+            "--tls",
+            "--insecure-skip-verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// SIGHUP makes the real binary present a new certificate to new
+/// connections; a bad pair is logged and the old certificate kept.
+#[cfg(unix)]
+#[test]
+fn the_binary_reloads_its_certificate_on_sighup() {
+    let dir = temp_dir("sighup");
+    let (cert, key, old) = self_signed(&dir);
+    let (new_cert, new_key, new) = another(&dir, "new");
+    // Polling off: only SIGHUP reloads.
+    let (child, addr, logs) = spawn_tls_server(&cert, &key, &["--tls-poll-ms", "0"]);
+    let hup = || {
+        let ok = std::process::Command::new("kill")
+            .args(["-HUP", &child.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    };
+    let wait_for = |what: &str| loop {
+        let line = logs.recv_timeout(Duration::from_secs(30)).unwrap();
+        if line.contains(what) {
+            return line;
+        }
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ok = |trusted: &CertificateDer<'static>| {
+        rt.block_on(https(addr, &client(Some(trusted)), &get("/health", None)))
+            .is_ok_and(|r| r.starts_with("HTTP/1.1 200"))
+    };
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+    assert!(ok(&old) && !ok(&new));
+    let old_pem = dir.join("old.pem");
+    std::fs::copy(&cert, &old_pem).unwrap();
+
+    // Half a rotation (new certificate, old key): refused.
+    install(&new_cert, &cert);
+    hup();
+    let line = wait_for("TLS certificate reload failed");
+    assert!(line.contains("SIGHUP"), "{line}");
+    assert!(ok(&old) && !ok(&new));
+
+    // The whole rotation.
+    install(&new_key, &key);
+    hup();
+    wait_for("TLS certificate reloaded");
+    assert!(ok(&new) && !ok(&old));
+    let (healthy, err) = health(addr, &[os("--tls"), os("--ca-cert"), new_cert.as_os_str()]);
+    assert!(healthy, "{err}");
+    let (healthy, _) = health(addr, &[os("--tls"), os("--ca-cert"), old_pem.as_os_str()]);
+    assert!(!healthy);
     drop(child);
     std::fs::remove_dir_all(&dir).unwrap();
 }

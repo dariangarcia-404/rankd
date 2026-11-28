@@ -288,9 +288,39 @@ token, or an unknown name).
 `--tls-cert cert.pem --tls-key key.pem` serves HTTPS (rustls with the ring
 provider, TLS 1.2 and 1.3, HTTP/1.1 via ALPN; no OpenSSL). Each handshake
 runs on its own task with a 10 s timeout and at most 1,024 in progress, so
-a client that connects and stays silent does not stop others. The
-certificate is read at start-up only. Without TLS, a server that has
-tokens and listens on a non-loopback address logs a warning.
+a client that connects and stays silent does not stop others. Without
+TLS, a server that has tokens and listens on a non-loopback address logs a
+warning.
+
+The certificate and key can be renewed without a restart: replace them and
+send `SIGHUP`, or wait for the next poll (`--tls-poll-ms`, 5,000; it
+compares each file's modification time, size and inode). A new pair is
+taken only if both files parse, the key matches the certificate's public
+key, and neither changes while they are read; otherwise both are read again
+every 100 ms, ten times (a renewal tool may have written the certificate
+but not yet the key), and then the reload fails, is logged at error level
+and counted (`rankd_tls_cert_reload_failures_total`), and the current
+certificate keeps serving; a successful one logs `TLS certificate
+reloaded` and counts `rankd_tls_cert_reloads_total`. New handshakes get the
+new certificate; open connections keep theirs. A reload that installs a new
+certificate also empties the session cache, so clients cannot resume a
+session from before it (resumption skips the certificate) and their next
+connection checks the new one. Rename each new file into place, the key
+first or both together, rather than rewriting them in place.
+
+`rankd health` (the image's health check) speaks plain HTTP by default.
+For a TLS server, give it `--tls` and either `--ca-cert <pem>` (the CA that
+signed the certificate, or a self-signed certificate itself; the name
+checked is the IP of `--addr` unless `--tls-server-name` says otherwise) or
+`--insecure-skip-verify`, which accepts any certificate, is meant only for
+a health check inside the container, and is refused for any address that is
+not loopback:
+
+```sh
+rankd health --addr 127.0.0.1:8443 --tls --ca-cert /certs/ca.pem \
+  --tls-server-name rankd.example.com
+rankd health --addr 127.0.0.1:8443 --tls --insecure-skip-verify
+```
 
 ### MovieLens
 
@@ -336,7 +366,7 @@ crates/rankd/    serving engine
                     version 1 migration, fsync policies
   src/auth.rs       bearer tokens: named clients and scopes, constant-time check,
                     rotation with per-credential grace, failed-attempt limiter
-  src/tls.rs        rustls configuration and a listener with per-connection handshakes
+  src/tls.rs        rustls config, reloadable certificate, per-connection handshakes
   src/server.rs     axum handlers, inline and bounded-pool executors
   src/metrics.rs    lock-free Prometheus histograms
   src/bin/          loadgen, index-bench, insert-bench, wal-bench, ablation
@@ -1625,8 +1655,8 @@ across candidates and do not inherit the logging policy's position effect.
   LSM-style, each with its own snapshot, so the write-ahead log could be
   cut per segment.
 * Auth: tokens from a secret store instead of a file, mutual TLS or signed
-  short-lived tokens instead of long-lived bearer secrets, certificate
-  reload without a restart, and a general request rate limit per client.
+  short-lived tokens instead of long-lived bearer secrets, and a general
+  request rate limit per client.
 * Candidate generation from more than one source (ANN, trending, recently
   engaged), merged before ranking.
 * Model rollout: versioned artifacts, parity and shadow traffic before a
@@ -1699,10 +1729,14 @@ across candidates and do not inherit the logging policy's position effect.
   new text is shorter, keeps the old text's tail and is refused as invalid
   (trailing data, or a second line) until it is fixed. These rules detect
   an incomplete write by its shape; they are not a protocol, and renaming
-  a complete file into place remains the reliable way. The
-  TLS certificate is read only at start-up, there is no client-certificate
-  authentication, and nothing limits request rates in general, only failed
-  credentials. A token from `RANKD_AUTH_TOKEN` cannot be rotated and is
+  a complete file into place remains the reliable way. TLS has
+  no client-certificate authentication, no OCSP stapling, no metric for
+  the certificate's expiry (renewal is up to an external tool; the server
+  only re-reads the files), and one certificate for every name (no SNI
+  selection). A certificate reload checks that the files parse and the key
+  matches; it does not check the chain or expiry, so an expired or
+  wrongly-issued certificate is installed and only clients notice. Nothing
+  limits request rates in general, only failed credentials. A token from `RANKD_AUTH_TOKEN` cannot be rotated and is
   visible to the same user through the process environment.
 * `--vectors on-disk` keeps the f32 vectors out of memory between merges,
   but a merge reads the whole file back into memory (and builds the
@@ -1763,9 +1797,11 @@ across candidates and do not inherit the logging policy's position effect.
   (`scripts/docker-smoke.sh`: non-root user, health check, auth, an insert
   kept across a SIGTERM restart, Prometheus scraping, the Grafana
   dashboard loading), but not the dashboard's panel queries one by one, and
-  the release workflow has not had a tagged run. The image's health check
-  (`rankd health`) speaks plain HTTP only, so with `--tls-cert` it needs
-  replacing.
+  the release workflow has not had a tagged run. The smoke test runs the
+  image over plain HTTP; `rankd health --tls` is tested against the binary,
+  not inside the image. `rankd health` sends the whole token file as the
+  token, so with a JSON file of named clients and `--auth-reads` set it
+  needs `RANKD_AUTH_TOKEN` instead.
 * MPS training is not bit-reproducible, so a retrained model will show
   slightly different quality and index numbers.
 * Single process.
@@ -1837,7 +1873,17 @@ half-written refused while one completed during the retries is taken, and
 on the real binary the client's name in the write log), TLS (a
 self-signed certificate generated by rcgen at test time; trusted,
 untrusted and plain-HTTP clients, a silent client that never shakes hands,
-mismatched keys, and the binary with `--tls-cert`/`--tls-key`), codebook drift (drifted inserts raise the
+mismatched keys, and the binary with `--tls-cert`/`--tls-key`; certificate
+reload in process, where a mismatched pair, a truncated certificate and a
+key file holding a certificate are refused and counted while the old
+certificate keeps serving, then the new pair is taken, a client trusting
+only it connects, one trusting only the old one fails even with cached
+session tickets, and a connection opened before the swap keeps working;
+on the binary, `SIGHUP` refusing half a rotation and then taking the
+whole one; and `rankd health --tls` succeeding with `--ca-cert` and with
+`--insecure-skip-verify` on loopback, failing with an untrusted
+certificate, a wrong server name, plain HTTP or no trust given, and
+refusing `--insecure-skip-verify` off loopback), codebook drift (drifted inserts raise the
 error ratio and are retrained at the next merge, in-distribution ones are
 not, the codebook's age survives a snapshot; retraining restores recall
 on a synthetic set where the build-time codes lose it), compaction keeping

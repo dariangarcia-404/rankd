@@ -18,7 +18,8 @@ info:
     or wrong token always gets the same 401. Repeated failures for one
     client name (or, for unnamed tokens, one address) get 429 with
     `Retry-After`. With `--tls-cert` and `--tls-key` the same API is
-    served over HTTPS.
+    served over HTTPS; the certificate and key are re-read on SIGHUP and
+    when the files change, without a restart.
 
     Errors are JSON objects `{"error": "<message>"}`.
   license:
@@ -218,7 +219,10 @@ paths:
       tags: [operations]
       operationId: health
       summary: Liveness, with the index and write-ahead log state.
-      description: Also probed by `rankd health`, which the container image uses as its health check.
+      description: >-
+        Also probed by `rankd health`, which the container image uses as its
+        health check (plain HTTP by default; `--tls` with `--ca-cert` or, on
+        loopback only, `--insecure-skip-verify` for a TLS server).
       security: [{}, { bearer: [] }]
       responses:
         "200":

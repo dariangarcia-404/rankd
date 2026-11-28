@@ -38,6 +38,11 @@ VOLUME ["/data"]
 # the final snapshot. Give it longer than that before SIGKILL
 # (docker stop -t 30, or stop_grace_period in compose).
 STOPSIGNAL SIGTERM
+# Plain HTTP. With --tls-cert/--tls-key, override it with the TLS form, e.g.
+#   CMD ["/usr/local/bin/rankd", "health", "--addr", "127.0.0.1:8080",
+#        "--tls", "--ca-cert", "/certs/ca.pem", "--tls-server-name", "rankd.example.com"]
+# or, trusting whatever answers on loopback inside the container,
+#   ... "--tls", "--insecure-skip-verify"]
 HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=3 \
   CMD ["/usr/local/bin/rankd", "health", "--addr", "127.0.0.1:8080"]
 ENTRYPOINT ["/usr/local/bin/rankd"]

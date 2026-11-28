@@ -351,7 +351,7 @@ struct Tokens {
 
 /// What identifies a version of the token file without reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     modified: Option<SystemTime>,
     len: u64,
     #[cfg(unix)]
@@ -359,7 +359,7 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn of(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
         let m = std::fs::metadata(path)?;
         Ok(Self {
             modified: m.modified().ok(),

@@ -10,6 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rankd::auth::{Auth, FailureLimiter, LimiterConfig, Reload, Token, TokenSet};
 use rankd::catalog::MergeConfig;
 use rankd::server::{AppState, ComputePool, Executor};
+use rankd::tls::{CertReload, CertResolver, HealthTrust};
 use rankd::wal::FsyncPolicy;
 use rankd::{Engine, EngineConfig, Request, Scratch, VectorStorage, WalConfig};
 use rankd_hnsw::{HnswParams, Metric, Quantization, dot};
@@ -24,7 +25,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the HTTP server.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Compare the Rust forward passes with the PyTorch parity fixture.
     Parity {
         #[arg(long, default_value = "artifacts")]
@@ -46,15 +47,10 @@ enum Cmd {
     },
     /// Exit 0 if a running server answers `GET /health` with 200, else 1.
     /// For container health checks (the runtime image has no shell or
-    /// curl). Plain HTTP only. Sends the bearer token from
+    /// curl). Plain HTTP unless `--tls`. Sends the bearer token from
     /// `RANKD_AUTH_TOKEN_FILE` or `RANKD_AUTH_TOKEN` if set, for servers
     /// started with `--auth-reads`.
-    Health {
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        addr: SocketAddr,
-        #[arg(long, default_value_t = 2_000)]
-        timeout_ms: u64,
-    },
+    Health(HealthArgs),
     /// Measure how the diversity setting trades relevance for dissimilarity.
     Diversity {
         #[command(flatten)]
@@ -64,6 +60,32 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         k: usize,
     },
+}
+
+#[derive(Args)]
+struct HealthArgs {
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    addr: SocketAddr,
+    #[arg(long, default_value_t = 2_000)]
+    timeout_ms: u64,
+    /// Speak HTTPS (to a server started with `--tls-cert`); needs
+    /// `--ca-cert` or `--insecure-skip-verify`.
+    #[arg(long)]
+    tls: bool,
+    /// With `--tls`: trust the certificates in this PEM file (the CA that
+    /// signed the server's certificate, or a self-signed certificate
+    /// itself).
+    #[arg(long, requires = "tls")]
+    ca_cert: Option<PathBuf>,
+    /// With `--tls`: accept any server certificate (the handshake is still
+    /// encrypted and signed, but nothing proves who answered). For health
+    /// checks on the loopback address only: refused for any other address.
+    #[arg(long, requires = "tls", conflicts_with = "ca_cert")]
+    insecure_skip_verify: bool,
+    /// With `--ca-cert`: the name the certificate must be valid for (a DNS
+    /// name or IP address). Default: the IP address of `--addr`.
+    #[arg(long, requires = "ca_cert")]
+    tls_server_name: Option<String>,
 }
 
 #[derive(Args, Clone)]
@@ -363,12 +385,18 @@ struct ServeArgs {
     #[arg(long, default_value_t = 300)]
     auth_lockout_max_s: u64,
     /// Serve HTTPS with this PEM certificate chain (leaf first); needs
-    /// `--tls-key`. Read once at start-up.
+    /// `--tls-key`. Re-read with the key on SIGHUP and when either file
+    /// changes; new connections get the new pair, a pair that does not load
+    /// is logged and the current one kept.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
     /// PEM private key for `--tls-cert`.
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
+    /// How often to check the certificate and key files for changes
+    /// (milliseconds; 0: only on SIGHUP).
+    #[arg(long, default_value_t = 5000)]
+    tls_poll_ms: u64,
 }
 
 /// The route policy from the flags and environment. The token never comes
@@ -444,9 +472,29 @@ type Hangup = Option<tokio::signal::unix::Signal>;
 #[cfg(not(unix))]
 type Hangup = ();
 
-/// Re-reads the token file on SIGHUP and when it changes on disk.
+fn log_cert_reload(result: anyhow::Result<CertReload>, trigger: &str) {
+    match result {
+        Ok(CertReload::Replaced) => tracing::info!(trigger, "TLS certificate reloaded"),
+        Ok(CertReload::Unchanged) => {
+            tracing::info!(trigger, "TLS certificate re-read; unchanged");
+        }
+        Err(e) => tracing::error!(
+            trigger,
+            error = format!("{e:#}"),
+            "TLS certificate reload failed; keeping the current certificate"
+        ),
+    }
+}
+
+/// Runs `on_hangup` on SIGHUP and `on_tick` every `poll` (never if zero),
+/// each off the async workers: a reload may wait for a half-written file to
+/// be completed.
 #[cfg_attr(not(unix), allow(unused_variables, unused_mut))]
-async fn watch_token(tokens: Arc<TokenSet>, poll: std::time::Duration, mut hup: Hangup) {
+async fn watch<H, T>(poll: std::time::Duration, mut hup: Hangup, on_hangup: H, on_tick: T)
+where
+    H: Fn() + Clone + Send + 'static,
+    T: Fn() + Clone + Send + 'static,
+{
     loop {
         #[cfg(unix)]
         let hangup = async {
@@ -463,22 +511,23 @@ async fn watch_token(tokens: Arc<TokenSet>, poll: std::time::Duration, mut hup: 
             }
             tokio::time::sleep(poll).await;
         };
-        // A reload may wait for a half-written file to be completed, so it
-        // runs off the async workers.
-        let t = Arc::clone(&tokens);
         tokio::select! {
             _ = hangup => {
-                let r = tokio::task::spawn_blocking(move || t.reload(Instant::now())).await;
-                log_reload(r.unwrap_or_else(|e| Err(e.into())), "SIGHUP");
+                let _ = tokio::task::spawn_blocking(on_hangup.clone()).await;
             }
             () = tick => {
-                let r = tokio::task::spawn_blocking(move || t.reload_if_changed(Instant::now())).await;
-                if let Some(r) = r.unwrap_or_else(|e| Err(e.into())).transpose() {
-                    log_reload(r, "file changed");
-                }
+                let _ = tokio::task::spawn_blocking(on_tick.clone()).await;
             }
         }
     }
+}
+
+/// A SIGHUP stream (each watcher gets its own; every one is notified).
+fn hangup() -> Hangup {
+    #[cfg(unix)]
+    return tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    #[cfg(not(unix))]
+    ()
 }
 
 fn save_snapshot(engine: &Engine, only_if_changed: bool, reason: &str) {
@@ -503,10 +552,14 @@ fn cores() -> usize {
 
 fn serve(args: &ServeArgs) -> Result<()> {
     let auth = auth_from(args)?;
-    let tls = match (&args.tls_cert, &args.tls_key) {
-        (Some(cert), Some(key)) => Some(rankd::tls::server_config(cert, key)?),
+    let cert = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(Arc::new(CertResolver::from_files(cert, key)?)),
         _ => None,
     };
+    let tls = cert
+        .as_ref()
+        .map(|c| rankd::tls::config_with(Arc::clone(c)))
+        .transpose()?;
     if tls.is_none() && matches!(auth, Auth::Token { .. }) && !args.addr.ip().is_loopback() {
         tracing::warn!(
             addr = %args.addr,
@@ -555,11 +608,13 @@ fn serve(args: &ServeArgs) -> Result<()> {
         Auth::Token { tokens, .. } if tokens.source().is_some() => Some(Arc::clone(tokens)),
         _ => None,
     };
-    let state = Arc::new(
-        AppState::new(Arc::clone(&engine), executor)
-            .with_auth(auth)
-            .with_limiter(limiter),
-    );
+    let mut state = AppState::new(Arc::clone(&engine), executor)
+        .with_auth(auth)
+        .with_limiter(limiter);
+    if let Some(c) = &cert {
+        state = state.with_tls(Arc::clone(c));
+    }
+    let state = Arc::new(state);
     let io_threads = if args.io_threads == 0 {
         cores()
     } else {
@@ -570,17 +625,33 @@ fn serve(args: &ServeArgs) -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
+        // SIGHUP handlers are registered before the listener exists, so a
+        // SIGHUP sent once the server listens never takes the default
+        // action (exit).
         if let Some(tokens) = token_watch {
-            // Registered before the listener exists, so a SIGHUP sent once
-            // the server listens never takes the default action (exit).
-            #[cfg(unix)]
-            let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-            #[cfg(not(unix))]
-            let hup = ();
-            tokio::spawn(watch_token(
-                tokens,
+            let t = Arc::clone(&tokens);
+            tokio::spawn(watch(
                 std::time::Duration::from_millis(args.auth_token_poll_ms),
-                hup,
+                hangup(),
+                move || log_reload(t.reload(Instant::now()), "SIGHUP"),
+                move || {
+                    if let Some(r) = tokens.reload_if_changed(Instant::now()).transpose() {
+                        log_reload(r, "file changed");
+                    }
+                },
+            ));
+        }
+        if let Some(cert) = &cert {
+            let (c, cert) = (Arc::clone(cert), Arc::clone(cert));
+            tokio::spawn(watch(
+                std::time::Duration::from_millis(args.tls_poll_ms),
+                hangup(),
+                move || log_cert_reload(c.reload(), "SIGHUP"),
+                move || {
+                    if let Some(r) = cert.reload_if_changed().transpose() {
+                        log_cert_reload(r, "file changed");
+                    }
+                },
             ));
         }
         let listener = tokio::net::TcpListener::bind(args.addr).await?;
@@ -752,7 +823,7 @@ fn main() -> Result<()> {
             diversity: d,
         } => recommend(&engine, user, k, d),
         Cmd::Diversity { engine, users, k } => diversity(&engine, users, k),
-        Cmd::Health { addr, timeout_ms } => match health_check(addr, timeout_ms) {
+        Cmd::Health(args) => match health_check(&args) {
             Ok(()) => Ok(()),
             Err(e) => {
                 eprintln!("unhealthy: {e:#}");
@@ -762,23 +833,62 @@ fn main() -> Result<()> {
     }
 }
 
-fn health_check(addr: SocketAddr, timeout_ms: u64) -> Result<()> {
+fn health_check(args: &HealthArgs) -> Result<()> {
     use std::io::{Read, Write};
-    let timeout = std::time::Duration::from_millis(timeout_ms);
-    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let addr = args.addr;
+    let timeout = std::time::Duration::from_millis(args.timeout_ms);
+    let tls = if args.tls {
+        let trust = match (&args.ca_cert, args.insecure_skip_verify) {
+            (Some(pem), _) => HealthTrust::from_pem(pem)?,
+            (None, true) => {
+                anyhow::ensure!(
+                    addr.ip().is_loopback(),
+                    "--insecure-skip-verify is for health checks on the loopback address only \
+                     (got {addr}); use --ca-cert"
+                );
+                HealthTrust::AnyCertificate
+            }
+            (None, false) => anyhow::bail!("--tls needs --ca-cert or --insecure-skip-verify"),
+        };
+        let name = match &args.tls_server_name {
+            Some(n) => rustls::pki_types::ServerName::try_from(n.clone())
+                .with_context(|| format!("--tls-server-name {n:?}"))?,
+            None => rustls::pki_types::ServerName::IpAddress(addr.ip().into()),
+        };
+        let conn = rustls::ClientConnection::new(trust.client_config()?, name)
+            .context("starting the TLS handshake")?;
+        Some(conn)
+    } else {
+        None
+    };
+    let tcp = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    let mut stream: Box<dyn ReadWrite> = match tls {
+        Some(conn) => Box::new(rustls::StreamOwned::new(conn, tcp)),
+        None => Box::new(tcp),
+    };
     let token = match std::env::var_os("RANKD_AUTH_TOKEN_FILE") {
         Some(path) => Some(std::fs::read_to_string(path)?.trim().to_owned()),
         None => std::env::var("RANKD_AUTH_TOKEN").ok(),
     };
     let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    // Over TLS the handshake happens on this first write (and fails here
+    // if the certificate is not trusted).
     write!(
         stream,
         "GET /health HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"
     )?;
+    stream.flush()?;
+    // The status line; a TLS record may arrive in pieces.
     let mut head = [0u8; 16];
-    let n = stream.read(&mut head)?;
+    let mut n = 0;
+    while n < 12 {
+        match stream.read(&mut head[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
     let status = std::str::from_utf8(&head[..n]).unwrap_or("");
     anyhow::ensure!(
         status.starts_with("HTTP/1.1 200"),
@@ -787,3 +897,6 @@ fn health_check(addr: SocketAddr, timeout_ms: u64) -> Result<()> {
     );
     Ok(())
 }
+
+trait ReadWrite: std::io::Read + std::io::Write {}
+impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
