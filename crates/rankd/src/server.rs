@@ -424,6 +424,7 @@ struct RecommendQuery {
     candidates: Option<usize>,
     ef_search: Option<usize>,
     diversity: Option<f32>,
+    rerank_pool: Option<usize>,
 }
 
 async fn recommend_get(
@@ -436,6 +437,7 @@ async fn recommend_get(
         req.candidates = q.candidates.unwrap_or(req.candidates);
         req.ef_search = q.ef_search;
         req.diversity = q.diversity.unwrap_or(req.diversity);
+        req.rerank_pool = q.rerank_pool;
         req
     });
     handle(&state, parsed).await
@@ -585,6 +587,10 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             "unmerged_items": items.index().delta_len(),
             "pending_deletes": items.index().pending_deletes(),
             "merging": e.catalog().merging(),
+            // After a failed merge: failures since the last success, and the
+            // wait before the next attempt (0: none failing).
+            "merge_failures_in_a_row": e.catalog().stats.merge_failures_in_a_row.load(Ordering::Relaxed),
+            "merge_retry_s": e.catalog().stats.merge_retry_ms.load(Ordering::Relaxed) as f64 / 1e3,
             "vectors": match graph.vector_file() {
                 None => json!({"storage": "memory"}),
                 Some(f) => json!({
@@ -671,6 +677,12 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             "counter",
             "Delta merges that failed.",
             load(&stats.merge_failures),
+        ),
+        (
+            "rankd_index_merge_failures_in_a_row",
+            "gauge",
+            "Background merges that failed since the last one that succeeded (each retry waits twice as long, up to 60 s).",
+            load(&stats.merge_failures_in_a_row),
         ),
     ] {
         let _ = writeln!(

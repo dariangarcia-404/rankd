@@ -197,19 +197,32 @@ curl -s --cacert cert.pem -H "Authorization: Bearer ingest:$INGEST_TOKEN" \
 
 A request accepts `user_id` (required), `k` (10), `candidates` (200),
 `ef_search` (server default 128; the beam is never narrower than
-`candidates`), `diversity` in [0, 1] (0.2), `rerank_pool` (100) and
-`exclude` (item ids filtered out inside the graph walk). The response carries
-the items with ranker probability and retrieval score, and the time spent in
-each stage.
+`candidates`), `diversity` in [0, 1] (0.2), `rerank_pool` (the MMR pool:
+`max(100, k)` when unset; an explicit value below `k` is a 400) and
+`exclude` (item ids filtered out inside the graph walk). `GET /recommend`
+takes the same fields except `exclude` as query parameters. The response
+carries the items with ranker probability and retrieval score, and the time
+spent in each stage.
 
 `POST /items` takes `{"items": [{"embedding": [...], "category": 3,
 "log_popularity": 0.0, "age": 0.0}]}` (up to 1,000 items; the last two
 fields are optional) and returns the new ids. Embeddings are L2-normalised
-like the trained ones. New items are searched exactly until a background
+like the trained ones, whatever their scale: the norm is recomputed in f64
+when the f32 sum of squares would overflow (values above about 1.8e19) or
+underflow (subnormal values), so `[2e19; 64]` and `[1e-45; 64]` index the
+same as `[1.0; 64]`. A row that is all zeros or holds a non-finite value is
+refused with 400. New items are searched exactly until a background
 thread merges them into the graph (see [Online inserts](#online-inserts));
 the ranker scores them with their own features and a cold-start item
 embedding, the mean of the trained ones. The server refuses inserts with 503
-and `Retry-After` while too many items wait for a merge. Ids are assigned in
+and `Retry-After` while too many items wait for a merge; a batch larger than
+`--max-unmerged` could never fit and gets 400 instead. `--merge-threshold`
+must be at most `--max-unmerged` (otherwise inserts would be refused before
+a merge ever started), and the server refuses to start if it is not. A
+background merge that fails (say, the vector directory is not writable) is
+retried after 1 s, doubling to 60 s, and logged once per attempt;
+`/health` reports `merge_failures_in_a_row` and `merge_retry_s`, and
+`/metrics` `rankd_index_merge_failures_in_a_row`. Ids are assigned in
 order and never reused.
 
 `DELETE /items/{id}` removes an item (trained or inserted) from every
@@ -269,8 +282,9 @@ A token file can be rotated without a restart: change it and send
 compares modification time, size and inode). New and changed credentials
 work at once, and every credential the file no longer holds keeps working
 for `--auth-token-grace-s` (300) from the reload that removed it, however
-many rotations follow. A reload takes the file only when it is complete: a
-JSON file must parse, a single-token file must end with a newline, and the
+many rotations follow. A grace period too long to represent (up to
+`u64::MAX` seconds is accepted) never ends. A reload takes the file only
+when it is complete: a JSON file must parse, a single-token file must end with a newline, and the
 file must not change while it is read; otherwise it is read again for
 about a second and then ignored (the current credentials stay) and logged.
 Writing a new file and renaming it over the old one is still the clean
@@ -1893,7 +1907,13 @@ on a synthetic set where the build-time codes lose it), compaction keeping
 every live link, and for MMR, parity against committed PyTorch fixtures
 (`train/rankd_train/fixtures.py` regenerates them), and pipeline and HTTP
 tests on a tiny committed model, including inserts, backpressure, merges and
-requests running concurrently with inserts and background merges. There is
+requests running concurrently with inserts and background merges; embeddings
+of huge and subnormal values normalised like `[1.0; d]` (and bit-identical
+results for ordinary ones), batches above `--max-unmerged` refused with 400,
+the merge threshold validated at start-up, `k` above 100 with the default
+`rerank_pool`, a merge failing on an unwritable vector directory retried
+with backoff and recovering, and a token rotation with the largest
+`--auth-token-grace-s` on the real binary. There is
 no `unsafe` code; the workspace sets `unsafe_code = "forbid"`.
 
 ## License

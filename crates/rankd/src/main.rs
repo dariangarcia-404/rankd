@@ -247,7 +247,28 @@ impl EngineArgs {
         }
     }
 
+    fn merge_config(&self) -> Result<MergeConfig> {
+        let merge = MergeConfig {
+            threshold: self.merge_threshold,
+            max_delta: self.max_unmerged,
+            threads: self.merge_threads,
+            retrain_ratio: self.retrain_ratio,
+            retrain_min_items: self.retrain_min_items,
+            ..MergeConfig::default()
+        };
+        merge.validate().map_err(|e| {
+            anyhow::anyhow!(
+                "{e} (--merge-threshold {}, --max-unmerged {}; the threshold must be in \
+                 1..=--max-unmerged)",
+                self.merge_threshold,
+                self.max_unmerged
+            )
+        })?;
+        Ok(merge)
+    }
+
     fn load_with_wal(&self, wal: Option<WalConfig>) -> Result<Engine> {
+        let merge = self.merge_config()?;
         let vectors = self.vector_storage()?;
         let config = EngineConfig {
             hnsw: HnswParams {
@@ -271,13 +292,7 @@ impl EngineArgs {
             default_ef_search: self.ef_search,
             index_cache: self.index_cache.clone(),
             snapshot: self.snapshot.clone(),
-            merge: MergeConfig {
-                threshold: self.merge_threshold,
-                max_delta: self.max_unmerged,
-                threads: self.merge_threads,
-                retrain_ratio: self.retrain_ratio,
-                retrain_min_items: self.retrain_min_items,
-            },
+            merge,
             wal,
             vectors,
         };
@@ -514,13 +529,13 @@ where
             }
             tokio::time::sleep(poll).await;
         };
-        tokio::select! {
-            _ = hangup => {
-                let _ = tokio::task::spawn_blocking(on_hangup.clone()).await;
-            }
-            () = tick => {
-                let _ = tokio::task::spawn_blocking(on_tick.clone()).await;
-            }
+        let job = tokio::select! {
+            _ = hangup => tokio::task::spawn_blocking(on_hangup.clone()),
+            () = tick => tokio::task::spawn_blocking(on_tick.clone()),
+        };
+        // A panic in a reload would otherwise vanish with the task.
+        if let Err(e) = job.await {
+            tracing::error!(error = %e, "reload task failed");
         }
     }
 }

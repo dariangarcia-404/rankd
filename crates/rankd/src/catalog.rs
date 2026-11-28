@@ -30,7 +30,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, Guard};
 use rankd_hnsw::{BuildError, Chunked, Hnsw, HnswParams, Quantization, Segments, normalize};
@@ -323,6 +323,40 @@ pub struct MergeConfig {
     pub retrain_ratio: f32,
     /// ... and at least this many items were added since.
     pub retrain_min_items: usize,
+    /// After a failed background merge the next attempt waits this long,
+    /// doubling with each further failure up to `retry_max`; a merge that
+    /// succeeds resets it. Without it a persistent failure (say, an
+    /// unwritable vector directory) would retry in a tight loop.
+    pub retry_min: Duration,
+    pub retry_max: Duration,
+}
+
+impl MergeConfig {
+    /// Checks settings that would otherwise fail only at run time: a
+    /// `threshold` of 0, or one above `max_delta`, which would refuse every
+    /// insert once the delta filled without ever starting a merge.
+    /// Library users may still set `threshold` to `usize::MAX` to merge by
+    /// hand ([`LiveCatalog::merge_now`]); the server validates its flags
+    /// with this.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.threshold == 0 {
+            return Err("the merge threshold must be at least 1".into());
+        }
+        if self.max_delta == 0 {
+            return Err("the limit on unmerged items must be at least 1".into());
+        }
+        if self.threshold > self.max_delta {
+            return Err(format!(
+                "the merge threshold ({}) is above the limit on unmerged items ({}): \
+                 inserts would be refused before a merge ever started",
+                self.threshold, self.max_delta
+            ));
+        }
+        if self.retry_min.is_zero() || self.retry_min > self.retry_max {
+            return Err("the merge retry delay must be positive and at most its maximum".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for MergeConfig {
@@ -333,6 +367,8 @@ impl Default for MergeConfig {
             threads: 2,
             retrain_ratio: 2.0,
             retrain_min_items: 1_000,
+            retry_min: Duration::from_secs(1),
+            retry_max: Duration::from_secs(60),
         }
     }
 }
@@ -356,6 +392,11 @@ pub struct CatalogStats {
     /// Codebook drift ratio of the last merged graph, times 1,000 (0
     /// without quantisation).
     pub drift_ratio_milli: AtomicU64,
+    /// Background merges that failed since the last one that succeeded.
+    pub merge_failures_in_a_row: AtomicU64,
+    /// How long the background merger waits before its next attempt after
+    /// a failure, in milliseconds (0: no failure pending).
+    pub merge_retry_ms: AtomicU64,
 }
 
 /// The published catalog and its writers.
@@ -368,6 +409,10 @@ pub struct LiveCatalog {
     /// Serialises merges: a merge must be installed on the graph it was
     /// computed from.
     merge_lock: Mutex<()>,
+    /// A background merge thread is running (merging, or waiting to retry
+    /// a failed merge); at most one is.
+    merge_thread: AtomicBool,
+    /// A merge is computing right now.
     merging: AtomicBool,
     /// Bumped on every published change; the snapshot writer compares it
     /// with the generation it last saved.
@@ -411,6 +456,7 @@ impl LiveCatalog {
             current: ArcSwap::from_pointee(catalog),
             writer: Mutex::new(()),
             merge_lock: Mutex::new(()),
+            merge_thread: AtomicBool::new(false),
             merging: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             params,
@@ -564,7 +610,10 @@ impl LiveCatalog {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Whether a background merge is running.
+    /// Whether a merge is computing (in the background or in
+    /// [`merge_now`](Self::merge_now)). False while the background merger
+    /// waits to retry a failed merge; see
+    /// [`CatalogStats::merge_retry_ms`].
     #[must_use]
     pub fn merging(&self) -> bool {
         self.merging.load(Ordering::Acquire)
@@ -576,6 +625,15 @@ impl LiveCatalog {
         if items.is_empty() || items.len() > MAX_INSERT_BATCH {
             return Err(InsertError::BadBatch(format!(
                 "send between 1 and {MAX_INSERT_BATCH} items"
+            )));
+        }
+        // Backpressure is retryable; a batch that would not fit even into
+        // an empty delta never will, so it is a client error instead.
+        if items.len() > self.merge.max_delta {
+            return Err(InsertError::BadBatch(format!(
+                "a batch may hold at most {} items, the limit on unmerged items \
+                 (--max-unmerged); split it",
+                self.merge.max_delta
             )));
         }
         let dim = self.load().index.dim();
@@ -600,10 +658,16 @@ impl LiveCatalog {
             let start = rows.len();
             rows.extend_from_slice(&item.embedding);
             let v = &mut rows[start..];
-            if v.iter().all(|&x| x == 0.0) {
-                return bad("embedding is all zeros".into());
+            // Finite values (checked above) always normalise unless they
+            // are all zeros; the norm is computed without overflow or
+            // underflow, so huge and subnormal values are fine. The check
+            // after it guards the invariant every index row relies on.
+            if !normalize(v) {
+                return bad("embedding has zero norm (all values are 0)".into());
             }
-            normalize(v);
+            if !v.iter().all(|x| x.is_finite()) || v.iter().all(|&x| x == 0.0) {
+                return bad("embedding cannot be normalised to unit length".into());
+            }
         }
 
         let ids = {
@@ -679,32 +743,68 @@ impl LiveCatalog {
         Ok(())
     }
 
-    fn maybe_merge_in_background(self: &Arc<Self>) {
+    /// Whether the delta or the deleted items have reached the threshold.
+    fn merge_due(&self) -> bool {
         let index = &self.load().index;
-        if index.delta_len() < self.merge.threshold
-            && index.pending_deletes() < self.merge.threshold
-        {
+        index.delta_len() >= self.merge.threshold || index.pending_deletes() >= self.merge.threshold
+    }
+
+    fn maybe_merge_in_background(self: &Arc<Self>) {
+        if !self.merge_due() {
             return;
         }
-        if self.merging.swap(true, Ordering::AcqRel) {
-            return; // one merge at a time; the next starts when it ends
+        if self.merge_thread.swap(true, Ordering::AcqRel) {
+            // One merge thread at a time; it re-checks when a merge ends,
+            // and after a failure it retries on its own schedule.
+            return;
         }
         let this = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("rankd-merge".into())
-            .spawn(move || {
-                if let Err(e) = this.merge_now() {
-                    tracing::error!(error = %e, "index merge failed");
-                }
-                this.merging.store(false, Ordering::Release);
-                // Inserts that arrived during the merge may already be over
-                // the threshold again.
-                this.maybe_merge_in_background();
-            });
+            .spawn(move || this.merge_loop());
         if let Err(e) = spawned {
             tracing::error!(error = %e, "could not start index merge");
-            self.merging.store(false, Ordering::Release);
+            self.merge_thread.store(false, Ordering::Release);
         }
+    }
+
+    /// The background merger: merges while one is due (inserts that arrive
+    /// during a merge may already be over the threshold again), waiting
+    /// with exponential backoff after each failure.
+    fn merge_loop(self: Arc<Self>) {
+        let mut delay = self.merge.retry_min;
+        loop {
+            match self.merge_now() {
+                // Nothing to merge (only with a threshold of 0, which
+                // `MergeConfig::validate` refuses): do not spin.
+                Ok(report) if report == MergeReport::default() => break,
+                Ok(_) => delay = self.merge.retry_min,
+                Err(e) => {
+                    let failures = self
+                        .stats
+                        .merge_failures_in_a_row
+                        .fetch_add(1, Ordering::Relaxed)
+                        + 1;
+                    let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    self.stats.merge_retry_ms.store(ms, Ordering::Relaxed);
+                    tracing::error!(
+                        error = %e,
+                        failures_in_a_row = failures,
+                        retry_in_s = delay.as_secs_f64(),
+                        "index merge failed"
+                    );
+                    std::thread::sleep(delay);
+                    delay = delay.saturating_mul(2).min(self.merge.retry_max);
+                }
+            }
+            if !self.merge_due() {
+                break;
+            }
+        }
+        self.merge_thread.store(false, Ordering::Release);
+        // A change that arrived between the last check and clearing the
+        // flag found the thread still running and did not start one.
+        self.maybe_merge_in_background();
     }
 
     /// Merges the current delta into the graph and removes deleted items
@@ -719,6 +819,27 @@ impl LiveCatalog {
         if index.delta_len() == 0 && index.pending_deletes() == 0 {
             return Ok(MergeReport::default());
         }
+        self.merging.store(true, Ordering::Release);
+        let result = self.merge_snapshot(&snapshot);
+        self.merging.store(false, Ordering::Release);
+        if result.is_ok() {
+            if self
+                .stats
+                .merge_failures_in_a_row
+                .swap(0, Ordering::Relaxed)
+                > 0
+            {
+                tracing::info!("index merge succeeded again");
+            }
+            self.stats.merge_retry_ms.store(0, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// The body of [`merge_now`](Self::merge_now); the caller holds the
+    /// merge lock.
+    fn merge_snapshot(&self, snapshot: &Catalog) -> Result<MergeReport, BuildError> {
+        let index = &snapshot.index;
         let report = MergeReport {
             inserted: (index.delta_first()..index.next_id())
                 .filter(|&id| !index.is_deleted(id))

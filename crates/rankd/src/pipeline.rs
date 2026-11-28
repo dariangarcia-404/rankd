@@ -149,9 +149,8 @@ fn default_candidates() -> usize {
 fn default_diversity() -> f32 {
     0.2
 }
-fn default_rerank_pool() -> usize {
-    100
-}
+/// The MMR pool when a request does not set one: `max(this, k)`.
+pub const DEFAULT_RERANK_POOL: usize = 100;
 
 /// A recommendation request. Only `user_id` is required.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -171,9 +170,10 @@ pub struct Request {
     /// for less similar results (MMR with lambda = 1 - diversity).
     #[serde(default = "default_diversity")]
     pub diversity: f32,
-    /// MMR runs over this many of the best-scored candidates.
-    #[serde(default = "default_rerank_pool")]
-    pub rerank_pool: usize,
+    /// MMR runs over this many of the best-scored candidates; at least `k`.
+    /// Unset: `max(DEFAULT_RERANK_POOL, k)` (see [`Request::rerank_pool`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_pool: Option<usize>,
     /// Item ids that must not be returned (e.g. already consumed).
     #[serde(default)]
     pub exclude: Vec<u32>,
@@ -188,9 +188,17 @@ impl Request {
             candidates: default_candidates(),
             ef_search: None,
             diversity: default_diversity(),
-            rerank_pool: default_rerank_pool(),
+            rerank_pool: None,
             exclude: Vec::new(),
         }
+    }
+
+    /// The MMR pool this request re-ranks: `rerank_pool` if set, else
+    /// `max(DEFAULT_RERANK_POOL, k)`, so every valid `k` works by default.
+    #[must_use]
+    pub fn rerank_pool(&self) -> usize {
+        self.rerank_pool
+            .unwrap_or_else(|| DEFAULT_RERANK_POOL.max(self.k))
     }
 }
 
@@ -618,7 +626,7 @@ impl Engine {
         if !(0.0..=1.0).contains(&req.diversity) {
             return bad("diversity must be in [0, 1]".into());
         }
-        if req.rerank_pool < req.k {
+        if req.rerank_pool.is_some_and(|pool| pool < req.k) {
             return bad("rerank_pool must be at least k".into());
         }
         if req.exclude.len() > MAX_EXCLUDE {
@@ -709,7 +717,7 @@ impl Engine {
         // 5. Re-rank: MMR over the best `rerank_pool` candidates, with
         //    relevance min-max scaled to [0, 1] within the pool so that
         //    `diversity` means the same thing whatever the score range.
-        let pool = top_k_indices(&s.logits, req.rerank_pool);
+        let pool = top_k_indices(&s.logits, req.rerank_pool());
         s.relevance.clear();
         s.relevance
             .extend(pool.iter().map(|&p| sigmoid(s.logits[p])));

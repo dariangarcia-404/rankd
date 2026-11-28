@@ -85,7 +85,7 @@ fn retrieval_matches_exact_search_on_a_small_index() {
     let exact = e.items().index().base().exact_search(&q, 50);
     let mut req = Request::for_user(user);
     req.candidates = 50;
-    req.rerank_pool = 50;
+    req.rerank_pool = Some(50);
     req.k = 50;
     req.ef_search = Some(300); // the whole tiny index
     req.diversity = 0.0;
@@ -163,7 +163,7 @@ fn rejects_bad_requests() {
         |r| r.candidates = 5,
         |r| r.diversity = 1.5,
         |r| r.ef_search = Some(0),
-        |r| r.rerank_pool = 3,
+        |r| r.rerank_pool = Some(3),
         |r| r.k = 100_000,
     ];
     for mutate in cases {
@@ -267,7 +267,7 @@ fn inserted_items_are_retrieved_and_ranked() {
     req.diversity = 0.0;
     req.k = 301;
     req.candidates = 301;
-    req.rerank_pool = 301;
+    req.rerank_pool = Some(301);
     req.ef_search = Some(301);
     let resp = e.recommend(&req, &mut Scratch::default()).unwrap();
     let item = resp.items.iter().find(|r| r.item_id == 300).unwrap();
@@ -447,7 +447,7 @@ fn everything(e: &Engine, user: u32) -> HashSet<u32> {
     let mut req = Request::for_user(user);
     req.k = n.min(500);
     req.candidates = n.min(500);
-    req.rerank_pool = n.min(500);
+    req.rerank_pool = Some(n.min(500));
     req.ef_search = Some(1_000);
     req.diversity = 0.0;
     e.recommend(&req, &mut Scratch::default())
@@ -539,4 +539,73 @@ fn many_deletes_trigger_a_background_merge() {
     }
     assert_eq!(e.items().index().base_len(), 275);
     assert!(everything(&e, 4).iter().all(|&id| id >= 25));
+}
+
+/// Settings under which inserts would be refused forever are caught up
+/// front: a threshold above the unmerged limit never starts a merge
+/// before backpressure refuses every insert.
+#[test]
+fn merge_config_validation() {
+    let ok = MergeConfig::default();
+    ok.validate().unwrap();
+    MergeConfig {
+        threshold: 10,
+        max_delta: 10,
+        ..ok.clone()
+    }
+    .validate()
+    .unwrap();
+    for bad in [
+        MergeConfig {
+            threshold: 5_000,
+            max_delta: 4_096,
+            ..ok.clone()
+        },
+        MergeConfig {
+            threshold: 0,
+            ..ok.clone()
+        },
+        MergeConfig {
+            threshold: 0,
+            max_delta: 0,
+            ..ok.clone()
+        },
+        MergeConfig {
+            retry_min: std::time::Duration::ZERO,
+            ..ok.clone()
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let msg = MergeConfig {
+        threshold: 5_000,
+        ..ok
+    }
+    .validate()
+    .unwrap_err();
+    assert!(msg.contains("5000") && msg.contains("4096"), "{msg}");
+}
+
+/// A batch larger than the unmerged limit is a client error (it could
+/// never be accepted), not retryable backpressure.
+#[test]
+fn a_batch_above_the_unmerged_limit_is_invalid() {
+    let e = engine_with(MergeConfig {
+        threshold: 4,
+        max_delta: 4,
+        threads: 1,
+        ..MergeConfig::default()
+    });
+    let item = NewItem {
+        embedding: vec![1.0; e.user_embedding(0).unwrap().len()],
+        category: 0,
+        log_popularity: 0.0,
+        age: 0.0,
+    };
+    match e.insert_items(&vec![item.clone(); 5]) {
+        Err(InsertError::BadBatch(msg)) => assert!(msg.contains("at most 4"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.items().inserted(), 0);
+    e.insert_items(&vec![item; 4]).unwrap();
 }

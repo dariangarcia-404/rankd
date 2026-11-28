@@ -160,15 +160,46 @@ pub fn norm_squared(a: &[f32]) -> f32 {
     dot(a, a)
 }
 
-/// Scales `v` to unit L2 norm in place. Zero vectors are left unchanged.
-pub fn normalize(v: &mut [f32]) {
-    let n = norm_squared(v).sqrt();
-    if n > 0.0 {
-        let inv = 1.0 / n;
+/// 2^-100 (a norm of about 8.9e-16). Below this squared norm the f32 sum of
+/// squares may have lost precision to underflowing products (each off by at
+/// most 2^-149), so [`normalize`] recomputes it in f64. Far below the norm
+/// of any ordinary embedding.
+const MIN_F32_NORM_SQUARED: f32 = f32::from_bits((127 - 100) << 23);
+
+/// Scales `v` to unit L2 norm in place and returns `true`, or returns
+/// `false` and leaves `v` unchanged if it cannot be: all zeros, or a
+/// non-finite value.
+///
+/// The squared norm is first summed in f32 with the vectorised [`dot`].
+/// When that sum overflowed (values above about 1.8e19 in 64 dimensions) or
+/// is so small that it may have underflowed (subnormal values), the norm is
+/// computed again in f64, where neither can happen for any finite f32
+/// input, and the row is scaled in f64. Every other input takes the f32
+/// path, so ordinary embeddings normalise exactly as they always have.
+pub fn normalize(v: &mut [f32]) -> bool {
+    let n2 = norm_squared(v);
+    if n2.is_finite() && n2 >= MIN_F32_NORM_SQUARED {
+        // n2 is at most f32::MAX, so n is at most about 1.8e19 and its
+        // reciprocal at least about 5e-20: both normal.
+        let inv = 1.0 / n2.sqrt();
         for x in v {
             *x *= inv;
         }
+        return true;
     }
+    // Squares of finite f32 values lie in [2^-298, 2^256]: no f64 overflow
+    // or underflow, for any length that fits in memory.
+    let n2: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    if !(n2.is_finite() && n2 > 0.0) {
+        return false;
+    }
+    let inv = 1.0 / n2.sqrt();
+    for x in v {
+        // The largest component becomes at least 1/sqrt(len), so the row
+        // cannot round to all zeros.
+        *x = (f64::from(*x) * inv) as f32;
+    }
+    true
 }
 
 /// The dissimilarity function an index is built with.
@@ -278,11 +309,98 @@ mod tests {
     #[test]
     fn normalize_gives_unit_norm_and_keeps_zero() {
         let mut v = seq(33, 0.7);
-        normalize(&mut v);
+        assert!(normalize(&mut v));
         assert!((norm_squared(&v) - 1.0).abs() < 1e-5);
         let mut z = vec![0.0; 8];
-        normalize(&mut z);
+        assert!(!normalize(&mut z));
         assert!(z.iter().all(|&x| x == 0.0));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut v = vec![1.0; 8];
+            v[3] = bad;
+            let before = v.clone();
+            assert!(!normalize(&mut v));
+            assert_eq!(
+                v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                before.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Values whose f32 sum of squares overflows (it used to give an inf
+    /// norm and an all-zero row) or underflows (it used to leave the row
+    /// unnormalised) still give a unit vector in the right direction.
+    #[test]
+    fn normalize_handles_huge_and_subnormal_values() {
+        let tiny = f32::from_bits(1); // 1.4e-45, the smallest subnormal
+        for (value, dim) in [
+            (1.0f32, 64),
+            (2e19, 64),
+            (1e38, 64),
+            (f32::MAX, 64),
+            (-f32::MAX, 3),
+            (tiny, 64),
+            (1e-40, 64),
+            (1e-30, 7),
+            (f32::MAX, 1),
+            (tiny, 1),
+        ] {
+            let mut v = vec![value; dim];
+            assert!(normalize(&mut v), "{value:e} x {dim}");
+            let n2: f64 = v.iter().map(|&x| f64::from(x).powi(2)).sum();
+            assert!((n2 - 1.0).abs() < 1e-5, "{value:e} x {dim}: {n2}");
+            let want = value.signum() / (dim as f32).sqrt();
+            assert!(
+                v.iter().all(|&x| (x - want).abs() < 1e-6),
+                "{value:e}: {v:?}"
+            );
+        }
+        // Mixed magnitudes: the huge component dominates.
+        let mut v = vec![tiny; 16];
+        v[5] = 3e38;
+        assert!(normalize(&mut v));
+        assert_eq!(v[5], 1.0);
+        // One component overflowing alone, the rest ordinary.
+        let mut v = vec![1.0f32; 64];
+        v[0] = 1e30;
+        assert!(normalize(&mut v));
+        assert!((v[0] - 1.0).abs() < 1e-6 && v[1] > 0.0);
+    }
+
+    /// The previous implementation (f32 sum of squares only), for the
+    /// bit-for-bit comparison below.
+    fn normalize_f32_only(v: &mut [f32]) {
+        let n = norm_squared(v).sqrt();
+        if n > 0.0 {
+            let inv = 1.0 / n;
+            for x in v {
+                *x *= inv;
+            }
+        }
+    }
+
+    /// Ordinary inputs (finite f32 norm, far from underflow) take the f32
+    /// path and come out bit-identical to the previous implementation, so
+    /// existing indexes, benchmarks and snapshots do not change.
+    #[test]
+    fn normalize_is_unchanged_for_ordinary_inputs() {
+        let mut rng = crate::rng::SplitMix64::new(0x0123_4567);
+        for case in 0..2_000 {
+            let dim = [1, 3, 16, 17, 64, 100, 768][case % 7];
+            let scale = [1e-6f32, 1e-3, 0.01, 1.0, 37.0, 1e6, 1e18][case / 7 % 7];
+            let v: Vec<f32> = (0..dim)
+                .map(|_| ((rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * scale)
+                .collect();
+            let nonzero = v.iter().any(|&x| x != 0.0);
+            let (mut a, mut b) = (v.clone(), v);
+            normalize_f32_only(&mut a);
+            assert_eq!(normalize(&mut b), nonzero);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&a),
+                bits(&b),
+                "case {case}: dim {dim}, scale {scale:e}"
+            );
+        }
     }
 
     #[test]

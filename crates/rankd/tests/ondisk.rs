@@ -180,3 +180,61 @@ fn on_disk_needs_codes_and_a_directory() {
     assert!(matches!(err, EngineError::Config(_)), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A merge that keeps failing (here: the vector directory is not writable)
+/// is retried with exponential backoff, not in a tight loop, and succeeds
+/// once the directory is writable again. Before the backoff the failure
+/// counter rose by about 2,000 a second.
+#[cfg(unix)]
+#[test]
+fn failing_merges_back_off_and_recover() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = temp_dir("backoff");
+    let mut c = config(Quantization::Sq8, on_disk(&dir), None);
+    c.merge.threshold = 5;
+    c.merge.max_delta = 1_000;
+    let e = Engine::load(&fixture(), c).unwrap();
+    let set_mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    set_mode(0o555).unwrap();
+    if std::fs::File::create(dir.join("probe")).is_ok() {
+        // Running as root: permissions do not stop writes.
+        set_mode(0o755).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        eprintln!("skipped: the directory stays writable (root?)");
+        return;
+    }
+    let stats = &e.catalog().stats;
+    e.insert_items(&items(5, 3, false)).unwrap();
+    std::thread::sleep(Duration::from_millis(2_500));
+    let failures = stats.merge_failures.load(Ordering::Relaxed);
+    // Attempts at about 0 s, 1 s and 3 s.
+    assert!((1..=3).contains(&failures), "{failures} failed merges");
+    assert_eq!(stats.merges.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        stats.merge_failures_in_a_row.load(Ordering::Relaxed),
+        failures
+    );
+    assert!(stats.merge_retry_ms.load(Ordering::Relaxed) >= 1_000);
+    assert_eq!(e.items().index().delta_len(), 5);
+    // Inserts and requests carry on meanwhile.
+    e.insert_items(&items(2, 9, false)).unwrap();
+    assert_eq!(answers(&e).len(), 2 * e.n_users());
+
+    set_mode(0o755).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stats.merges.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline, "the merge did not recover");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    while e.catalog().merging() || e.items().index().delta_len() > 0 {
+        assert!(Instant::now() < deadline, "the delta was not merged");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(stats.merge_failures_in_a_row.load(Ordering::Relaxed), 0);
+    assert_eq!(stats.merge_retry_ms.load(Ordering::Relaxed), 0);
+    assert!(stats.merge_failures.load(Ordering::Relaxed) <= 4);
+    assert!(e.items().index().base().is_offloaded());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

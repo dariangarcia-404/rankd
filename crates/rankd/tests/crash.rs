@@ -727,3 +727,65 @@ fn named_tokens_rotation_and_half_written_files() {
     server.kill9();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `--auth-token-grace-s` at its maximum: the reload used to overflow
+/// `Instant` and panic inside the blocking task, so the new token was never
+/// installed (and nothing was logged). Now the old one simply never expires.
+#[test]
+fn a_huge_token_grace_period_still_rotates() {
+    const NEW: &str = "rotated-token-abcdefghijkl";
+    let dir = temp_dir("crash-huge-grace");
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
+    let tf = token_file.to_str().unwrap().to_owned();
+    let max = u64::MAX.to_string();
+    let server = Server::start_with(
+        &dir,
+        &[
+            "--snapshot-interval-s",
+            "0",
+            "--auth-token-file",
+            &tf,
+            "--auth-token-grace-s",
+            &max,
+            "--auth-token-poll-ms",
+            "50",
+        ],
+        false,
+    );
+    let addr = server.addr;
+    let tmp = dir.join("token.tmp");
+    std::fs::write(&tmp, format!("{NEW}\n")).unwrap();
+    std::fs::rename(&tmp, &token_file).unwrap();
+    wait_for("rotation by polling", || {
+        server.log_contains("auth token rotated")
+    });
+    assert_eq!(delete_with(addr, 1, NEW), 200);
+    assert_eq!(delete_with(addr, 2, TOKEN), 200);
+    assert!(!server.log_contains("panicked"));
+    server.kill9();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A merge threshold above `--max-unmerged` would refuse every insert
+/// forever (503) without ever starting a merge: refused at start-up.
+#[test]
+fn serve_refuses_a_merge_threshold_above_max_unmerged() {
+    let out = Command::new(env!("CARGO_BIN_EXE_rankd"))
+        .args(["serve", "--artifacts"])
+        .arg(fixture())
+        .args(["--addr", "127.0.0.1:0", "--insecure-open-writes"])
+        .args(["--merge-threshold", "5000", "--max-unmerged", "4096"])
+        .env_remove("RANKD_AUTH_TOKEN")
+        .env_remove("RANKD_AUTH_TOKEN_FILE")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("merge threshold (5000) is above the limit on unmerged items (4096)"),
+        "{stderr}"
+    );
+}

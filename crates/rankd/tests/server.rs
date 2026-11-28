@@ -201,6 +201,131 @@ async fn inserts_beyond_the_unmerged_limit_get_503() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers()["retry-after"], "1");
+
+    // A batch larger than the limit could never be accepted, delta full or
+    // empty: 400, not a 503 the client would retry forever.
+    let two = serde_json::json!({"items": [
+        {"embedding": vec![1.0; dim], "category": 0},
+        {"embedding": vec![1.0; dim], "category": 0},
+    ]})
+    .to_string();
+    let (status, body) = call(&state, post_items(&two)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        err["error"].as_str().unwrap().contains("at most 1 items"),
+        "{err}"
+    );
+
+    let fresh = EngineConfig {
+        merge: rankd::catalog::MergeConfig {
+            threshold: usize::MAX,
+            max_delta: 1,
+            threads: 1,
+            ..rankd::catalog::MergeConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let e = Arc::new(Engine::load(&dir, fresh).unwrap());
+    let state = Arc::new(AppState::new(e, Executor::Inline));
+    assert_eq!(state.engine.items().index().delta_len(), 0);
+    assert_eq!(
+        call(&state, post_items(&two)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+/// Embeddings are normalised without overflow or underflow: vectors of
+/// huge or subnormal values point the same way as `[1.0; dim]` and must
+/// score the same. The f32 norm used to overflow (2e19, 1e38: the row
+/// became all zeros) or underflow (1e-45: the row stayed unnormalised).
+#[tokio::test]
+async fn huge_and_subnormal_embeddings_are_normalised() {
+    let state = &states()[0];
+    let n = state.engine.n_items();
+    let dim = state.engine.user_embedding(0).unwrap().len();
+    let values = [1.0f32, 2e19, 1e38, 1e-45];
+    let items: Vec<_> = values
+        .iter()
+        .map(|&v| serde_json::json!({"embedding": vec![v; dim], "category": 0}))
+        .collect();
+    let body = serde_json::json!({ "items": items }).to_string();
+    let (status, body) = call(state, post_items(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Every item, so all four are scored whatever the user.
+    let all = n + values.len();
+    let req = format!(
+        r#"{{"user_id": 3, "k": {all}, "candidates": {all}, "ef_search": 1000, "diversity": 0}}"#
+    );
+    let (status, body) = call(state, post(&req)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let resp: Response = serde_json::from_slice(&body).unwrap();
+    let score = |id: usize| {
+        resp.items
+            .iter()
+            .find(|r| r.item_id as usize == id)
+            .unwrap_or_else(|| panic!("item {id} not returned"))
+            .retrieval_score
+    };
+    let reference = score(n);
+    assert!(reference != 0.0);
+    for (i, v) in values.iter().enumerate().skip(1) {
+        let s = score(n + i);
+        assert!((s - reference).abs() < 1e-5, "{v:e}: {s} vs {reference}");
+    }
+
+    // A zero row cannot be normalised: 400, naming the problem.
+    let zero = serde_json::json!({"items": [{"embedding": vec![0.0; dim], "category": 0}]});
+    let (status, body) = call(state, post_items(&zero.to_string())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        err["error"].as_str().unwrap().contains("zero norm"),
+        "{err}"
+    );
+    // Values that overflow f32 are not finite once parsed: still refused.
+    let inf = format!(
+        r#"{{"items": [{{"embedding": [{}], "category": 0}}]}}"#,
+        vec!["1e39"; dim].join(",")
+    );
+    assert_eq!(
+        call(state, post_items(&inf)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+/// `k` above 100 works without setting `rerank_pool` (it defaults to
+/// `max(100, k)`), on both forms; an explicit pool below `k` is still 400.
+#[tokio::test]
+async fn rerank_pool_defaults_to_at_least_k() {
+    for state in states() {
+        let (status, body) = call(&state, post(r#"{"user_id": 3, "k": 150}"#)).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let resp: Response = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.items.len(), 150);
+
+        let (status, body) = call(&state, get("/recommend?user_id=3&k=150")).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let resp: Response = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.items.len(), 150);
+
+        let (status, _) = call(
+            &state,
+            get("/recommend?user_id=3&k=150&candidates=300&rerank_pool=200"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        for bad in [
+            post(r#"{"user_id": 3, "k": 150, "rerank_pool": 100}"#),
+            get("/recommend?user_id=3&k=150&rerank_pool=100"),
+        ] {
+            let (status, body) = call(&state, bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(String::from_utf8_lossy(&body).contains("rerank_pool"));
+        }
+    }
 }
 
 #[tokio::test]

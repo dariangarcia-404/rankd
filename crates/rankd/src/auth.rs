@@ -575,7 +575,7 @@ impl TokenSet {
                 old.current
                     .iter()
                     .filter(|c| !keeps(c))
-                    .map(|c| (c.clone(), now + self.grace)),
+                    .map(|c| (c.clone(), deadline(now, self.grace))),
             );
         }
         let report = Reload::Rotated {
@@ -601,6 +601,19 @@ impl TokenSet {
             return Ok(None);
         }
         self.reload(now).map(Some)
+    }
+}
+
+/// `now + d`, or the latest instant this platform can represent within
+/// `d` of `now` if that overflows (`Instant + Duration` panics): a grace
+/// period or lockout of, say, `u64::MAX` seconds simply never ends.
+fn deadline(now: Instant, d: Duration) -> Instant {
+    let mut d = d;
+    loop {
+        if let Some(t) = now.checked_add(d) {
+            return t;
+        }
+        d /= 2;
     }
 }
 
@@ -739,7 +752,7 @@ impl FailureLimiter {
                 .min(c.max_lockout)
         });
         if let Some(d) = lockout {
-            s.locked_until = Some(now + d);
+            s.locked_until = Some(deadline(now, d));
             self.lockouts.fetch_add(1, Ordering::Relaxed);
         }
         self.tracked.store(map.len(), Ordering::Relaxed);
@@ -1134,6 +1147,40 @@ mod tests {
         let fixed = TokenSet::fixed(Token::new(T).unwrap());
         assert_eq!(fixed.reload(t0).unwrap(), Reload::NotReloadable);
         assert_eq!(fixed.reload_if_changed(t0).unwrap(), None);
+    }
+
+    /// A grace period too long for `Instant` (here `u64::MAX` seconds, the
+    /// most `--auth-token-grace-s` takes) used to panic in the reload, so
+    /// the new file was never installed; now it never ends.
+    #[test]
+    fn a_huge_grace_period_does_not_overflow() {
+        const NEW: &str = "fedcba9876543210-rotated";
+        let path = temp_token_file("huge-grace", &format!("{T}\n"));
+        let set = TokenSet::from_file(&path, Duration::from_secs(u64::MAX))
+            .unwrap()
+            .with_retry(quick());
+        let t0 = Instant::now();
+        replace(&path, &format!("{NEW}\n"));
+        assert_eq!(
+            set.reload(t0).unwrap(),
+            Reload::Rotated {
+                clients: 1,
+                retired: 1
+            }
+        );
+        assert!(set.matches(NEW.as_bytes(), t0).is_some());
+        let later = t0
+            .checked_add(Duration::from_secs(100 * 365 * 86_400))
+            .unwrap();
+        assert!(set.matches(T.as_bytes(), later).is_some());
+        assert_eq!(set.accepted(later), 2);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+
+        assert!(deadline(t0, Duration::MAX) > later);
+        assert_eq!(
+            deadline(t0, Duration::from_secs(5)),
+            t0 + Duration::from_secs(5)
+        );
     }
 
     /// Several rotations within one grace period: every token stays valid

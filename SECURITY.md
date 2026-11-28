@@ -42,8 +42,17 @@ in place, all covered by tests (see the README's Testing section):
   `--ca-cert`; `--insecure-skip-verify` (no certificate check) is refused
   for any address that is not loopback.
 * Request bodies are parsed strictly (unknown fields rejected), insert
-  batches are bounded, and inserts are refused with 503 when merges fall
-  behind.
+  batches are bounded (by 1,000 items and by `--max-unmerged`; larger
+  ones get 400), and inserts are refused with 503 when merges fall
+  behind. Embeddings with a non-finite value or a zero norm are refused;
+  any finite non-zero row normalises to unit length (no f32 overflow or
+  underflow in the norm), so no inserted row can be all zeros or NaN.
+* A background merge that keeps failing is retried with exponential
+  backoff (1 s doubling to 60 s), so a persistent fault such as an
+  unwritable `--vector-dir` cannot pin a core or flood the log.
+* Deadlines derived from `--auth-token-grace-s` and the lockout are
+  computed without overflow: a huge value means "never expires" rather
+  than a panic that would silently stop token reloads.
 * Snapshots and the write-ahead log are checksummed and validated before
   use; corrupt files stop start-up instead of being half-loaded.
 * No `unsafe` code in the engine crates (`unsafe_code = "forbid"`; the

@@ -80,6 +80,10 @@ paths:
         - { name: candidates, in: query, schema: { type: integer, minimum: 1, default: 200 } }
         - { name: ef_search, in: query, schema: { type: integer, minimum: 1 } }
         - { name: diversity, in: query, schema: { type: number, minimum: 0, maximum: 1, default: 0.2 } }
+        - name: rerank_pool
+          in: query
+          description: MMR pool; `max(100, k)` if absent, and at least `k` if set.
+          schema: { type: integer, minimum: 1 }
       responses:
         "200":
           description: As for POST.
@@ -99,10 +103,11 @@ paths:
       operationId: insertItems
       summary: Add items to the catalog.
       description: |
-        Up to 1,000 items per call. Each is retrievable from the next request
-        on (searched exactly until a background merge adds it to the graph)
-        and is in the write-ahead log before the call returns. Ids are
-        assigned in order and never reused.
+        Up to 1,000 items per call, and no more than `--max-unmerged` (a
+        larger batch could never fit and gets 400, not 503). Each is
+        retrievable from the next request on (searched exactly until a
+        background merge adds it to the graph) and is in the write-ahead log
+        before the call returns. Ids are assigned in order and never reused.
       security: [{ bearer: [] }]
       requestBody:
         required: true
@@ -139,7 +144,10 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "503":
-          description: Too many items wait for a merge (`--max-unmerged`); retry after `Retry-After`.
+          description: |
+            Too many items wait for a merge (`--max-unmerged`); retry after
+            `Retry-After`. Only for batches that fit once the delta is merged:
+            a batch above `--max-unmerged` gets 400.
           headers:
             Retry-After: { schema: { type: integer } }
           content:
@@ -248,7 +256,13 @@ paths:
                       quantization: { type: string, examples: [None, Sq8] }
                       unmerged_items: { type: integer }
                       pending_deletes: { type: integer }
-                      merging: { type: boolean }
+                      merging: { type: boolean, description: A merge is computing right now. }
+                      merge_failures_in_a_row:
+                        type: integer
+                        description: Background merges that failed since the last success (0 when healthy).
+                      merge_retry_s:
+                        type: number
+                        description: Wait before the next attempt after a failed merge (1 s doubling to 60 s; 0 when healthy).
                       vectors: { type: object }
                   wal:
                     type: [object, "null"]
@@ -333,7 +347,10 @@ components:
           maximum: 1
           default: 0.2
           description: 0 ranks by predicted relevance only; MMR runs with lambda = 1 - diversity.
-        rerank_pool: { type: integer, default: 100, description: MMR runs over this many best-scored candidates; at least k. }
+        rerank_pool:
+          type: integer
+          minimum: 1
+          description: MMR runs over this many best-scored candidates. `max(100, k)` if absent; if set, at least `k` (else 400).
         exclude:
           type: array
           items: { type: integer }
@@ -373,7 +390,10 @@ components:
         embedding:
           type: array
           items: { type: number }
-          description: Item-tower embedding of the model's dimension; L2-normalised on insert.
+          description: |
+            Item-tower embedding of the model's dimension; L2-normalised on
+            insert, at any finite scale (huge and subnormal values included).
+            Every value must be finite and at least one non-zero, else 400.
         category: { type: integer, minimum: 0 }
         log_popularity: { type: number, default: 0, description: log(1 + observed interactions). }
         age: { type: number, minimum: 0, maximum: 1, default: 0, description: 0 is newest. }
