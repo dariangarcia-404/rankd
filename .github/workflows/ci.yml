@@ -86,3 +86,14 @@ jobs:
       - run: cd train && python -m rankd_train.train --small --device cpu --out ../artifacts-ci
       - run: cargo run --release --bin rankd -- parity --artifacts artifacts-ci
       - run: cargo run --release --bin rankd -- recommend --artifacts artifacts-ci --user 1 --k 5
+      # A Linux data point for --vectors on-disk (on macOS, page-cache reads
+      # stop scaling across threads at ~5-10k req/s). The catalog is the
+      # small CI model's, and a shared 4-vCPU runner is noisy: informational.
+      - name: on-disk vectors, thread scaling on Linux
+        run: |
+          for q in "--quantization none" "--quantization sq8" \
+                   "--quantization sq8 --vector-dir $RUNNER_TEMP"; do
+            echo "== $q"
+            cargo run --release --bin loadgen -- inproc --artifacts artifacts-ci \
+              --threads 1,2,4 --duration 5 $q
+          done
