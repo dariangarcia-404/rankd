@@ -59,6 +59,15 @@ jobs:
       - run: ruff check . && ruff format --check .
       - run: python -m pytest -q
 
+  # The container image and the compose stack (rankd, Prometheus, Grafana):
+  # health check, auth, a SIGTERM restart that keeps an insert, scraping,
+  # and the provisioned dashboard.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/docker-smoke.sh
+
   # Train a small model from scratch, export it, and check that the Rust
   # forward passes reproduce PyTorch on the fresh export (not only on the
   # committed fixtures), then serve one request end to end.
