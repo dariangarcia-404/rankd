@@ -600,3 +600,57 @@ fn the_binary_reloads_its_certificate_on_sighup() {
     drop(child);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `rankd health` reads a JSON token file the way the server does and
+/// presents the first client with the `read` scope (`--auth-reads`).
+#[test]
+fn health_check_with_named_clients() {
+    let dir = temp_dir("health-named");
+    let (cert, key, _) = self_signed(&dir);
+    let tokens = dir.join("tokens.json");
+    std::fs::write(
+        &tokens,
+        r#"{"tokens": [
+            {"name": "deployer", "token": "deployer-secret-0123456789abcdef", "scopes": ["write"]},
+            {"name": "monitor", "token": "monitor-secret-0123456789abcdef", "scopes": ["read"]}
+        ]}"#,
+    )
+    .unwrap();
+    let writers_only = dir.join("writers.json");
+    std::fs::write(
+        &writers_only,
+        r#"{"tokens": [{"name": "deployer", "token": "deployer-secret-0123456789abcdef", "scopes": ["write"]}]}"#,
+    )
+    .unwrap();
+    let tokens_arg = tokens.to_str().unwrap().to_owned();
+    let (_child, addr, _logs) = spawn_tls_server(
+        &cert,
+        &key,
+        &["--auth-token-file", &tokens_arg, "--auth-reads"],
+    );
+    let run = |token_file: Option<&Path>| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rankd"));
+        cmd.args(["health", "--addr", &addr.to_string(), "--tls", "--ca-cert"])
+            .arg(&cert)
+            .env_remove("RANKD_AUTH_TOKEN")
+            .env_remove("RANKD_AUTH_TOKEN_FILE");
+        if let Some(f) = token_file {
+            cmd.env("RANKD_AUTH_TOKEN_FILE", f);
+        }
+        let out = cmd.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, err) = run(Some(&tokens));
+    assert!(ok, "{err}");
+    // No credential: /health needs one with --auth-reads.
+    let (ok, _) = run(None);
+    assert!(!ok);
+    // A file with no read-scoped client is refused before connecting.
+    let (ok, err) = run(Some(&writers_only));
+    assert!(!ok);
+    assert!(err.contains("read scope"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

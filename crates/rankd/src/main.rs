@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rankd::auth::{Auth, FailureLimiter, LimiterConfig, Reload, Token, TokenSet};
+use rankd::auth::{Auth, FailureLimiter, LimiterConfig, Reload, Scope, Token, TokenFile, TokenSet};
 use rankd::catalog::MergeConfig;
 use rankd::server::{AppState, ComputePool, Executor};
 use rankd::tls::{CertReload, CertResolver, HealthTrust};
@@ -48,8 +48,9 @@ enum Cmd {
     /// Exit 0 if a running server answers `GET /health` with 200, else 1.
     /// For container health checks (the runtime image has no shell or
     /// curl). Plain HTTP unless `--tls`. Sends the bearer token from
-    /// `RANKD_AUTH_TOKEN_FILE` or `RANKD_AUTH_TOKEN` if set, for servers
-    /// started with `--auth-reads`.
+    /// `RANKD_AUTH_TOKEN_FILE` (for a JSON file of named clients, the first
+    /// client with the `read` scope) or `RANKD_AUTH_TOKEN` if set, for
+    /// servers started with `--auth-reads`.
     Health(HealthArgs),
     /// Measure how the diversity setting trades relevance for dissimilarity.
     Diversity {
@@ -868,8 +869,20 @@ fn health_check(args: &HealthArgs) -> Result<()> {
         Some(conn) => Box::new(rustls::StreamOwned::new(conn, tcp)),
         None => Box::new(tcp),
     };
+    // The same file the server reads: a single token, or JSON naming
+    // clients, of which the first with the `read` scope is presented.
     let token = match std::env::var_os("RANKD_AUTH_TOKEN_FILE") {
-        Some(path) => Some(std::fs::read_to_string(path)?.trim().to_owned()),
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", Path::new(&path).display()))?;
+            let file = TokenFile::parse(&text).context("RANKD_AUTH_TOKEN_FILE")?;
+            let client = file
+                .clients
+                .iter()
+                .find(|c| c.scopes.contains(Scope::Read))
+                .context("the token file names no client with the read scope")?;
+            Some(String::from_utf8(client.credential().to_vec()).context("token is not UTF-8")?)
+        }
         None => std::env::var("RANKD_AUTH_TOKEN").ok(),
     };
     let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));

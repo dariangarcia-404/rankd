@@ -1799,9 +1799,7 @@ across candidates and do not inherit the logging policy's position effect.
   dashboard loading), but not the dashboard's panel queries one by one, and
   the release workflow has not had a tagged run. The smoke test runs the
   image over plain HTTP; `rankd health --tls` is tested against the binary,
-  not inside the image. `rankd health` sends the whole token file as the
-  token, so with a JSON file of named clients and `--auth-reads` set it
-  needs `RANKD_AUTH_TOKEN` instead.
+  not inside the image.
 * MPS training is not bit-reproducible, so a retrained model will show
   slightly different quality and index numbers.
 * Single process.

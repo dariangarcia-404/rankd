@@ -225,6 +225,12 @@ impl Client {
         }
     }
 
+    /// The exact bytes a client sends after `Bearer `.
+    #[must_use]
+    pub fn credential(&self) -> &[u8] {
+        &self.credential.0
+    }
+
     /// A named client, presented as `name:token`.
     pub fn named(name: &str, token: &Token, scopes: Scopes) -> anyhow::Result<Self> {
         anyhow::ensure!(
