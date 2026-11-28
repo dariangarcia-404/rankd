@@ -1,4 +1,112 @@
-# rankd
+<h1 align="center">rankd</h1>
+
+<p align="center">
+  <b>A recommendation-serving engine in Rust</b>: HNSW written from scratch, a DLRM ranker that matches
+  PyTorch to 4e-6, int8 / PQ / OPQ quantisation and a crash-safe write-ahead log, answering a request
+  in about 110 µs on one core and 32,000 requests/s at a 0.31 ms p99 over HTTP.
+</p>
+
+<p align="center">
+  <img src="docs/demo.gif" width="860" alt="The browser demo: the HNSW search descending through the upper layers of the graph and fanning out on the base layer of a 30,000-item catalogue, with per-stage timings and the final list.">
+</p>
+
+<p align="center">
+  <a href="#try-it-in-30-seconds">Try it</a> ·
+  <a href="#the-browser-demo">Browser demo</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#results">Results</a> ·
+  <a href="#known-gaps">Known gaps</a> ·
+  <a href="docs/openapi.yaml">HTTP API</a>
+</p>
+
+## At a glance
+
+Every number below is from this README's [Results](#results), measured on
+one Apple M5 Max laptop on synthetic data (100,000 items, 64-d embeddings);
+the sections there give the method, the raw output and the caveats.
+
+| | measured | where |
+|---|---|---|
+| **End to end, in process** | 107.5 µs p50, 125.6 µs p99 (1 thread, 200 candidates ranked) | [Pipeline](#pipeline-in-process) |
+| **HTTP throughput** | 32,000 req/s at 0.31 ms p99 from the client (40,000 at 0.33 ms); saturates at 40 to 44k | [HTTP](#http-open-loop) |
+| **ANN recall vs latency** | recall@10 0.999 at 13.0 µs p50 (ef 64); recall@200 1.0000 at ef 600 | [Index](#index-recall-vs-ef_search-vs-latency) |
+| **Index build** | 100,000 × 64-d in 0.55 s on 18 threads (5.8 s on one) | [Index](#index-recall-vs-ef_search-vs-latency) |
+| **Memory per item** | 398 B resident (f32 + graph); 209 B with SQ8 codes and vectors on disk, same recall | [Compressed](#compressed-embeddings), [Memory](#memory-without-the-f32-vectors) |
+| **Ranker parity with PyTorch** | max abs error 4.1e-6 on logits over 512 rows; CI fails above 1e-4 | [Parity](#ranker-parity-with-pytorch) |
+| **What each stage buys** | retrieval: nDCG@10 0.38 → 0.79 over popularity; ranker: +2.7 points | [Ablation](#what-each-stage-buys) |
+| **Durability** | `kill -9` under concurrent writes loses no acknowledged insert or delete | [Write-ahead log](#write-ahead-log) |
+
+## Architecture
+
+<p align="center">
+  <img src="docs/architecture.svg" width="900" alt="Offline, PyTorch trains a two-tower model and a DLRM ranker and exports safetensors. Online, the Rust server runs user tower, HNSW retrieval, feature join, batched DLRM ranking and MMR re-ranking over a live catalog with a write-ahead log and snapshots. The same engine compiles to WebAssembly for the browser demo.">
+</p>
+
+Three crates: [`rankd-hnsw`](crates/hnsw) (the index, no dependencies),
+[`rankd`](crates/rankd) (models, pipeline, catalog, durability, HTTP) and
+[`rankd-wasm`](crates/rankd-wasm) (the same pipeline for the browser).
+Training and export live in [`train/`](train); see [How it works](#how-it-works)
+and [Layout](#layout).
+
+## Try it in 30 seconds
+
+**In a browser, no install:** _live demo link to be added once it is
+hosted_; until then, build it locally (needs rustup, Node.js and
+`wasm-bindgen-cli`, see [`demo/README.md`](demo/README.md)):
+
+```sh
+demo/build.sh && python3 -m http.server -d demo/dist 8000   # open http://localhost:8000
+```
+
+**The server, in Docker** (ships the 300-item model the tests use, so it
+starts anywhere; mount trained artifacts for real numbers):
+
+```sh
+docker build -t rankd . && docker run --rm -p 8080:8080 rankd
+curl -s localhost:8080/recommend -d '{"user_id": 1, "k": 5}'
+curl -s localhost:8080/metrics | grep rankd_stage_duration_seconds_count
+```
+
+**With Prometheus and a Grafana dashboard:** `docker compose up --build`,
+then open <http://localhost:3000> (dashboard "rankd").
+
+**From source, with a trained model:** see [Quick start](#quick-start)
+(train in about 20 s, check parity, serve).
+
+## The browser demo
+
+[`demo/`](demo) runs the engine in the browser: [`crates/rankd-wasm`](crates/rankd-wasm)
+compiles the real `rankd-hnsw` index and the `rankd` ranker, user tower and
+MMR code to wasm32 (SIMD128) and runs it in a Web Worker; the page is
+vanilla TypeScript and Canvas2D, about 3.9 MB to download in all.
+
+* Pick topics, click items on the map as seeds, or choose one of eight
+  trained users (their query comes from the user tower).
+* Each stage's time comes from inside the wasm module, averaged over
+  repeated runs because browsers coarsen `performance.now()`; recall is
+  measured against an exact scan of the same catalogue.
+* The search is replayed on a t-SNE map of the 30,000 items: the greedy
+  descent through the upper layers, then the beam on layer 0, then the
+  candidates and the final list. The trace comes from
+  `Hnsw::search_traced`, which runs the production walk on a recording
+  wrapper and is tested to return exactly what `search` returns.
+* Live controls: `ef_search`, candidates, k, MMR λ, and walking the graph
+  on SQ8 codes.
+
+In headless Chrome on the same laptop, the page builds the 30,000-item
+index in the tab in about 1.7 s, and a request with 100 candidates takes
+115 to 135 µs end to end (retrieval about 27 µs at recall@100 0.91 with a
+beam of 100; ranking 100 rows 78 to 90 µs, slower than native).
+
+<p align="center">
+  <img src="docs/demo-desktop.jpg" width="49%" alt="The demo mid-search in the dark theme">
+  <img src="docs/demo-light.jpg" width="49%" alt="The demo's final state in the light theme">
+</p>
+<p align="center">
+  <img src="docs/demo-phone.jpg" width="260" alt="The demo at phone width">
+</p>
+
+## How it works
 
 A two-stage recommender serving engine in Rust. A user id goes in; a user
 tower produces a query vector, an HNSW index (written from scratch) retrieves
@@ -21,7 +129,8 @@ loses no acknowledged write. The write and admin routes need a bearer
 token. The graph walk can run on int8 or product-quantised codes with an
 exact re-score, and the codes are learned again at merge time when the
 inserted data drifts away from them. Every number in this README
-comes from a run of `scripts/bench.sh` or `cargo bench` on that machine; see
+comes from a run of `scripts/bench.sh` or `cargo bench` on that machine
+(except the browser demo's, which the page measures itself); see
 [Results](#results).
 
 ```text
@@ -167,6 +276,7 @@ crates/hnsw/     rankd-hnsw: the ANN index. No dependencies.
   src/compact.rs    removal of deleted nodes, re-linking their neighbourhoods
   src/segments.rs   inserts and deletes: frozen graph + exact delta + tombstones
   src/lib.rs        frozen read-only layout, labels, search API, extend, invariants
+  src/trace.rs      traced search (the production walk, recorded) for the demo
   src/io.rs         versioned binary format, validated on load
   tests/            proptest properties
 crates/rankd/    serving engine
@@ -182,6 +292,12 @@ crates/rankd/    serving engine
   src/bin/          loadgen, index-bench, insert-bench, wal-bench, ablation
   tests/            parity, pipeline, HTTP, snapshot and write-ahead log tests
                     on committed tiny fixtures; kill -9 tests on the binary
+crates/rankd-wasm/  the pipeline for wasm32 (wasm-bindgen): decodes the packed catalogue,
+                 builds the index in the browser, times each stage, returns the walk
+demo/            the browser demo: page, TypeScript, build.sh, packed catalogue (data/),
+                 tools to pack it and to take the screenshots
+deploy/          Prometheus scrape config, Grafana provisioning and dashboard
+docs/            OpenAPI spec, architecture diagram, demo screenshots
 train/           data generation, training, export (PyTorch), ground truth export
 scripts/         bench.sh, bench-storage.sh and bench-trials.sh reproduce the Results
                  section; trials.py aggregates repeated runs
@@ -1371,6 +1487,23 @@ across candidates and do not inherit the logging policy's position effect.
   past a few million items.
 * Inserted items have no learned ranker embedding: they are scored with the
   mean item embedding plus their own features until the ranker is retrained.
+* The browser demo is not the benchmark: its catalogue is 30,000 items
+  from a model trained for the demo (2 epochs, the default config), shipped
+  with the item embeddings and the ranker's item table as int8 (decoded to
+  f32 on load), so its ranker is close to but not bit-identical with the
+  PyTorch export; it builds its index with `ef_construction` 100 on one
+  thread; and its timings are averages over repeated runs inside one
+  browser tab, which vary with the browser and the machine's load (in a
+  backgrounded tab they were 2 to 3 times higher). Queries built from
+  picked topics are a heuristic (the mean user-tower output of the users
+  most drawn to each topic, pulled toward the topic's items), not a
+  trained model of a new user. Its 2-D map is a t-SNE projection, so hops
+  that are short in 64-d can look long.
+* The Docker image, compose file, Grafana dashboard and release workflow
+  were written without a Docker daemon or a tagged run available, so they
+  are untested beyond YAML/JSON validation; the image's health check
+  (`rankd health`) speaks plain HTTP only, so with `--tls-cert` it needs
+  replacing.
 * MPS training is not bit-reproducible, so a retrained model will show
   slightly different quality and index numbers.
 * Single process.
