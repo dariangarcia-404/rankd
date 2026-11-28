@@ -10,9 +10,15 @@ info:
     need `Authorization: Bearer <token>` when the server has a token
     (`--auth-token-file`, `RANKD_AUTH_TOKEN_FILE` or `RANKD_AUTH_TOKEN`);
     without one they answer 403 unless `--insecure-open-writes` is set.
-    `--auth-reads` requires the token on every route. A missing, malformed
-    or wrong token always gets the same 401. Repeated failures from one
-    client get 429 with `Retry-After`.
+    `--auth-reads` requires the token on every route. The token file can
+    instead be JSON naming several clients, each with `read`, `write`
+    and/or `admin` scopes, presented as `Bearer <name>:<token>`; inserts
+    and deletes need `write`, `POST /snapshot` needs `admin`, and a valid
+    credential without the route's scope gets 403. A missing, malformed
+    or wrong token always gets the same 401. Repeated failures for one
+    client name (or, for unnamed tokens, one address) get 429 with
+    `Retry-After`. With `--tls-cert` and `--tls-key` the same API is
+    served over HTTPS.
 
     Errors are JSON objects `{"error": "<message>"}`.
   license:

@@ -23,11 +23,16 @@ in place, all covered by tests (see the README's Testing section):
 
 * Write and admin routes (`POST /items`, `DELETE /items/{id}`,
   `POST /snapshot`) need a bearer token; without a configured token they
-  answer 403. `--auth-reads` protects the read routes too.
+  answer 403. `--auth-reads` protects the read routes too. A JSON token
+  file can name several clients with `read`, `write` and `admin` scopes
+  (`POST /snapshot` is admin-only), and writes are logged with the
+  client's name.
 * Tokens come from a file or the environment, never the command line
   (visible in `ps`); comparison is constant-time; every failure gets the
   same 401; repeated failures lock the client out with a doubling backoff.
-* Optional TLS (`--tls-cert`, `--tls-key`, rustls).
+* Optional TLS (`--tls-cert`, `--tls-key`, rustls), with a handshake
+  timeout and a cap on handshakes in progress; a server with tokens on a
+  non-loopback address without TLS logs a warning.
 * Request bodies are parsed strictly (unknown fields rejected), insert
   batches are bounded, and inserts are refused with 503 when merges fall
   behind.

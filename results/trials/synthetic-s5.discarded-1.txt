@@ -1,0 +1,88 @@
+== synthetic-s5 (try 1)
+before:  3:15  up 3 days,  6:03, 1 user, load averages: 2.94 4.06 4.32
+1000000 items x 64 dims, 2000 queries (synthetic clustered unit vectors), metric = cosine
+build: M=16 ef_construction=200 keep_pruned=true repair=true min_in_degree=4 on 18 threads: 15.35 s; layers 6; mean base-layer degree 25.7; unreachable from entry 0; vectors 256.0 MB + graph 141.5 MB
+
+=== walk on None: codes 0.0 MB (0 B/item), codebook 0.0 KB, trained+encoded in 0.02 s; walk working set 398 B/item (graph 142 + f32 vectors), resident 398 B/item (f32 256 + graph + codes)
+TRIAL section=quantization codec=None k=10 ef=32 recall=0.987550 p50_us=27.67 p99_us=51.08 mean_us=29.12
+TRIAL section=quantization codec=None k=10 ef=64 recall=0.998300 p50_us=43.75 p99_us=74.08 mean_us=45.52
+TRIAL section=quantization codec=None k=10 ef=128 recall=1.000000 p50_us=82.33 p99_us=114.79 mean_us=84.25
+
+k = 10, single thread, None:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 32           |    0.9876 |      27.7 |      51.1 |      29.1 |        34339 |
+| 64           |    0.9983 |      43.8 |      74.1 |      45.5 |        21970 |
+| 128          |    1.0000 |      82.3 |     114.8 |      84.3 |        11869 |
+| exact (scan) |    1.0000 |    3468.1 |    3895.7 |    3488.4 |          287 |
+TRIAL section=quantization codec=None k=200 ef=200 recall=0.862162 p50_us=137.00 p99_us=169.17 mean_us=138.48
+TRIAL section=quantization codec=None k=200 ef=800 recall=0.972830 p50_us=582.29 p99_us=654.50 mean_us=584.25
+
+k = 200 (serving candidate set), single thread, None:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.8622 |     137.0 |     169.2 |     138.5 |         7221 |
+| 800          |    0.9728 |     582.3 |     654.5 |     584.2 |         1712 |
+| exact (scan) |    1.0000 |    3555.9 |    3640.4 |    3562.5 |          281 |
+
+=== walk on Sq8: codes 64.0 MB (64 B/item), codebook 0.5 KB, trained+encoded in 0.02 s; walk working set 206 B/item (graph 142 + codes), resident 462 B/item (f32 256 + graph + codes)
+TRIAL section=quantization codec=Sq8 k=10 ef=32 recall=0.987750 p50_us=24.00 p99_us=43.54 mean_us=25.13
+TRIAL section=quantization codec=Sq8 k=10 ef=64 recall=0.998300 p50_us=37.88 p99_us=65.50 mean_us=39.48
+TRIAL section=quantization codec=Sq8 k=10 ef=128 recall=1.000000 p50_us=72.04 p99_us=100.21 mean_us=73.42
+
+k = 10, single thread, Sq8:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 32           |    0.9878 |      24.0 |      43.5 |      25.1 |        39787 |
+| 64           |    0.9983 |      37.9 |      65.5 |      39.5 |        25330 |
+| 128          |    1.0000 |      72.0 |     100.2 |      73.4 |        13621 |
+TRIAL section=quantization codec=Sq8 k=200 ef=200 recall=0.862150 p50_us=116.46 p99_us=144.96 mean_us=117.75
+TRIAL section=quantization codec=Sq8 k=200 ef=800 recall=0.972845 p50_us=485.92 p99_us=526.29 mean_us=486.47
+
+k = 200 (serving candidate set), single thread, Sq8:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.8621 |     116.5 |     145.0 |     117.8 |         8492 |
+| 800          |    0.9728 |     485.9 |     526.3 |     486.5 |         2056 |
+
+=== walk on Pq { subspaces: 32 }: codes 32.0 MB (32 B/item), codebook 65.5 KB, trained+encoded in 10.15 s; walk working set 174 B/item (graph 142 + codes), resident 430 B/item (f32 256 + graph + codes)
+TRIAL section=quantization codec=Pq{subspaces:32} k=10 ef=32 recall=0.982850 p50_us=33.83 p99_us=59.92 mean_us=35.38
+TRIAL section=quantization codec=Pq{subspaces:32} k=10 ef=64 recall=0.998400 p50_us=49.92 p99_us=79.00 mean_us=51.63
+TRIAL section=quantization codec=Pq{subspaces:32} k=10 ef=128 recall=1.000000 p50_us=85.29 p99_us=113.12 mean_us=86.56
+
+k = 10, single thread, Pq { subspaces: 32 }:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 32           |    0.9829 |      33.8 |      59.9 |      35.4 |        28262 |
+| 64           |    0.9984 |      49.9 |      79.0 |      51.6 |        19369 |
+| 128          |    1.0000 |      85.3 |     113.1 |      86.6 |        11553 |
+TRIAL section=quantization codec=Pq{subspaces:32} k=200 ef=200 recall=0.839287 p50_us=136.38 p99_us=165.75 mean_us=137.62
+TRIAL section=quantization codec=Pq{subspaces:32} k=200 ef=800 recall=0.971910 p50_us=577.29 p99_us=1023.46 mean_us=615.66
+
+k = 200 (serving candidate set), single thread, Pq { subspaces: 32 }:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.8393 |     136.4 |     165.8 |     137.6 |         7266 |
+| 800          |    0.9719 |     577.3 |    1023.5 |     615.7 |         1624 |
+
+=== walk on Pq { subspaces: 16 }: codes 16.0 MB (16 B/item), codebook 65.5 KB, trained+encoded in 6.62 s; walk working set 158 B/item (graph 142 + codes), resident 414 B/item (f32 256 + graph + codes)
+TRIAL section=quantization codec=Pq{subspaces:16} k=10 ef=32 recall=0.838950 p50_us=23.67 p99_us=40.38 mean_us=24.71
+TRIAL section=quantization codec=Pq{subspaces:16} k=10 ef=64 recall=0.983350 p50_us=34.04 p99_us=52.88 mean_us=35.00
+TRIAL section=quantization codec=Pq{subspaces:16} k=10 ef=128 recall=1.000000 p50_us=60.54 p99_us=83.46 mean_us=61.64
+
+k = 10, single thread, Pq { subspaces: 16 }:
+| ef_search    | recall@10 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 32           |    0.8390 |      23.7 |      40.4 |      24.7 |        40468 |
+| 64           |    0.9834 |      34.0 |      52.9 |      35.0 |        28568 |
+| 128          |    1.0000 |      60.5 |      83.5 |      61.6 |        16224 |
+TRIAL section=quantization codec=Pq{subspaces:16} k=200 ef=200 recall=0.727377 p50_us=96.04 p99_us=121.67 mean_us=97.29
+TRIAL section=quantization codec=Pq{subspaces:16} k=200 ef=800 recall=0.942952 p50_us=388.29 p99_us=433.54 mean_us=389.56
+
+k = 200 (serving candidate set), single thread, Pq { subspaces: 16 }:
+| ef_search    | recall@200 |  p50 (µs) |  p99 (µs) | mean (µs) |   QPS/thread |
+|--------------|----------:|----------:|----------:|----------:|-------------:|
+| 200          |    0.7274 |      96.0 |     121.7 |      97.3 |        10278 |
+| 800          |    0.9430 |     388.3 |     433.5 |     389.6 |         2567 |
+after:  3:16  up 3 days,  6:03, 1 user, load averages: 7.57 5.53 4.88
+other cpu max / llm cpu max during the run: 150 0

@@ -1,0 +1,22 @@
+== snapshots-s5 (try 1)
+before:  3:38  up 3 days,  6:25, 1 user, load averages: 2.83 4.22 4.69
+POST /snapshot (f32): {"bytes":41653128,"items":104000,"seconds":0.090216083,"unmerged":1000}
+TRIAL section=snapshot mode=f32 step=build build_s=0.55060575
+TRIAL section=snapshot mode=f32 step=startup-save seconds=0.083429542 bytes_mb=39.75
+TRIAL section=snapshot mode=f32 step=post seconds=0.0902 bytes_mb=41.65
+TRIAL section=snapshot mode=f32 step=shutdown-save seconds=0.092349709 bytes_mb=41.92
+TRIAL section=snapshot mode=f32 step=restart load_s=0.060130333
+POST /snapshot (sq8): {"bytes":48309644,"items":104000,"seconds":0.095189792,"unmerged":1000}
+TRIAL section=snapshot mode=sq8 step=build build_s=0.556912667
+TRIAL section=snapshot mode=sq8 step=startup-save seconds=0.086641 bytes_mb=46.15
+TRIAL section=snapshot mode=sq8 step=post seconds=0.0952 bytes_mb=48.31
+TRIAL section=snapshot mode=sq8 step=shutdown-save seconds=0.094399416 bytes_mb=48.58
+TRIAL section=snapshot mode=sq8 step=restart load_s=0.061564166
+POST /snapshot (sq8-disk): {"bytes":48309644,"items":104000,"seconds":0.055870917,"unmerged":1000}
+TRIAL section=snapshot mode=sq8-disk step=build build_s=0.560556875
+TRIAL section=snapshot mode=sq8-disk step=startup-save seconds=0.049352417 bytes_mb=46.15
+TRIAL section=snapshot mode=sq8-disk step=post seconds=0.0559 bytes_mb=48.31
+TRIAL section=snapshot mode=sq8-disk step=shutdown-save seconds=0.057267792 bytes_mb=48.58
+TRIAL section=snapshot mode=sq8-disk step=restart load_s=0.069206833
+after:  3:38  up 3 days,  6:26, 1 user, load averages: 2.55 3.94 4.56
+other cpu max / llm cpu max during the run: 112 0

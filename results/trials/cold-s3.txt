@@ -1,0 +1,51 @@
+== cold-s3 (try 1)
+before:  1:18  up 3 days,  4:06, 1 user, load averages: 2.86 4.27 4.34
+100000 items x 64 dims, 2000 queries (user-tower outputs), metric = cosine
+build: M=16 ef_construction=200 keep_pruned=true repair=true min_in_degree=4 on 18 threads: 0.55 s; layers 5; mean base-layer degree 25.6; unreachable from entry 0; vectors 25.6 MB + graph 14.2 MB
+memory bench files written to bench-results/trials/cold-files in 0.1 s
+
+=== sq8-disk2: 100000 items; load 0.01 s; accounted 20.5 MB (205 B/item); RSS 10.4 MB before load, 31.2 MB after (+20.9 MB, 209 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk2 k=10 ef=64 depth=20 recall=0.998150 p50_us=19.00 p99_us=24.54 mean_us=19.17 reads=20.0 rss_mb=20.89 accounted_mb=20.46
+|   64 |    20 |      0.9981 |     19.0 |     24.5 |           20.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk2 k=200 ef=200 depth=200 recall=0.987347 p50_us=94.54 p99_us=137.08 mean_us=96.40 reads=200.0 rss_mb=20.89 accounted_mb=20.46
+|  200 |   200 |      0.9873 |     94.5 |    137.1 |          200.0 |
+RSS after the queries: 35.5 MB (+25.2 MB over before load)
+
+=== sq8-disk2-cold: 100000 items; load 0.02 s; accounted 20.5 MB (205 B/item); RSS 10.3 MB before load, 31.2 MB after (+20.9 MB, 209 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk2-cold k=10 ef=64 depth=20 recall=0.998150 p50_us=1483.83 p99_us=2785.58 mean_us=1507.79 reads=20.0 rss_mb=20.92 accounted_mb=20.46
+|   64 |    20 |      0.9981 |   1483.8 |   2785.6 |           20.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk2-cold k=200 ef=200 depth=200 recall=0.987347 p50_us=14258.92 p99_us=17655.79 mean_us=14475.13 reads=200.0 rss_mb=20.92 accounted_mb=20.46
+|  200 |   200 |      0.9873 |  14258.9 |  17655.8 |          200.0 |
+RSS after the queries: 35.5 MB (+25.2 MB over before load)
+
+=== sq8-disk: 100000 items; load 0.01 s; accounted 20.5 MB (205 B/item); RSS 10.4 MB before load, 31.2 MB after (+20.9 MB, 209 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk k=10 ef=64 depth=64 recall=0.998150 p50_us=30.12 p99_us=37.88 mean_us=30.50 reads=64.0 rss_mb=20.89 accounted_mb=20.46
+|   64 |    64 |      0.9981 |     30.1 |     37.9 |           64.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk k=200 ef=200 depth=200 recall=0.987347 p50_us=89.75 p99_us=105.50 mean_us=90.50 reads=200.0 rss_mb=20.89 accounted_mb=20.46
+|  200 |   200 |      0.9873 |     89.8 |    105.5 |          200.0 |
+RSS after the queries: 35.5 MB (+25.1 MB over before load)
+
+=== sq8-disk-cold: 100000 items; load 0.01 s; accounted 20.5 MB (205 B/item); RSS 10.4 MB before load, 31.3 MB after (+20.9 MB, 209 B/item)
+|   ef | depth |   recall@10 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk-cold k=10 ef=64 depth=64 recall=0.998150 p50_us=4545.17 p99_us=5917.92 mean_us=4563.48 reads=64.0 rss_mb=20.91 accounted_mb=20.46
+|   64 |    64 |      0.9981 |   4545.2 |   5917.9 |           64.0 |
+|   ef | depth |  recall@200 |   p50 µs |   p99 µs |    reads/query |
+|-----:|------:|------------:|---------:|---------:|---------------:|
+TRIAL section=memory mode=sq8-disk-cold k=200 ef=200 depth=200 recall=0.987347 p50_us=14268.25 p99_us=17349.42 mean_us=14290.83 reads=200.0 rss_mb=20.91 accounted_mb=20.46
+|  200 |   200 |      0.9873 |  14268.2 |  17349.4 |          200.0 |
+RSS after the queries: 35.5 MB (+25.2 MB over before load)
+after:  1:19  up 3 days,  4:07, 1 user, load averages: 1.64 3.60 4.08
+other cpu max / llm cpu max during the run: 133 0

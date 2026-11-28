@@ -1,0 +1,42 @@
+== inserts-s1 (try 1)
+before:  2:07  up 3 days,  4:54, 1 user, load averages: 2.53 4.20 4.14
+4 readers (closed loop, 200 candidates), inserts in batches of 10 from one thread, merge at 1024 unmerged items on 2 thread(s), inserts refused at 4096
+rate 0: 0 inserted, 355616 requests, 0 merges
+rate 1000: 10000 inserted, 330723 requests, 9 merges
+rate 2000: 20000 inserted, 317179 requests, 19 merges
+rate 5000: 50000 inserted, 294822 requests, 47 merges
+rate max: 94210 inserted, 251366 requests, 44 merges
+
+| insert target (items/s) | achieved | insert call p50 / p99 (µs) | refused calls | merges (mean s) | max unmerged | req/s | retrieve p50 / p99 (µs) | total p50 / p99 (µs) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+TRIAL section=inserts rate=0 items_s=0 rejected=0 merges=0 merge_s=0.000 max_unmerged=0 rps=35525 retrieve_p50_us=36.35 retrieve_p99_us=47.94 total_p50_us=111.61 total_p99_us=129.73
+| 0 | 0 | n/a | 0 | 0 (0.00) | 0 | 35525 | 36.4 / 47.9 | 111.6 / 129.7 |
+TRIAL section=inserts rate=1000 items_s=1000 rejected=0 merges=9 merge_s=0.113 max_unmerged=1140 rps=33060 retrieve_p50_us=42.34 retrieve_p99_us=55.39 total_p50_us=120.25 total_p99_us=139.26 call_p50_us=3.96 call_p99_us=28.34
+| 1000 | 1000 | 4.0 / 28.3 | 0 | 9 (0.11) | 1140 | 33060 | 42.3 / 55.4 | 120.3 / 139.3 |
+TRIAL section=inserts rate=2000 items_s=2000 rejected=0 merges=19 merge_s=0.120 max_unmerged=1290 rps=31712 retrieve_p50_us=44.67 retrieve_p99_us=60.26 total_p50_us=125.25 total_p99_us=145.92 call_p50_us=4.00 call_p99_us=27.81
+| 2000 | 2000 | 4.0 / 27.8 | 0 | 19 (0.12) | 1290 | 31712 | 44.7 / 60.3 | 125.2 / 145.9 |
+TRIAL section=inserts rate=5000 items_s=5000 rejected=0 merges=47 merge_s=0.138 max_unmerged=1850 rps=29480 retrieve_p50_us=50.34 retrieve_p99_us=69.82 total_p50_us=134.78 total_p99_us=158.72 call_p50_us=5.75 call_p99_us=28.02
+| 5000 | 5000 | 5.8 / 28.0 | 0 | 47 (0.14) | 1850 | 29480 | 50.3 / 69.8 | 134.8 / 158.7 |
+TRIAL section=inserts rate=max items_s=9420 rejected=13098 merges=44 merge_s=0.227 max_unmerged=4090 rps=25134 retrieve_p50_us=69.25 retrieve_p99_us=90.11 total_p50_us=158.08 total_p99_us=183.29 call_p50_us=6.13 call_p99_us=15.42
+| max | 9420 | 6.1 / 15.4 | 13098 | 44 (0.23) | 4090 | 25134 | 69.2 / 90.1 | 158.1 / 183.3 |
+
+recall after the first phase (100000 items):
+  ef=200: recall@200 0.9978
+TRIAL section=inserts-recall index=before ef=200 recall=0.99776
+  ef=400: recall@200 0.9998
+TRIAL section=inserts-recall index=before ef=400 recall=0.99976
+recall after the last phase: 194210 items (94210 inserted, 3040 unmerged)
+  with unmerged delta, ef=200: recall@200 0.9522; inserted items in the true top 200: 107757, found 0.9133
+TRIAL section=inserts-recall index=delta ef=200 recall=0.95217 new_recall=0.91334
+  with unmerged delta, ef=400: recall@200 0.9875; inserted items in the true top 200: 107757, found 0.9770
+TRIAL section=inserts-recall index=delta ef=400 recall=0.98752 new_recall=0.97697
+  all merged,          ef=200: recall@200 0.9494; inserted items in the true top 200: 107757, found 0.9083
+TRIAL section=inserts-recall index=merged ef=200 recall=0.94944 new_recall=0.90834
+  all merged,          ef=400: recall@200 0.9866; inserted items in the true top 200: 107757, found 0.9754
+TRIAL section=inserts-recall index=merged ef=400 recall=0.98663 new_recall=0.97535
+  fresh build,         ef=200: recall@200 0.9488; inserted items in the true top 200: 107757, found 0.9074
+TRIAL section=inserts-recall index=fresh ef=200 recall=0.94877 new_recall=0.90739
+  fresh build,         ef=400: recall@200 0.9864; inserted items in the true top 200: 107757, found 0.9749
+TRIAL section=inserts-recall index=fresh ef=400 recall=0.98641 new_recall=0.97494
+after:  2:08  up 3 days,  4:55, 1 user, load averages: 5.80 4.78 4.37
+other cpu max / llm cpu max during the run: 23 0

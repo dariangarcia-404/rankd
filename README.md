@@ -117,18 +117,21 @@ with known structure and exported to safetensors; the Rust side reimplements
 their forward passes and is tested for numerical parity against PyTorch.
 
 On an Apple M5 Max, one request (200 candidates, 100k items) takes about
-110 µs in-process on one thread, and the HTTP server holds 32,000 requests/s
-at a p99 of 0.31 ms measured from the client, and 40,000 at 0.33 ms; it
-saturates between 40,000 and 44,000. Items can be added while it serves
-(`POST /items`); at 1,000 inserts/s the in-process p99 grows by about 14 µs.
+106 µs in-process on one thread, and the HTTP server holds 32,000 requests/s
+at a p99 of 0.32 ms measured from the client, and 40,000 at 0.34 to 0.48 ms;
+it saturates between 40,000 and 44,000 (means of 5 trials). Items can be added
+while it serves (`POST /items`); at 1,000 inserts/s the in-process p99 grows
+by about 16 µs.
 Items can be deleted (`DELETE /items/{id}`): tombstones filtered inside the
 graph walk, removed from the graph at the next merge. The catalog is
 snapshotted to a versioned, checksummed file, changes since the snapshot go
 to a write-ahead log, and both are replayed on start-up, so a `kill -9`
 loses no acknowledged write. The write and admin routes need a bearer
-token. The graph walk can run on int8 or product-quantised codes with an
-exact re-score, and the codes are learned again at merge time when the
-inserted data drifts away from them. Every number in this README
+token, from a file that can name several clients with their own scopes,
+and the server can speak TLS. The graph walk can run on int8 or
+product-quantised codes with an exact re-score, the f32 vectors can then
+stay in a file instead of in memory, and the codes are learned again at
+merge time when the inserted data drifts away from them. Every number in this README
 comes from a run of `scripts/bench.sh` or `cargo bench` on that machine
 (except the browser demo's, which the page measures itself); see
 [Results](#results).
@@ -180,9 +183,16 @@ python3 -c 'import json; print(json.dumps({"items": [{"embedding": [0.1] * 64, "
 curl -s -H "Authorization: Bearer $(cat token)" -X DELETE localhost:8080/items/17
 
 # 5. Keep the catalog (inserts, deletes, the built graph) across restarts and
-#    crashes (snapshot plus write-ahead log), and walk the graph on int8 codes.
+#    crashes (snapshot plus write-ahead log), walk the graph on int8 codes,
+#    and keep the f32 vectors in a file next to the snapshot.
 cargo run --release -- serve --artifacts artifacts --auth-token-file token \
-  --snapshot catalog.snap --quantization sq8
+  --snapshot catalog.snap --quantization sq8 --vectors on-disk
+
+# 6. HTTPS (rustls), and named clients with scopes (see below).
+cargo run --release -- serve --artifacts artifacts --auth-token-file tokens.json \
+  --tls-cert cert.pem --tls-key key.pem
+curl -s --cacert cert.pem -H "Authorization: Bearer ingest:$INGEST_TOKEN" \
+  -X DELETE https://localhost:8080/items/17
 ```
 
 A request accepts `user_id` (required), `k` (10), `candidates` (200),
@@ -215,34 +225,72 @@ is replayed on top of the snapshot at start-up and cut back after each
 snapshot; `--wal-fsync always|interval|none` (default `always`, with
 `--wal-fsync-interval-ms`, 10) sets when a record reaches stable storage,
 and `--no-wal` turns it off; see [Write-ahead log](#write-ahead-log).
-`--quantization sq8|pq` (with `--pq-subspaces`) makes the graph walk read
+`--quantization sq8|pq|opq` (with `--pq-subspaces`) makes the graph walk read
 compressed codes; see [Compressed embeddings](#compressed-embeddings);
 merges learn the codes again when inserts drift (`--retrain-ratio`, 2;
 `--retrain-min-items`, 1,000; see [Codebook drift](#codebook-drift)).
+With a quantised walk, `--vectors on-disk` keeps only the graph and the
+codes in memory and the f32 vectors in a file in `--vector-dir` (default:
+the snapshot's directory, else the system temporary directory), read back
+for the exact re-score; see
+[Serving with the vectors on disk](#serving-with-the-vectors-on-disk).
+Without `--quantization` the flag is refused at start-up.
 
-`POST /items`, `DELETE /items/{id}` and `POST /snapshot` need
-`Authorization: Bearer <token>`. The token (at least 16 printable bytes) is
+`POST /items` and `DELETE /items/{id}` (scope `write`) and `POST /snapshot`
+(scope `admin`) need `Authorization: Bearer <credential>`. The tokens are
 read from the file named by `--auth-token-file` or `RANKD_AUTH_TOKEN_FILE`,
-or from `RANKD_AUTH_TOKEN`; there is deliberately no flag that takes the
+or from `RANKD_AUTH_TOKEN`; there is deliberately no flag that takes a
 token itself, because other local users can read a command line with `ps`.
-`--auth-reads` requires it on `/recommend`, `/health` and `/metrics` too.
-Without a token the write routes answer 403 (`--insecure-open-writes` opens
-them, for local experiments). A missing, malformed or wrong token gets the
-same `401` with `WWW-Authenticate: Bearer` and the body
-`{"error":"unauthorized"}`; the comparison runs in constant time.
+`--auth-reads` requires a credential with scope `read` on `/recommend`,
+`/health` and `/metrics` too. Without a token the write and admin routes
+answer 403 (`--insecure-open-writes` opens them, for local experiments). A
+missing, malformed or wrong credential gets the same `401` with
+`WWW-Authenticate: Bearer` and the body `{"error":"unauthorized"}`; a valid
+one without the route's scope gets `403 {"error":"forbidden"}`. Credentials
+are compared in constant time.
 
-A token from a file can be rotated without a restart: replace the file
-(write a new one and rename it over the old, so the server never reads half
-a token) and send `SIGHUP`, or wait for the next poll
-(`--auth-token-poll-ms`, 5,000; it compares modification time, size and
-inode). The new token works at once and the old one for
-`--auth-token-grace-s` (300) more; a file that no longer holds a valid token
-is logged and ignored. A token from `RANKD_AUTH_TOKEN` cannot be rotated.
-After `--auth-max-failures` (10) wrong tokens from one address within a
-minute, that address gets `429` with `Retry-After` on the routes that need
-a token for 1 s, doubling with each further failure up to
-`--auth-lockout-max-s` (300); while it is locked out its token is not
-checked at all, and a correct token clears its count.
+A token file holds either one token (at least 16 printable bytes; the
+client is called `default` and has every scope, presented as
+`Bearer <token>`), or named clients, presented as `Bearer <name>:<token>`:
+
+```json
+{"tokens": [
+  {"name": "ingest", "token": "...", "scopes": ["write"]},
+  {"name": "dash",   "token": "...", "scopes": ["read"]},
+  {"name": "ops",    "token": "...", "scopes": ["read", "write", "admin"]}
+]}
+```
+
+Scopes do not imply each other. Inserts, deletes and snapshot requests are
+logged with the client's name.
+
+A token file can be rotated without a restart: change it and send
+`SIGHUP`, or wait for the next poll (`--auth-token-poll-ms`, 5,000; it
+compares modification time, size and inode). New and changed credentials
+work at once, and every credential the file no longer holds keeps working
+for `--auth-token-grace-s` (300) from the reload that removed it, however
+many rotations follow. A reload takes the file only when it is complete: a
+JSON file must parse, a single-token file must end with a newline, and the
+file must not change while it is read; otherwise it is read again for
+about a second and then ignored (the current credentials stay) and logged.
+Writing a new file and renaming it over the old one is still the clean
+way. A token from `RANKD_AUTH_TOKEN` cannot be rotated.
+
+After `--auth-max-failures` (10) wrong credentials within a minute, the
+client is locked out of the routes that need a token for 1 s, doubling
+with each further failure up to `--auth-lockout-max-s` (300), and gets
+`429` with `Retry-After`; while locked out its credential is not checked
+at all, and a valid one clears its count. "The client" is the configured
+client a credential names (`ops:...` counts against `ops` from every
+address), and the peer address for credentials that name none (a bare
+token, or an unknown name).
+
+`--tls-cert cert.pem --tls-key key.pem` serves HTTPS (rustls with the ring
+provider, TLS 1.2 and 1.3, HTTP/1.1 via ALPN; no OpenSSL). Each handshake
+runs on its own task with a 10 s timeout and at most 1,024 in progress, so
+a client that connects and stays silent does not stop others. The
+certificate is read at start-up only. Without TLS, a server that has
+tokens and listens on a non-loopback address logs a warning.
 
 ### MovieLens
 
@@ -272,7 +320,7 @@ crates/hnsw/     rankd-hnsw: the ANN index. No dependencies.
   src/repair.rs     post-build repair: in-degree floor, strong connectivity
   src/connectivity.rs per-layer reachability diagnostics
   src/quant.rs      SQ8, PQ and OPQ codebooks, asymmetric code distances, drift measure
-  src/ondisk.rs     CodeIndex: codes and graph only, f32 re-score from a file
+  src/ondisk.rs     vector files: offloading an index's f32 vectors, CodeIndex
   src/compact.rs    removal of deleted nodes, re-linking their neighbourhoods
   src/segments.rs   inserts and deletes: frozen graph + exact delta + tombstones
   src/lib.rs        frozen read-only layout, labels, search API, extend, invariants
@@ -286,7 +334,9 @@ crates/rankd/    serving engine
   src/snapshot.rs   durable catalog snapshots: format, CRC-32, atomic replace
   src/wal.rs        write-ahead log: framing, header checksums, torn-tail detection,
                     version 1 migration, fsync policies
-  src/auth.rs       bearer tokens: constant-time check, rotation, failed-attempt limiter
+  src/auth.rs       bearer tokens: named clients and scopes, constant-time check,
+                    rotation with per-credential grace, failed-attempt limiter
+  src/tls.rs        rustls configuration and a listener with per-connection handshakes
   src/server.rs     axum handlers, inline and bounded-pool executors
   src/metrics.rs    lock-free Prometheus histograms
   src/bin/          loadgen, index-bench, insert-bench, wal-bench, ablation
@@ -309,7 +359,8 @@ Machine: Apple M5 Max (6 "super" + 12 "performance" cores), 128 GB, macOS.
 Data: the default synthetic set, 50,000 users, 100,000 items, 10M
 impressions; 64-d retrieval embeddings, 32-d ranker embeddings.
 
-All timings below come from one `scripts/bench.sh` run and one `cargo bench`
+Unless a section says otherwise (many now report 5 trials; see the end
+of this preamble), timings below come from one `scripts/bench.sh` run and one `cargo bench`
 run on an otherwise idle machine (load average 2.8 before the script and
 2.9 before criterion, 2.8 after it; the script's own HTTP phases push it to
 10). Earlier versions of this README were measured while a Linux VM and
@@ -325,7 +376,7 @@ criterion section with:
 ```sh
 GEOMETRY=1 scripts/bench.sh   # writes bench-results/; about 15 minutes
 scripts/bench-storage.sh      # quantisation, deletes, snapshots, ablation, WAL, drift; about 13 minutes
-scripts/bench-trials.sh       # 5 seeds of quantisation, memory, deletes, drift, OPQ; about 2 hours
+scripts/bench-trials.sh       # 5 trials of nearly everything else; several hours
 cargo bench                   # criterion micro-benchmarks
 ```
 
@@ -354,6 +405,22 @@ are only comparable within a table; recall is unaffected.
 every part discarded and re-run if other processes got busy while it
 ran). Their f32 baseline matched the main index table (13.0 ± 0.2 µs p50
 at ef_search=64).
+
+A second trials run, on commit `bf43f32` (the binaries of the commit in
+[`results/trials/machine-serving.txt`](results/trials/machine-serving.txt)),
+measured [Serving with the vectors on disk](#serving-with-the-vectors-on-disk),
+the cold reads, and repeated the tables that had been single runs: the
+1,000,000-vector synthetic set, [Online inserts](#online-inserts),
+[Snapshots](#snapshots), [Write-ahead log](#write-ahead-log),
+[Pipeline, in process](#pipeline-in-process) and
+[HTTP, open loop](#http-open-loop), 5 trials each, means with 95%
+intervals, with the same busy-machine rule (a local LLM server kept the
+machine busy for hours first; 20 of 60 part runs were discarded and
+repeated, and are kept as `*.discarded-N.txt`).
+The criterion kernels, the M sweep, the connectivity diagnosis, the
+ablation, the diversity sweep and the geometry comparison are still
+single runs, as are the HTTP rates past saturation (48,000 and 64,000
+req/s).
 
 ### Model quality
 
@@ -474,11 +541,18 @@ refuse inserts at 4,096 unmerged.
 
 | insert target (items/s) | achieved | insert call p50 / p99 µs | refused calls | merges (mean s) | most unmerged | req/s | retrieve p50 / p99 µs | total p50 / p99 µs |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0 | 0 | | 0 | 0 | 0 | 35,259 | 36.4 / 44.8 | 113.0 / 125.6 |
-| 1,000 | 1,000 | 3.7 / 28.3 | 0 | 9 (0.11) | 1,150 | 32,800 | 42.3 / 54.7 | 121.3 / 139.4 |
-| 2,000 | 2,000 | 3.5 / 26.3 | 0 | 19 (0.12) | 1,290 | 31,732 | 44.2 / 58.5 | 125.2 / 145.2 |
-| 5,000 | 5,000 | 4.8 / 27.3 | 0 | 47 (0.14) | 1,820 | 29,896 | 49.0 / 66.2 | 133.1 / 155.5 |
-| as fast as accepted | 9,436 | 5.1 / 27.5 | 13,066 | 44 (0.22) | 4,090 | 25,451 | 68.1 / 90.8 | 155.9 / 184.3 |
+| 0 | 0 | | 0 | 0 | 0 | 35,618 ± 257 | 36.4 / 45.5 | 111.7 / 125.0 |
+| 1,000 | 1,000 | 4.0 / 29.3 | 0 | 9 (0.11) | 1,140 | 32,918 ± 446 | 42.6 / 55.7 | 120.8 / 140.8 |
+| 2,000 | 2,000 | 3.9 / 28.4 | 0 | 19 (0.12) | 1,290 | 31,664 ± 450 | 44.9 / 60.3 | 125.4 / 146.7 |
+| 5,000 | 5,000 | 5.8 / 29.6 | 0 | 47 (0.14) | 1,846 | 29,518 ± 228 | 50.4 / 69.3 | 134.7 / 158.4 |
+| as fast as accepted | 9,311 ± 195 | 6.1 / 17.8 | 13,096 | 43.6 (0.23) | 4,090 | 25,161 ± 258 | 69.4 / 90.8 | 157.9 / 184.9 |
+
+(5 trials, `insert-bench --seed`, which varies the graph build, the
+inserted items and the readers' users; p50 intervals ± 0.3 to ± 1.8 µs,
+p99 ± 1.7 to ± 7 µs;
+[`results/trials/inserts-summary.txt`](results/trials/inserts-summary.txt).
+The earlier single run is in [`results/inserts.txt`](results/inserts.txt);
+every row agrees with it within a few percent.)
 
 An insert call takes about 4 µs (validation, normalisation, a copy of at
 most one 16 KB chunk, a pointer swap). The sustained rate is set by the
@@ -487,20 +561,22 @@ item per thread, plus a fixed cost per merge to copy, freeze and repair the
 graph, so with two merge threads about 9,400 items/s get through and faster
 bursts are refused once 4,096 items wait. Query cost grows with the
 unmerged delta, which every request scans exactly, and with the merge
-threads taking cores: at 1,000 inserts/s the end-to-end p99 grows by 14 µs,
-at saturation by 59 µs.
+threads taking cores: at 1,000 inserts/s the end-to-end p99 grows by 16 µs,
+at saturation by 60 µs.
 
 Recall@200 of 1,000 user queries against exact search over all items,
-after the "as fast as accepted" phase (194,370 items, 94,370 inserted):
+after the "as fast as accepted" phase (about 193,000 items, 93,000
+inserted):
 
 | index | recall@200, ef 200 | recall@200, ef 400 | inserted items in the true top 200 found, ef 200 |
 |---|---:|---:|---:|
-| before any insert (100,000 items) | 0.998 | 0.9999 | |
-| 2,980 still unmerged (exact delta) | 0.950 | 0.987 | 0.911 |
-| everything merged | 0.948 | 0.986 | 0.906 |
-| fresh build of the same 194,370 items | 0.948 | 0.987 | 0.907 |
+| before any insert (100,000 items) | 0.9978 ± 0.0002 | 0.9998 ± 0.0001 | |
+| about 3,000 still unmerged (exact delta) | 0.952 ± 0.001 | 0.988 ± 0.001 | 0.912 ± 0.003 |
+| everything merged | 0.950 ± 0.002 | 0.987 ± 0.001 | 0.909 ± 0.003 |
+| fresh build of the same items | 0.950 ± 0.002 | 0.987 ± 0.001 | 0.909 ± 0.003 |
 
-Merging loses nothing against building from scratch. The drop from 0.998 is
+Merging loses nothing against building from scratch (equal to four
+decimals in the means). The drop from 0.998 is
 the data: every inserted item is a near-copy of an existing one, so the
 true top 200 becomes a dense cluster of near-ties, which a beam of 200
 resolves worse; a fresh build has the same problem.
@@ -543,15 +619,20 @@ Recall and single-thread latency, 100,000 trained items
 The same on 1,000,000 synthetic clustered unit vectors (`--synthetic
 1000000`; 256 MB of f32 vectors, 142 MB of graph, so the walk no longer
 fits in cache; a harder set, where recall@200 at ef=200 is 0.86 even in
-f32) ([`results/quantization-synthetic.txt`](results/quantization-synthetic.txt)):
+f32); 5 trials (the seed varies the graph build and the PQ initialisation;
+the data is the same), means, recall intervals ± 0.0001 to ± 0.006 and
+p50 intervals ± 0.2 to ± 3.3 µs
+([`results/trials/synthetic-summary.txt`](results/trials/synthetic-summary.txt);
+the earlier single run is in
+[`results/quantization-synthetic.txt`](results/quantization-synthetic.txt)):
 
 | ef_search | f32 recall@10 / p50 µs | SQ8 | PQ32 | PQ16 |
 |---:|---:|---:|---:|---:|
-| 32 | 0.991 / 27.8 | 0.992 / 24.3 | 0.983 / 34.7 | 0.844 / 23.0 |
-| 64 | 0.9993 / 45.6 | 0.9993 / 41.6 | 0.9990 / 51.9 | 0.983 / 36.5 |
-| 128 | 1.0000 / 86.2 | 1.0000 / 77.3 | 1.0000 / 94.5 | 1.0000 / 63.6 |
-| k=200, ef=200 | 0.862 / 141.7 | 0.862 / 126.6 | 0.840 / 149.1 | 0.728 / 99.8 |
-| k=200, ef=800 | 0.973 / 601.5 | 0.973 / 521.3 | 0.972 / 636.2 | 0.942 / 400.6 |
+| 32 | 0.989 / 27.8 | 0.989 / 24.1 | 0.985 / 32.9 | 0.845 / 23.9 |
+| 64 | 0.9991 / 43.9 | 0.9991 / 38.0 | 0.9991 / 47.2 | 0.985 / 34.2 |
+| 128 | 1.0000 / 83.1 | 1.0000 / 72.9 | 1.0000 / 85.0 | 0.9999 / 60.7 |
+| k=200, ef=200 | 0.8620 / 138.8 | 0.8619 / 118.2 | 0.8398 / 137.9 | 0.7272 / 96.1 |
+| k=200, ef=800 | 0.9727 / 582.9 | 0.9727 / 489.5 | 0.9719 / 553.0 | 0.9425 / 386.8 |
 
 End to end (`loadgen inproc`, one thread, 200 candidates, ef_search 200;
 [`results/inproc-quantization.txt`](results/inproc-quantization.txt)):
@@ -565,7 +646,8 @@ What this says:
   recall@10, and at k=ef=200, where there is nothing to re-rank, 1 point of
   recall@200). It halves the bytes the walk reads, which is worth 4 to 10%
   of search time for k=10 on 100,000 items and 9 to 14% at every setting
-  on 1,000,000. For k=200 on 100,000 items it is 3 to 6% *slower*: the
+  on 1,000,000 (12 to 16% in the repeated trials, intervals well apart).
+For k=200 on 100,000 items it is 3 to 6% *slower*: the
   vectors fit in cache, and re-scoring a beam of 200 or more in f32 costs
   more than the cheaper walk saves. It changes nothing measurable in the
   full pipeline at 100,000 items, where the ranker dominates.
@@ -578,12 +660,11 @@ What this says:
   one case where codes win on raw latency at a given beam (36.5 µs at
   ef=64 against 45.6), but at equal recall it is still behind f32
   (recall@10 1.0 at 63.6 µs against 0.9993 at 45.6 µs).
-* **None of it saves memory in the serving engine**, because there the
-  f32 vectors stay resident for the re-score, MMR, merges and snapshots:
-  resident bytes per item go up by the code size. The index crate's
-  `CodeIndex` drops them and halves the resident set (209 instead of 400
-  bytes per item with SQ8, same recall, re-scoring from a file); see
-  [Memory without the f32 vectors](#memory-without-the-f32-vectors).
+* **None of it saves memory in the default serving mode**, because there
+  the f32 vectors stay resident for the re-score: resident bytes per item
+  go up by the code size. `--vectors on-disk` moves them to a file (26 MB
+  less than SQ8 in memory, the same lists, a slower re-score); see
+  [Serving with the vectors on disk](#serving-with-the-vectors-on-disk).
 
 The serving default stays f32; `--quantization sq8` is a safe choice with a
 beam of 32 or more.
@@ -631,18 +712,111 @@ What this says:
 * **These are warm-cache numbers.** The 25.6 MB vector file sits in the
   operating system's page cache after the first queries, and that memory
   is not counted in the process's RSS (but is still RAM, given back
-  under pressure). On a real SSD with a cold cache each read would cost
-  tens of microseconds; this machine offers no unprivileged way to drop
-  the cache, so that was not measured.
+  under pressure). Reads that bypass the cache cost about 70 µs each
+  here (next table).
 * **Codes alone are not enough**: SQ8 without a re-score plateaus at
   recall@10 0.974 and recall@200 0.989, and PQ16 codes get *worse* with a
   wider beam (more candidates for the coarse distances to misorder).
   PQ32 saves another 6 MB but needs a wider beam for the same recall, as
   in the section above.
 
-The serving engine does not use this yet: merges, MMR, the drift check
-and snapshots all read f32 vectors from the in-memory index, so the
-server still holds them (see [Known gaps](#known-gaps)).
+**Cold reads.** macOS has no unprivileged way to drop the page cache,
+but a file descriptor with `F_NOCACHE` set reads past it; `index-bench`'s
+`-cold` modes re-score from a copy of the vector file written and read
+that way, so every row comes from the SSD (the internal drive of this
+laptop; probably partly from its controller's cache). 5 seeds, same
+process layout as above
+([`results/trials/cold-summary.txt`](results/trials/cold-summary.txt)):
+
+| SQ8 walk, re-scored from the file | recall@10 ef=64 | warm p50 / p99 µs | cold p50 / p99 µs | recall@200 ef=200 | warm p50 µs | cold p50 / p99 µs |
+|---|---:|---:|---:|---:|---:|---:|
+| best 2k (20 reads at k=10; 200 at k=200) | 0.9973 ± 0.0007 | 19.1 / 25.5 | 1,467 ± 28 / 2,697 | 0.9876 ± 0.0002 | 94.1 | 13,761 ± 979 / 17,358 |
+| whole beam (64 / 200 reads) | 0.9973 ± 0.0007 | 29.5 / 37.1 | 4,398 ± 300 / 5,725 | 0.9876 ± 0.0002 | 88.4 | 13,680 ± 1,089 / 17,106 |
+
+A cold read costs 69 to 73 µs (about 150 times a warm one), and the reads
+are synchronous and sequential, so a k=200 query that re-scores its 200
+candidates takes 14 ms. With the vector file out of the page cache this
+design is unusable for the serving path's k=200; it needs the file's hot
+part to stay cached, or batched asynchronous reads (see
+[Design decisions](#design-decisions)).
+
+### Serving with the vectors on disk
+
+`rankd serve --quantization sq8 --vectors on-disk` (see
+[Design decisions](#design-decisions)) against the same server with f32
+vectors and with SQ8 codes beside the f32 vectors, 5 seeds of the index
+build (`--build-seed`), 8 I/O threads, measured by
+`scripts/bench-trials.sh` (part `serve`; raw output and summary in
+[`results/trials/`](results/trials/), `serve-*`). The vector file was
+warm (in the page cache) throughout.
+
+Memory first. macOS's allocator keeps large freed blocks resident in a
+cache, and start-up frees large blocks in every mode (the embeddings
+read for the build, the build's buffers, and in this mode the vectors
+themselves), so a default start hides what a mode keeps: all three show
+86 to 96 MB of `phys_footprint` (111 to 121 MB RSS) after start-up. The
+table therefore reads memory from a server started with
+`MallocLargeCache=0`, which returns those blocks, after the HTTP load
+below (the numbers right after start-up were within a few MB but varied
+by ± 8 MB between runs; after the load they vary by under 1 MB):
+
+| mode | phys_footprint | RSS | retrieval recall@200 (beam 200) | vector-file reads per request |
+|---|---:|---:|---:|---:|
+| f32 | 75.8 ± 0.6 MB | 110.7 ± 0.5 MB | 0.9978 ± 0.0002 | 0 |
+| SQ8 walk, f32 in memory (`--quantization sq8`) | 82.6 ± 0.7 MB | 117.2 ± 0.6 MB | 0.9877 ± 0.0001 | 0 |
+| SQ8 walk, f32 on disk (`--vectors on-disk`) | 56.6 ± 0.7 MB | 94.9 ± 0.7 MB | 0.9877 ± 0.0001 | 200 |
+
+The on-disk mode holds 26.0 MB less than SQ8 in memory (the vectors are
+25.6 MB) and 19.2 MB less than f32, and returns the same lists as SQ8 in
+memory (the tests check every user's list; recall is identical). The
+rest of the process (models, user features, runtime, buffers) is about
+36 MB; the item index itself goes from 46 MB to 20 MB. SQ8's recall@200
+is a point below f32's because the serving beam equals k (200): nothing
+beyond the 200 candidates is re-scored, as in
+[Compressed embeddings](#compressed-embeddings).
+
+In process, one to eight threads calling the pipeline (`loadgen inproc`,
+200 candidates, diversity 0.2):
+
+| threads | f32: req/s, total p50 / p99 µs | SQ8, f32 in memory | SQ8, f32 on disk | on disk: retrieve p50 µs |
+|---:|---:|---:|---:|---:|
+| 1 | 9,038, 109.6 / 131.5 | 8,922, 111.0 / 132.8 | 5,798, 170.8 / 200.3 | 97.3 (37.2 in memory) |
+| 4 | 33,644, 118.3 / 133.9 | 32,492, 122.5 / 138.7 | 9,614, 435.6 / 480.9 | 360.8 |
+| 8 | 57,377, 136.7 / 176.1 | 56,354, 140.1 / 178.5 | 5,386, 1,497 / 1,778 | 1,417 |
+
+(Intervals: ± 0.2 to ± 1.5 µs at p50, ± 3 to ± 8 µs at p99, under 2% on
+throughput.) On one thread the 200 reads add 60 µs to retrieval (0.3 µs
+each) and MMR costs nothing extra, since it uses the rows the re-score
+read. But **the reads do not scale across threads on macOS**: 4 threads
+get 1.7 times one thread's throughput and 8 threads less than 4. A
+separate test (outside the trials, and on a machine that was not idle, so
+only its shape counts) with plain positioned reads of random 256-byte rows
+of a cached 25 MB file gave about 1.5 million reads/s on one thread and
+0.8 to 1.5 million in total on 4 or 8, whether the threads shared one
+descriptor, opened the file each, or read 8 different files; so the
+limit is in the kernel's read path, not in this code, and the measured
+throughput above (1.9 million reads/s on 4 threads, 1.1 million on 8)
+is that ceiling: at 200 reads per request it caps the on-disk mode at
+about 5,000 to 10,000 requests/s on this machine. Linux was not
+measured.
+
+Over HTTP, open loop (`loadgen http`, 64 connections, 20 s per rate):
+
+| target req/s | f32 e2e p50 / p99 µs | SQ8 in memory | SQ8 on disk |
+|---:|---:|---:|---:|
+| 2,000 | 287 / 342 | 286 / 341 | 304 / 345 |
+| 4,000 | 150 / 185 | 151 / 185 | 256 / 288 |
+| 8,000 | 153 / 186 | 153 / 184 | saturated: 3,005 ok/s, the rest timed out (5 s) |
+| 16,000 | 154 / 198 | 154 / 199 | saturated: 632 ok/s |
+
+(p50 intervals ± 0.3 to ± 3 µs, p99 ± 8 to ± 19 µs.) Below its ceiling
+the on-disk server adds about 100 µs per request at 4,000 req/s and
+almost nothing at 2,000; at 8,000 req/s, eight I/O threads reading at
+once push the server time to 1.8 ms per request (p99), and the queue
+grows without bound. For this catalog (100,000 items, 26 MB of vectors)
+keeping the vectors in memory is the better trade on this machine; the
+on-disk mode is for catalogs whose vectors do not fit, at a request rate
+that the read path can carry.
 
 ### OPQ
 
@@ -747,21 +921,26 @@ run-to-run variation.
 
 ### Snapshots
 
-`scripts/bench-storage.sh` starts the server with `--snapshot` on an empty
-path, inserts 5,000 items, deletes 1,000, saves (`POST /snapshot`), changes
-one more batch, stops it with SIGTERM, and starts it again from the file
-([`results/snapshots.txt`](results/snapshots.txt)):
+`scripts/bench-trials.sh` (part `snapshots`) starts the server with
+`--snapshot` on an empty path, inserts 5,000 items, deletes 1,000, saves
+(`POST /snapshot`), changes one more batch, stops it with SIGTERM, and
+starts it again from the file; 5 trials, means (every interval is under
+± 2 ms; [`results/trials/snapshots-summary.txt`](results/trials/snapshots-summary.txt),
+the earlier single run in [`results/snapshots.txt`](results/snapshots.txt)):
 
-| | f32 walk | SQ8 walk |
-|---|---:|---:|
-| first start: build the index from the artifacts | 0.59 s | 0.60 s |
-| snapshot of the 100,000 trained items | 39.8 MB, 0.08 s | 46.2 MB, 0.09 s |
-| `POST /snapshot`, 104,000 live items, 1,000 unmerged, 1,000 deleted | 41.7 MB, 0.09 s | 48.3 MB, 0.09 s |
-| snapshot on SIGTERM (105,000 items) | 41.9 MB, 0.09 s | 48.6 MB, 0.09 s |
-| restart from the snapshot (`load_s`, including CRC and validation) | 0.053 s | 0.056 s |
+| | f32 walk | SQ8 walk | SQ8, vectors on disk |
+|---|---:|---:|---:|
+| first start: build the index from the artifacts | 0.55 s | 0.56 s | 0.56 s |
+| snapshot of the 100,000 trained items | 39.8 MB, 0.09 s | 46.2 MB, 0.09 s | 46.2 MB, 0.05 s |
+| `POST /snapshot`, 104,000 live items, 1,000 unmerged, 1,000 deleted | 41.7 MB, 0.092 s | 48.3 MB, 0.096 s | 48.3 MB, 0.056 s |
+| snapshot on SIGTERM (105,000 items) | 41.9 MB, 0.092 s | 48.6 MB, 0.096 s | 48.6 MB, 0.057 s |
+| restart from the snapshot (`load_s`, including CRC and validation) | 0.060 s | 0.063 s | 0.070 s |
 
-A restart from a snapshot is 11 times faster than building the index, and
-keeps everything inserted and deleted up to the last snapshot.
+A restart from a snapshot is 9 times faster than building the index, and
+keeps everything inserted and deleted up to the last snapshot. With the
+vectors on disk, a snapshot is 40% faster (the rows are copied from the
+file in 1 MB reads instead of encoded float by float from memory) and the
+same bytes; a restart costs 7 ms more, for writing the vector file.
 
 ### Write-ahead log
 
@@ -772,42 +951,48 @@ policy and without a log. Merges are switched off (threshold and delta limit
 infinite) so that neither merge work nor backpressure is measured; the
 delta therefore grows to a few hundred thousand items during a run, which
 makes the no-log insert itself slower than in the serving configuration
-(its cost grows with the delta's chunk table). In-process, so no HTTP cost
-([`results/wal.txt`](results/wal.txt); load 2.3 before, 4.9 after):
+(its cost grows with the delta's chunk table). In-process, so no HTTP cost.
+5 trials, means
+([`results/trials/wal-summary.txt`](results/trials/wal-summary.txt), with
+every combination of 1, 4 and 16 writers; the earlier single run is in
+[`results/wal.txt`](results/wal.txt)):
 
 | policy | writers | items/call | calls/s | items/s | p50 µs | p99 µs | flushes in 5 s |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| no log | 1 | 1 | 22,075 | 22,075 | 44 | 94 | |
-| no log | 16 | 1 | 20,671 | 20,671 | 50 | 101 | |
-| no log | 1 | 10 | 5,124 | 51,241 | 123 | 558 | |
-| `none` | 1 | 1 | 19,760 | 19,760 | 51 | 99 | 0 |
-| `none` | 1 | 10 | 4,760 | 47,600 | 142 | 629 | 0 |
-| `interval` (10 ms) | 1 | 1 | 16,158 | 16,158 | 56 | 95 | 301 |
-| `interval` (10 ms) | 1 | 10 | 3,853 | 38,529 | 187 | 2,964 | 302 |
-| `always` | 1 | 1 | 325 | 325 | 3,088 | 4,090 | 1,629 |
-| `always` | 4 | 1 | 786 | 786 | 5,960 | 7,528 | 1,617 |
-| `always` | 16 | 1 | 1,143 | 1,143 | 12,050 | 42,140 | 1,584 |
-| `always` | 1 | 10 | 316 | 3,162 | 3,140 | 4,231 | 1,584 |
-| `always` | 16 | 10 | 822 | 8,219 | 23,904 | 40,960 | 1,579 |
+| no log | 1 | 1 | 22,832 ± 223 | 22,832 | 42.9 | 94.5 | |
+| no log | 16 | 1 | 21,653 ± 116 | 21,653 | 47.2 | 96.1 | |
+| no log | 1 | 10 | 5,170 ± 19 | 51,700 | 120.7 | 574 | |
+| `none` | 1 | 1 | 22,374 ± 153 | 22,374 | 43.7 | 95.0 | 0 |
+| `none` | 1 | 10 | 5,128 ± 20 | 51,284 | 123.2 | 569 | 0 |
+| `interval` (10 ms) | 1 | 1 | 20,169 ± 82 | 20,169 | 40.2 | 85.6 | 274 |
+| `interval` (10 ms) | 1 | 10 | 4,786 ± 25 | 47,856 | 110.8 | 3,001 | 274 |
+| `always` | 1 | 1 | 301 ± 8 | 301 | 3,154 | 5,536 | 1,508 |
+| `always` | 4 | 1 | 752 ± 18 | 752 | 5,978 | 9,653 | 1,531 |
+| `always` | 16 | 1 | 1,356 ± 23 | 1,356 | 11,189 | 35,442 | 1,499 |
+| `always` | 1 | 10 | 293 ± 9 | 2,927 | 3,192 | 5,512 | 1,466 |
+| `always` | 16 | 10 | 993 ± 27 | 9,925 | 15,770 | 32,424 | 1,483 |
 
 What this says:
 
-* **A flush costs about 3 ms here, and it is the whole price of `always`.**
-  One writer gets 325 acknowledged calls/s, one per `F_FULLFSYNC`
-  (1,629 flushes in 5 s). Group commit works but only so far: 16 writers
-  share each flush between them (1,143 calls/s from about 320 flushes/s,
-  3.6 calls per flush), so throughput grows 3.5x while each call waits 4x
-  longer. Batching is the real lever: 10 items per call carry 10x the
-  items at the same call rate (3,162 items/s with one writer, 8,219 with
-  16).
-* **Without a flush per write the log costs 10 to 27% of throughput.** Appending (one
+* **A flush costs about 3.3 ms here, and it is the whole price of
+  `always`.** One writer gets 301 acknowledged calls/s, one per
+  `F_FULLFSYNC` (1,508 flushes in 5 s). Group commit works but only so
+  far: 16 writers share each flush between them (1,356 calls/s from about
+  300 flushes/s, 4.5 calls per flush), so throughput grows 4.5x while each
+  call waits 3.5x longer. Batching is the real lever: 10 items per call
+  carry 10x the items at the same call rate (2,927 items/s with one
+  writer, 9,925 with 16).
+* **Without a flush per write the log costs little.** Appending (one
   `write` of about 300 bytes per item, encoded under the writer lock)
-  takes 51 against 44 µs p50 for single inserts under `none`; `interval`
-  adds the background flushes, which stall writes that land during one
-  (p99 of 10-item calls 3.0 ms, about one flush). p99.9 values (in the raw
-  file) reach hundreds of milliseconds with 16 writers under every policy,
-  the no-log case included, so they come from the growing delta and
-  thread scheduling, not the log.
+  costs 2% of single-insert throughput under `none` (22,374 against
+  22,832 calls/s, intervals apart; 44 against 43 µs p50), and 1% for
+  10-item calls. `interval` costs 12% (single inserts) and 7% (10-item
+  calls): its background flushes stall writes that land during one (p99
+  of 10-item calls 3.0 ms, about one flush; p99.9 3.5 to 5 ms). The single
+  run had put `none` at 10 to 27% below no log; the repeated trials do not
+  reproduce that, so it was that run's noise. p99.9 with 16 single-item
+  writers is about 1.1 to 1.3 ms with or without a log, so it comes from
+  the growing delta and thread scheduling, not the log.
 * `always` caps a single writer at about 300 acknowledged inserts per
   second, below the 1,000/s the online-insert section measures; a client
   that needs more has to batch, or choose `interval` and accept losing up
@@ -999,21 +1184,24 @@ a content vector.
 ### Pipeline, in process
 
 `loadgen inproc`: closed loop, random users, 200 candidates, k=10,
-diversity 0.2, 10 s after a 2 s warm-up.
+diversity 0.2, 10 s after a 2 s warm-up. 5 trials (`--build-seed` varies
+the graph build), means and 95% intervals
+([`results/trials/inproc-summary.txt`](results/trials/inproc-summary.txt);
+the earlier single run is in [`results/inproc.txt`](results/inproc.txt)):
 
-| stage (1 thread, 9,243 req/s) | p50 µs | p99 µs | p99.9 µs |
+| stage (1 thread, 9,360 ± 118 req/s) | p50 µs | p99 µs | p99.9 µs |
 |---|---:|---:|---:|
 | user tower | 1.1 | 1.4 | 1.5 |
-| retrieve (HNSW, top-200) | 34.6 | 43.6 | 57.9 |
-| features | 0.7 | 1.1 | 1.3 |
-| rank (200 rows) | 63.0 | 69.6 | 86.1 |
-| re-rank (MMR) | 8.0 | 8.6 | 14.3 |
-| **total** | **107.5** | **125.6** | **135.7** |
+| retrieve (HNSW, top-200) | 34.4 ± 0.4 | 44.5 ± 0.7 | 58.9 ± 0.9 |
+| features | 0.7 | 1.2 | 1.5 |
+| rank (200 rows) | 61.7 ± 1.8 | 69.4 ± 0.7 | 86.0 ± 0.7 |
+| re-rank (MMR) | 8.5 ± 0.2 | 9.5 ± 0.1 | 17.1 ± 3.7 |
+| **total** | **106.4 ± 1.6** | **126.4 ± 1.3** | **137.2 ± 0.8** |
 
-With 4 threads: 33,724 req/s, p99 131 µs. With 8: 58,337 req/s, p99 168 µs.
-Per-request time grows with thread count; likely causes are the threads
-sharing caches and memory bandwidth, and work beyond six threads landing on
-the slower core cluster.
+With 4 threads: 35,353 ± 289 req/s, p99 125.8 ± 2.1 µs. With 8: 59,933
+± 516 req/s, p99 171.7 ± 1.5 µs. Per-request time grows with thread
+count; likely causes are the threads sharing caches and memory bandwidth,
+and work beyond six threads landing on the slower core cluster.
 
 ### HTTP, open loop
 
@@ -1027,26 +1215,32 @@ client run on the same machine over loopback (server: 8 I/O threads; client:
 
 | executor | target req/s | completed in time | e2e p50 µs | e2e p99 µs | e2e p99.9 µs | server p99 µs |
 |---|---:|---:|---:|---:|---:|---:|
-| inline | 2,000 | all | 289 | 327 | 371 | 185 |
-| inline | 8,000 | all | 149 | 171 | 184 | 127 |
-| inline | 16,000 | all | 152 | 184 | 232 | 132 |
-| inline | **32,000** | **all** | **224** | **314** | **352** | 204 |
-| inline | 40,000 * | all | 234 | 328 | 370 | 209 |
-| inline | 44,000 * | all, falling behind | 921 | 16,589 | 28,754 | 207 |
-| inline | 48,000 | all, falling behind | 809,501 | 1,542,455 | 1,634,730 | 204 |
-| inline | 64,000 | 47% (53% timed out) | 3,225,420 | 5,003,805 | 5,003,805 | 205 |
-| pool (8 compute threads, queue 256) | 2,000 | all | 293 | 331 | 1,238 | 170 |
-| pool | 8,000 | all | 161 | 186 | 217 | 132 |
-| pool | 16,000 | all | 164 | 200 | 262 | 139 |
-| pool | 32,000 | all | 243 | 325 | 357 | 215 |
-| pool | 48,000 | all, falling behind | 166,068 | 419,693 | 430,178 | 222 |
-| pool | 64,000 | 58% (42% timed out) | 3,244,294 | 5,003,805 | 5,003,805 | 223 |
+| inline | 2,000 | all | 287.5 ± 0.8 | 326.7 ± 2.7 | 365 ± 6 | 182 ± 7 |
+| inline | 8,000 | all | 153.1 ± 0.1 | 179.6 ± 2.4 | 241 ± 75 | 132 ± 2 |
+| inline | 16,000 | all | 153.2 ± 0.1 | 191.2 ± 14.6 | 260 ± 51 | 134 ± 7 |
+| inline | **32,000** | **all** | **222.1 ± 2.0** | **316.8 ± 2.1** | **361 ± 9** | 206 ± 1 |
+| inline | 40,000 | all | 246.8 ± 8.4 | 373.5 ± 75.8 | 656 ± 483 | 212 ± 3 |
+| inline | 44,000 | all, falling behind | 1,071 to 303,825 | 7,365 to 620,757 | | 208 ± 2 |
+| inline | 48,000 † | all, falling behind | 809,501 | 1,542,455 | 1,634,730 | 204 |
+| inline | 64,000 † | 47% (53% timed out) | 3,225,420 | 5,003,805 | 5,003,805 | 205 |
+| pool (8 compute threads, queue 256) | 8,000 | all | 162.9 ± 0.2 | 190.1 ± 5.5 | 260 ± 84 | 136 ± 4 |
+| pool | 32,000 | all | 243.2 ± 1.6 | 328.0 ± 1.4 | 360 ± 3 | 217 ± 1 |
+| pool | 2,000 † | all | 293 | 331 | 1,238 | 170 |
+| pool | 16,000 † | all | 164 | 200 | 262 | 139 |
+| pool | 48,000 † | all, falling behind | 166,068 | 419,693 | 430,178 | 222 |
+| pool | 64,000 † | 58% (42% timed out) | 3,244,294 | 5,003,805 | 5,003,805 | 223 |
 
-\* From a separate run on the same binary a few minutes earlier
-([`results/http-inline-40000.txt`](results/http-inline-40000.txt)).
+5 trials per rate, means and 95% intervals
+([`results/trials/http-summary.txt`](results/trials/http-summary.txt));
+at 44,000 req/s the trials are not one distribution (four between 1.1 and
+1.5 ms p50, one at 304 ms: the server is at its edge and a run either
+keeps up or does not), so the table gives the range. † Single runs from
+[`results/`](results/) (`http-*.txt`), not repeated: the overload rates
+measure an unbounded queue, and the pool rows add nothing the inline rows
+do not show.
 
-The server sustains about 40,000 req/s with a sub-millisecond p99 and
-saturates between 40,000 and 44,000: server-side time stays near 200 µs at
+The server sustains 32,000 req/s at a p99 of 0.32 ms and 40,000 at 0.34
+to 0.48 ms (the five trials), and saturates between 40,000 and 44,000: server-side time stays near 200 µs at
 p99 at every rate, while the queue in front of it grows without bound above
 that. 2,000 req/s is slower per request than 8,000 because the cores idle
 between requests and caches go cold; a single request sent by hand on an
@@ -1185,22 +1379,50 @@ lookups. The `ef` nodes left in the beam are re-scored with the f32 vectors,
 so every returned distance is exact and the beam width is the re-rank
 depth. Construction, repair and merges use f32, so the graph is identical
 with or without codes and the codec can be switched at load time without a
-rebuild. In the serving engine the f32 copy stays in memory: the
-re-score, MMR, merges and snapshots need it, so there quantisation is a
-bandwidth and cache-footprint optimisation of the walk, not a memory
-saving; the measured effect is in
-[Compressed embeddings](#compressed-embeddings).
+rebuild. By default the serving engine keeps the f32 copy in memory, so
+there quantisation is a bandwidth and cache-footprint optimisation of the
+walk, not a memory saving (measured in
+[Compressed embeddings](#compressed-embeddings)); `--vectors on-disk`
+moves it to a file (next paragraph).
 
-The index crate also has a read-only form that does save memory,
-[`CodeIndex`](crates/hnsw/src/ondisk.rs): the graph, the codes and the
-labels, without the f32 vectors. It is loaded straight from an index file
-(the vectors section is skipped, never allocated), walks on the codes,
-and then either re-scores the best candidates exactly with rows read from
-a vector file by `pread` (one 256-byte read per candidate; `mmap` would
-need `unsafe`), for the whole beam or only the best `r * k`, or returns
-code distances with no f32 at all. It cannot be extended, merged or
-compacted, which is why the server does not use it yet; see
-[Memory without the f32 vectors](#memory-without-the-f32-vectors).
+**Vectors on disk: one file per graph, read for the re-score.**
+`Hnsw::offload_vectors` frees a quantised index's f32 vectors and keeps a
+[`VectorFile`](crates/hnsw/src/ondisk.rs) instead: the walk runs on the
+codes as before and every node left in the beam is re-scored with its row
+read by `pread` (one 256-byte read per candidate; `mmap` would need
+`unsafe`), so the results are exactly those of the resident index. The
+serving engine writes the file into `--vector-dir` and unlinks it as soon
+as it is created, so it lives as long as the graph that reads it (requests
+still holding an older graph keep its file open) and no crash leaves one
+behind; its space shows in `df`, not `ls`. Everything else that needed the
+vectors now has a path without the resident copy:
+
+* MMR uses the rows the re-score just read (kept in the search scratch),
+  and reads only rows the retrieval did not (none, in practice); delta
+  rows are in memory anyway.
+* A merge reads the whole file into memory, compacts, inserts, checks the
+  codebook's drift and retrains it on that resident copy, writes the
+  merged graph's vectors to a new file and frees them again. So the f32
+  vectors are resident *during a merge* (plus the merged copy being
+  built), not between merges: the peak is that of the in-memory mode.
+* Snapshots stream the rows from the file into the snapshot, byte for byte
+  the snapshot the in-memory mode writes; either mode starts from either's
+  snapshot.
+* Start-up builds the index (or decodes the snapshot) in memory and then
+  offloads it, so the start-up peak is also that of the in-memory mode.
+
+What is not available on disk: an index without codes (`--vectors on-disk`
+without `--quantization` is refused at start-up, since a walk on f32 rows
+read one by one would be hopeless), and the index crate's `extend`,
+`compact` and `retrain_quantization` on an offloaded index (they return an
+error or panic with a message telling the caller to load the vectors
+first; `Segments::merge` does that itself). The delta's rows (at most
+`--max-unmerged`, 1 MB at the default) stay in memory.
+
+The index crate also has a read-only form, [`CodeIndex`](crates/hnsw/src/ondisk.rs),
+loaded straight from an index file (the vectors section is skipped, never
+allocated), that can re-score only the best `r * k` candidates, or none;
+see [Memory without the f32 vectors](#memory-without-the-f32-vectors).
 
 **OPQ.** Plain PQ cuts each vector into contiguous slices, whatever the
 directions the data varies in. OPQ (Ge et al., 2013, the non-parametric
@@ -1283,27 +1505,43 @@ writers share one flush (group commit). On macOS a flush is
 further writes until restart: after a failed `fsync` the kernel may have
 dropped the dirty pages, so a retry that succeeds proves nothing.
 
-**Auth: one bearer token, checked in a route layer.** The read and write
-routes are two axum routers, each with a middleware that asks one
-[`Auth`](crates/rankd/src/auth.rs) value whether the request may proceed,
-so a new route cannot be added without picking a side. The comparison
-touches every byte of the configured token whatever the presented one
-holds (its time depends only on the token's length), and every refusal
-has the same body, so neither timing nor responses tell a client how close
-it was. Snapshot failures no longer echo the I/O error to the client.
+**Auth: named credentials with scopes, checked in a route layer.** The
+read, write and admin routes are three axum routers, each with a
+middleware that asks one [`Auth`](crates/rankd/src/auth.rs) value whether
+the request may proceed, so a new route cannot be added without picking a
+class. Each accepted credential is stored as the exact bytes expected after
+`Bearer ` (`name:token` for a named client), so checking a request is a
+constant-time comparison against every accepted credential (all of them
+always run; the time depends only on the configured credentials), and
+every 401 has the same body, so neither timing nor responses tell a client
+how close it was. A match yields the client's name, which the middleware
+passes to the handlers for their logs, and its scopes. Snapshot failures
+do not echo the I/O error to the client.
 
-The accepted tokens live behind an `arc-swap` pointer: the current one,
-and after a rotation the previous one with the instant its grace period
-ends. A request compares against both (both comparisons always run), so a
-rotation never pauses requests and needs no lock. Re-reading happens on a
-tokio task that waits for `SIGHUP` or the poll timer; the signal handler is
-installed before the server listens, so a `SIGHUP` can no longer kill it.
-Failed attempts are counted per peer IP address in a mutex-guarded map
-(at most 10,000 addresses, the quietest dropped first) whose size is
-mirrored in an atomic, so as long as nobody fails a token, requests never
-take the lock. A locked-out address is refused before its token is
-compared, which is what makes the lockout slow down guessing rather than
-only report it.
+The accepted credentials live behind an `arc-swap` pointer: the file's
+current clients, and every credential a reload removed, each with the
+instant its own grace period ends (expired ones are dropped at the next
+reload), so a rotation never pauses requests, needs no lock, and any
+number of rotations keeps every recent credential until its deadline.
+Re-reading happens on a blocking task woken by `SIGHUP` or the poll timer
+(the signal handler is installed before the server listens). It takes a
+file only if it is complete: a JSON object cut short does not parse (and
+is recognised as cut short, not as invalid), a single token is only taken
+with its trailing newline, and the file's modification time, size and
+inode must be the same before and after the read; otherwise it reads again
+every 100 ms, ten times, before giving up on that version.
+
+Failed attempts are counted per key in a mutex-guarded map (at most 10,000
+keys, the quietest dropped first) whose size is mirrored in an atomic, so
+as long as nobody fails, requests never take the lock. The key is the
+configured client that the credential names, otherwise the peer address.
+Keying by name bounds the guesses at one client's token across all
+addresses (10 per lockout cycle in total, not per address), and keeps the
+other clients behind a shared proxy or NAT working when one of them, or an
+attacker there, fails; the price is that anyone who knows a client's name
+can keep that client locked out (see [Known gaps](#known-gaps)). A locked-out
+key is refused before its credential is compared, which is what makes the
+lockout slow down guessing rather than only report it.
 
 **Codebook drift: measured by quantisation error, retrained at merge.**
 The index remembers the label below which nodes were in the data its SQ8
@@ -1370,18 +1608,19 @@ across candidates and do not inherit the logging policy's position effect.
 * Feature store: an online key-value store for user and item features with
   freshness tracking, and point-in-time correct joins for training data, so
   the ranker sees at training time exactly what it will see at serving time.
-* Memory: serve from a `CodeIndex` (codes and graph in RAM, f32 on SSD,
-  read for the re-score) and give merges, MMR and snapshots their own
-  path to the vector file, so the server never holds the f32 copy; at
-  10^8 items also batch the re-score reads (`io_uring` or a thread pool),
-  since one synchronous `pread` per candidate does not hide SSD latency.
+* Memory: merges that never load the whole vector file (insert with code
+  distances and re-score neighbour candidates from the file, or merge
+  segments), and batched re-score reads (`io_uring`, or a thread pool with
+  one file descriptor each), since one synchronous `pread` per candidate
+  neither hides SSD latency nor, on macOS, scales across threads (see
+  [Serving with the vectors on disk](#serving-with-the-vectors-on-disk)).
 * Index updates: merges copy the whole graph, which is fine at 10^5 items
   and too slow at 10^7, where the graph would be split into segments merged
   LSM-style, each with its own snapshot, so the write-ahead log could be
   cut per segment.
-* Auth: TLS in front (the token travels in clear over plain HTTP), tokens
-  from a secret store, per-client tokens with scopes, and failed-attempt
-  limits keyed by client identity rather than by address.
+* Auth: tokens from a secret store instead of a file, mutual TLS or signed
+  short-lived tokens instead of long-lived bearer secrets, certificate
+  reload without a restart, and a general request rate limit per client.
 * Candidate generation from more than one source (ANN, trending, recently
   engaged), merged before ranking.
 * Model rollout: versioned artifacts, parity and shadow traffic before a
@@ -1436,32 +1675,43 @@ across candidates and do not inherit the logging policy's position effect.
   by about 270 bytes per inserted item and 25 per delete; with the default
   60 s snapshot interval and the measured insert rates it stays small, but
   nothing bounds it if snapshots keep failing.
-* Auth is one shared token over plain HTTP: no TLS (the token crosses the
-  network in clear unless something in front terminates TLS), and no
-  per-client identity or scopes. A token file can now be rotated without a
-  restart (on `SIGHUP` or when the file changes, with a grace period for the
-  old token), and wrong tokens lock the sending address out with a
-  doubling backoff. What that does not cover: only one previous token is
-  kept, so two rotations within one grace period cut off the first token
-  early; a file rewritten in place (not renamed) can be read half-written,
-  and a half that is itself a valid token is accepted until the next
-  change; the lockout is per IP address, so clients behind one proxy or NAT
-  share it (an attacker there can lock legitimate clients out, and
-  `--auth-max-failures 0` turns it off), while an attacker with many
-  addresses (an IPv6 /64, a botnet) gets 10 guesses per address per
-  lockout cycle; and nothing limits request rates in general, only failed
-  tokens. A token from `RANKD_AUTH_TOKEN` cannot be rotated and is visible
-  to the same user through the process environment; the file is the better
-  source.
-* The serving engine still keeps the f32 vectors resident when it walks on
-  codes, so there quantisation adds memory rather than saving it. The
-  index crate's `CodeIndex` halves resident memory (SQ8 codes plus graph,
-  f32 re-scored from a file by `pread`, same recall), but it is read-only
-  and not wired into the server, whose merges, MMR, drift check and
-  snapshots read the in-memory f32 copy; and its latency was measured
-  only with the vector file in the page cache (+44% for k=10 with a
-  2k re-score, 2.8x for k=200), not with cold SSD reads, which would cost
-  far more per candidate. Codebooks are retrained only at
+* Auth is bearer tokens from a file, now with named clients and scopes,
+  rotation that keeps every removed credential for its own grace period,
+  and optional TLS. What that does not cover: per-name lockouts mean that
+  anyone who knows a client's name (names are not secret) can keep that
+  client locked out, up to `--auth-lockout-max-s` at a time, by sending
+  wrong tokens under its name; unnamed guesses are still keyed by address,
+  so clients without a name behind one proxy share a lockout, and an
+  attacker with many addresses gets 10 guesses per address per cycle at the
+  single-token form. A credential removed from the file works for the
+  whole grace period (revoking one at once needs `--auth-token-grace-s 0`,
+  which applies to every rotation). A file rewritten in place is taken only
+  once it parses, a single token only with its final newline, and neither
+  while it changes; a writer that stalls mid-file for longer than the
+  retries (about 1 s) gets that version ignored and logged until the file
+  changes again. A file overwritten in place without truncation, if the
+  new text is shorter, keeps the old text's tail and is refused as invalid
+  (trailing data, or a second line) until it is fixed. These rules detect
+  an incomplete write by its shape; they are not a protocol, and renaming
+  a complete file into place remains the reliable way. The
+  TLS certificate is read only at start-up, there is no client-certificate
+  authentication, and nothing limits request rates in general, only failed
+  credentials. A token from `RANKD_AUTH_TOKEN` cannot be rotated and is
+  visible to the same user through the process environment.
+* `--vectors on-disk` keeps the f32 vectors out of memory between merges,
+  but a merge reads the whole file back into memory (and builds the
+  merged copy beside it), and start-up builds or decodes the index in
+  memory before offloading it, so the peak memory is that of the
+  in-memory mode; only the steady state is lower. Its reads are one
+  synchronous `pread` per candidate: from the page cache they cost 0.3 µs
+  on one thread but, on macOS, do not scale past 1 to 2 million per
+  second per process (the on-disk server saturates near 5,000 to 10,000
+  requests/s at 200 candidates, against 32,000 to 40,000 in memory), and
+  past the page cache they cost about 70 µs each (14 ms for a k=200
+  query). Linux, and a vector file larger than RAM, were not measured.
+  macOS's allocator keeps freed start-up buffers resident unless
+  `MallocLargeCache=0` is set, which hides the saving in a default
+  start's RSS. Codebooks are retrained only at
   merges, and only when the quantisation-error ratio crosses a fixed
   threshold, which was chosen from one synthetic drift pattern (items pulled
   toward the least-varying dimensions); other kinds of drift may degrade
@@ -1474,8 +1724,11 @@ across candidates and do not inherit the logging policy's position effect.
   delete numbers now have 5 trials with 95% intervals, but 5 seeds of one
   synthetic dataset on one laptop: the intervals say how much a rerun on
   this setup moves, not how the results transfer. The 1,000,000-vector
-  synthetic quantisation table, the inserts, snapshot, WAL, HTTP and
-  pipeline numbers are still single runs.
+  synthetic, inserts, snapshot, WAL, HTTP and pipeline tables now have 5
+  trials too (the HTTP overload rates and four pool rows excepted); the
+  index table at the top, the M sweep, the connectivity diagnosis, the
+  ablation, the diversity sweep, the geometry comparison and the
+  criterion kernels are still single runs.
 * The ablation scores against the generator's ground truth, which has no
   notion of diversity or novelty, so it can only show what MMR costs, not
   what it buys.
@@ -1534,7 +1787,15 @@ OPQ included; the OPQ rotation is the polar factor of a known matrix and
 lowers PQ's error on correlated data), for the code-only index (re-scoring
 the whole beam from the vector file gives exactly the resident index's
 results, after compaction too; loading skips the vectors; mismatched or
-truncated vector files and unquantised indexes are refused),
+truncated vector files and unquantised indexes are refused; an index with
+its vectors offloaded to a file answers, serialises and merges exactly
+like the resident one, hands its re-scored rows to the caller, and refuses
+extension, compaction and retraining), for serving with the vectors on
+disk (every user's list identical to the in-memory SQ8 engine through
+inserts, deletes, merges and PQ; drift retraining; snapshots byte for
+byte identical to the in-memory mode's and loadable by either mode; no
+vector file left in the directory; `kill -9` with merges running and a
+restart; the flag refused without quantisation),
 for snapshots (every truncation of a sample file and random byte
 corruption are rejected; a write failing half-way and a temp file left by a
 crash leave the previous snapshot loadable), for the write-ahead log
@@ -1557,7 +1818,16 @@ the token is not in `ps` output; on the real binary, a token file rotated
 by `SIGHUP` and by polling, the old token accepted during the grace period
 and refused after it, a broken file ignored; repeated wrong tokens locking
 one address out with 429 while others and open reads are unaffected, the
-backoff doubling to its cap, the window and a correct token resetting it), codebook drift (drifted inserts raise the
+backoff doubling to its cap, the window and a correct token resetting it;
+JSON token files with named clients, each reaching exactly its scopes,
+bad files refused, lockouts keyed by the named client from every address
+and by address otherwise, three rotations within one grace period keeping
+every token until its own deadline, files cut at many offsets or left
+half-written refused while one completed during the retries is taken, and
+on the real binary the client's name in the write log), TLS (a
+self-signed certificate generated by rcgen at test time; trusted,
+untrusted and plain-HTTP clients, a silent client that never shakes hands,
+mismatched keys, and the binary with `--tls-cert`/`--tls-key`), codebook drift (drifted inserts raise the
 error ratio and are retrained at the next merge, in-distribution ones are
 not, the codebook's age survives a snapshot; retraining restores recall
 on a synthetic set where the build-time codes lose it), compaction keeping
