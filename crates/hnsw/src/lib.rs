@@ -49,6 +49,7 @@ mod repair;
 mod rng;
 mod search;
 mod segments;
+mod trace;
 
 use std::cell::RefCell;
 use std::fmt;
@@ -61,6 +62,7 @@ pub use ondisk::{CodeIndex, CodeIndexBytes, CodeSearchScratch, Rerank, VectorFil
 pub use quant::{Quantization, QuantizationDrift};
 pub use search::SearchScratch;
 pub use segments::{Chunked, DeleteError, Merged, Segments};
+pub use trace::TraceStep;
 
 use build::BuildGraph;
 use distance::{Distance, InnerProductDistance, L2Distance};
@@ -823,11 +825,37 @@ impl Hnsw {
         scratch: &mut SearchScratch,
         out: &mut Vec<Neighbor>,
     ) {
+        self.search_nodes_on::<_, D, F>(self, query, k, ef, filter, scratch, out);
+    }
+
+    /// [`search_nodes`](Self::search_nodes) reading adjacency lists through
+    /// `graph`, which is `self` except in a traced search (see the `trace`
+    /// module), where it records each list the walk reads.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn search_nodes_on<G: Layers, D: Distance, F: Fn(u32) -> bool>(
+        &self,
+        graph: &G,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: &F,
+        scratch: &mut SearchScratch,
+        out: &mut Vec<Neighbor>,
+    ) {
         let ef = ef.max(k);
         let vectors = self.view();
         match &self.quant {
             None => {
-                self.walk(&Exact::<D>::new(vectors, query), ef, filter, scratch);
+                walk_graph(
+                    graph,
+                    self.entry_point,
+                    self.max_level,
+                    &Exact::<D>::new(vectors, query),
+                    ef,
+                    filter,
+                    scratch,
+                );
                 out.extend(scratch.results.drain().map(|c| Neighbor {
                     id: c.id,
                     distance: c.dist,
@@ -836,7 +864,7 @@ impl Hnsw {
             Some(q) => {
                 // Walk on the codes, then re-score the whole beam exactly.
                 walk_codes(
-                    self,
+                    graph,
                     self.entry_point,
                     self.max_level,
                     q,
@@ -883,27 +911,6 @@ impl Hnsw {
         // Draining a max-heap yields arbitrary order; sort the (small) result set.
         out.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
         out.truncate(k);
-    }
-
-    /// Greedy descent through the upper layers, then a beam of `ef` on the
-    /// base layer; leaves the beam in `scratch.results`.
-    #[inline(always)]
-    fn walk<Q: QueryDistance, F: Fn(u32) -> bool>(
-        &self,
-        dist: &Q,
-        ef: usize,
-        filter: &F,
-        scratch: &mut SearchScratch,
-    ) {
-        walk_graph(
-            self,
-            self.entry_point,
-            self.max_level,
-            dist,
-            ef,
-            filter,
-            scratch,
-        );
     }
 
     /// Exact top-k by linear scan over the stored vectors (ids are labels).
