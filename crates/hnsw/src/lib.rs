@@ -185,6 +185,16 @@ pub struct GraphStats {
     pub codebook_bytes: usize,
 }
 
+/// Resident bytes of an index (see [`Hnsw::memory`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    /// f32 vectors in memory (0 when offloaded).
+    pub vector_bytes: usize,
+    pub graph_bytes: usize,
+    pub code_bytes: usize,
+    pub codebook_bytes: usize,
+}
+
 /// A frozen HNSW index. Immutable and `Sync`; build a new one to change it.
 #[derive(Clone)]
 pub struct Hnsw {
@@ -942,8 +952,24 @@ impl Hnsw {
         (level <= node_level).then(|| self.links(id, level))
     }
 
+    /// Bytes held by the index, without the graph walk [`stats`](Self::stats)
+    /// does (cheap enough to call on every metrics scrape).
+    #[must_use]
+    pub fn memory(&self) -> MemoryUsage {
+        MemoryUsage {
+            vector_bytes: std::mem::size_of_val(&*self.vectors),
+            graph_bytes: std::mem::size_of_val(&*self.layer0)
+                + std::mem::size_of_val(&*self.upper)
+                + std::mem::size_of_val(&*self.upper_offsets)
+                + std::mem::size_of_val(&*self.levels),
+            code_bytes: self.quant.as_ref().map_or(0, |q| q.codes.len()),
+            codebook_bytes: self.quant.as_ref().map_or(0, |q| q.codebook.bytes()),
+        }
+    }
+
     #[must_use]
     pub fn stats(&self) -> GraphStats {
+        let memory = self.memory();
         let mut nodes_per_level = vec![0usize; self.max_level + 1];
         for &l in &*self.levels {
             for count in &mut nodes_per_level[..=l as usize] {
@@ -967,14 +993,11 @@ impl Hnsw {
                 edges0 as f64 / self.len as f64
             },
             unreachable_layer0,
-            vector_bytes: std::mem::size_of_val(&*self.vectors),
+            vector_bytes: memory.vector_bytes,
             offloaded_vector_bytes: self.offload.as_ref().map_or(0, |f| f.data_bytes() as usize),
-            graph_bytes: std::mem::size_of_val(&*self.layer0)
-                + std::mem::size_of_val(&*self.upper)
-                + std::mem::size_of_val(&*self.upper_offsets)
-                + std::mem::size_of_val(&*self.levels),
-            code_bytes: self.quant.as_ref().map_or(0, |q| q.codes.len()),
-            codebook_bytes: self.quant.as_ref().map_or(0, |q| q.codebook.bytes()),
+            graph_bytes: memory.graph_bytes,
+            code_bytes: memory.code_bytes,
+            codebook_bytes: memory.codebook_bytes,
         }
     }
 

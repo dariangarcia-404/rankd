@@ -764,6 +764,12 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
                 "Current size of the write-ahead log.",
                 load(&w.file_bytes),
             ),
+            (
+                "rankd_wal_unsynced_records",
+                "gauge",
+                "Records acknowledged to readers but not yet flushed to stable storage.",
+                wal.unsynced_records(),
+            ),
         ]);
         let _ = writeln!(
             out,
@@ -779,6 +785,24 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
             "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
         );
     }
+    // Index size: the merged graph (base) and the exactly scanned delta.
+    let memory = items.index().base().memory();
+    let delta_vector_bytes = items.index().delta_len() * items.index().dim() * size_of::<f32>();
+    let _ = writeln!(
+        out,
+        "# HELP rankd_index_bytes Resident bytes of the index by part.\n\
+         # TYPE rankd_index_bytes gauge\n\
+         rankd_index_bytes{{part=\"graph\"}} {}\n\
+         rankd_index_bytes{{part=\"vectors\"}} {}\n\
+         rankd_index_bytes{{part=\"codes\"}} {}\n\
+         rankd_index_bytes{{part=\"codebook\"}} {}\n\
+         rankd_index_bytes{{part=\"delta_vectors\"}} {}",
+        memory.graph_bytes,
+        memory.vector_bytes,
+        memory.code_bytes,
+        memory.codebook_bytes,
+        delta_vector_bytes,
+    );
     let _ = writeln!(
         out,
         "# HELP rankd_codebook_drift_ratio Quantisation error of items added since the codebook \

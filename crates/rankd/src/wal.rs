@@ -647,6 +647,14 @@ impl Wal {
         self.lock().last_seq
     }
 
+    /// Records appended but not yet on stable storage: the write-ahead
+    /// log's lag behind acknowledged changes (0 under `always`, up to one
+    /// interval's worth under `interval`).
+    pub fn unsynced_records(&self) -> u64 {
+        let last = self.last_seq();
+        last.saturating_sub(self.synced_seq.load(Ordering::Acquire))
+    }
+
     /// Sets the sequence number the next record must follow (after replay,
     /// when the log was empty, to the snapshot's).
     pub fn set_last_seq(&self, seq: u64) {
