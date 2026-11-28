@@ -18,8 +18,13 @@ pub struct UserTower {
 
 impl UserTower {
     pub fn load(dir: &Path, manifest: &Manifest) -> Result<Self, ArtifactError> {
+        Self::from_tensors(TensorFile::load(dir, &manifest.user_tower.file)?, manifest)
+    }
+
+    /// Builds the tower from an already parsed tensor file, with the same
+    /// checks as [`load`](Self::load).
+    pub fn from_tensors(mut f: TensorFile, manifest: &Manifest) -> Result<Self, ArtifactError> {
         let s = &manifest.user_tower;
-        let mut f = TensorFile::load(dir, &s.file)?;
         let id_emb = Embedding::new(
             f.take_f32("id_emb.weight", &[manifest.n_users, s.id_dim])?,
             manifest.n_users,
