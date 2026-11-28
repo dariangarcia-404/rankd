@@ -287,3 +287,82 @@ fn recall_on_inserted_items_matches_a_fresh_build() {
     assert!(rg > 0.95, "grown {rg}, fresh {rf}");
     assert!((rg - rf).abs() < 0.02, "grown {rg}, fresh {rf}");
 }
+
+/// 1-D rows for the regression below (shrunk from a CI failure).
+#[rustfmt::skip]
+const DUPLICATE_CLUSTERS_BASE: [f32; 118] = [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.5336144, 2.0, 4.2344594, 4.1514397, -4.43068, -2.159728,
+    -1.1412957, -3.1809459, -6.4699407, -2.0423188, 5.2388134, 2.5060358, -6.056427, -3.6594307,
+    1.0, 0.0, -5.367248, -1.9647702, 9.305687, 2.0, 5.509187, -3.415369, 3.3510385, -5.9310026,
+    -7.548666, -1.0475537, -9.044983, -4.463755, 5.553551, -1.6026566, -6.2027116, 9.192773,
+    2.3307877, 9.928962, -4.4482794, 9.262103, -9.156198, 7.3116555, 0.0, -6.8525095, 5.204711,
+    2.0, -2.8259795, -8.252818, -2.4575198, -6.2803617, -5.9812775, 8.50991, -9.280815,
+    -1.1098576, 4.3505664, -9.800124, -9.227179, -8.135003, 0.07680301, -3.8063135, 2.0,
+    -2.0898447, 0.057224948, 0.0031402647, -7.4494095, -2.1666815, -2.4682624, 2.0, 9.045768,
+    -0.19231038, -5.5316944, 2.0, 7.7470126, -1.9148844, 4.4473853, 9.179311, 1.4660898,
+    4.0681667, -6.0046053, -2.7828777, 2.2876277, 2.0, 0.0, 2.0, 7.865584, 2.0, 2.2724388,
+    -9.771268, 0.89153117, -8.950598, 0.8274375, 0.0, 4.7229166, 6.346013, 4.5842905, 4.7079473,
+    2.0302422, 8.789952, -4.986708, 7.375836, 6.5755525, -1.8058136, -7.3485637, 8.284323,
+    2.6639907, -6.7387137, -3.993743, 9.211, 6.664432, -1.4422542, 3.6907005, 2.4020393, 2.0,
+    0.387661, 1.2664988, -9.672734,
+];
+
+#[rustfmt::skip]
+const DUPLICATE_CLUSTERS_BATCH: [f32; 56] = [
+    0.24254943, -2.6297154, -7.274871, -1.3447872, -8.032166, 3.115061, 1.1998498, 5.411541,
+    2.0, -4.364236, 0.953958, 9.010215, 6.345514, 1.7068701, 0.0, 0.0, -8.741433, -5.6632304,
+    5.5166464, -7.405691, -1.3537772, -3.2038665, -4.6990747, -8.174803, -8.323365, -1.7681711,
+    9.854363, 2.3376927, 6.068408, 1.0, 9.725709, 4.643922, 2.0, -0.14951907, 1.0, -5.01329,
+    1.8455653, -2.0, 3.004445, 2.8937037, 1.0, -2.2598875, -6.1470723, 0.0, 2.6782067, 4.646491,
+    7.4800334, -8.97227, 1.6371751, -9.1679535, -3.2826977, -1.6723902, -1.0, -1.0, -4.688708,
+    -0.9110985,
+];
+
+/// Regression (found by `search_after_inserts_is_correct`): 1-D data where
+/// 0.0 and 2.0 each occur a dozen times. The neighbour heuristic used to
+/// accept every exact copy of the node being linked (a copy is never closer
+/// to a kept neighbour than to the node itself), so each copy's list filled
+/// with copies and the cluster became a clique with no edges out. Inserting
+/// this batch into the frozen graph, the searches for -1.0 and -0.911 ran
+/// from the entry point at 1.0 into those cliques, never reached the
+/// negative values, and linked the new nodes among the positives; a search
+/// for -0.911 then returned a node at distance 0.58. (The fresh build of the
+/// same rows had the same closed cliques and only escaped by its different
+/// level draws.) Once the heuristic was fixed, the connectivity repair still
+/// closed two copies of 0.0: raising the new copies' in-degree, it evicted
+/// the farthest links of a full list, which were its only links to other
+/// values.
+#[test]
+fn extend_through_duplicate_clusters_finds_every_inserted_vector() {
+    let base = DUPLICATE_CLUSTERS_BASE.to_vec();
+    let batch = DUPLICATE_CLUSTERS_BATCH;
+    let p = params(Metric::L2);
+    let seg = Segments::new(Arc::new(Hnsw::build(base.clone(), 1, &p).unwrap()));
+    let seg = seg.appended(&batch).unwrap();
+    let merged = seg.merge(&p).unwrap();
+    let merged = Arc::clone(seg.rebase(merged).base());
+    merged.check_invariants().unwrap();
+    let all: Vec<f32> = base.iter().chain(&batch).copied().collect();
+    let fresh = Hnsw::build(all.clone(), 1, &p).unwrap();
+    for idx in [&*merged, &fresh] {
+        for id in base.len()..all.len() {
+            let v = idx.vector(id as u32).to_vec();
+            let hit = idx.search(&v, 1, 32);
+            assert_eq!(
+                hit[0].distance, 0.0,
+                "inserted {id} ({}) not found: {hit:?}",
+                v[0]
+            );
+        }
+        // No duplicate cluster is closed: every node links to a vector
+        // other than its own value.
+        for id in 0..all.len() as u32 {
+            let links = idx.neighbors(id, 0).unwrap();
+            assert!(
+                links.iter().any(|&n| all[n as usize] != all[id as usize]),
+                "node {id} ({}) links only to copies: {links:?}",
+                all[id as usize]
+            );
+        }
+    }
+}

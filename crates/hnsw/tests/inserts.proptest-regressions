@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e84ebad2851ca48dc452715f9561496945711ab2fb5f5a8525345ebe0e77f58a # shrinks to (dim, mut base, mut batches) = (1, [7.694304, 6.542915, 9.839505, -4.3792744, -4.009543], [[0.06055433, -8.320575, -2.3149357, -3.850429, -7.082025, -1.9983186, -0.30038804, -9.893512, 0.5819644, 8.831615, 4.4628534, -0.33722857, 8.664857, -8.725255, -7.4067755, -8.1944275, -1.0, -5.658127, 0.010170771, 2.6949675, 1.0, 3.3113425, -7.715848, -1.9328811, -2.3359666, 3.5972657, 0.0, 0.0, 6.267014, 9.683391, 9.429048, -6.418935, -4.367029, -4.309092, -1.0, 0.0, -9.168812, 0.0, 0.0, -6.644096, -1.0, 7.250399, 0.0, -6.507196, -1.0, 8.730369, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]), metric = InnerProduct, k = 9, ef = 49, query_seed = 15625350110242103813

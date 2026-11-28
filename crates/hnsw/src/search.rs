@@ -273,11 +273,34 @@ pub(crate) fn search_layer<G: Layers, Q: QueryDistance, F: Fn(u32) -> bool>(
     }
 }
 
+/// The heuristic's test for candidate `c` (at `c.dist` from the base point)
+/// against the neighbours `kept` so far: no kept neighbour is closer to it
+/// than the base point is. A tie passes, except between exact copies.
+///
+/// The exception is what keeps duplicates navigable. A copy of the base
+/// point is exactly as far from every kept neighbour as the base point is,
+/// so it always ties; without the exception every copy passes, the copies
+/// sort first and fill the list, and a vector occurring more than `m` times
+/// becomes a clique with no edges out of it (a search that walks into it
+/// cannot leave). With it, the heuristic links one copy and the others only
+/// fill slots left over (`keep_pruned`), after the links in other
+/// directions. Identical rows give bitwise identical distances under either
+/// metric, so the tie is exact.
+#[inline]
+pub(crate) fn adds_direction<D: Distance>(vectors: Vectors<'_>, c: &Cand, kept: &[u32]) -> bool {
+    let cv = vectors.get(c.id);
+    kept.iter().all(|&s| {
+        let sv = vectors.get(s);
+        let d = D::eval(cv, sv);
+        d > c.dist || (d == c.dist && cv != sv)
+    })
+}
+
 /// Neighbour selection heuristic (Malkov & Yashunin, Algorithm 4). `sorted`
 /// must be in ascending distance to the base point. A candidate is kept only
-/// if it is closer to the base point than to every neighbour already kept;
-/// this favours links in diverse directions and keeps clustered data
-/// navigable.
+/// if it is closer to the base point than to every neighbour already kept
+/// (see [`adds_direction`]); this favours links in diverse directions and
+/// keeps clustered data navigable.
 ///
 /// With `keep_pruned`, slots left over after the heuristic are filled with
 /// the closest rejected candidates (the paper's `keepPrunedConnections`).
@@ -297,8 +320,7 @@ pub(crate) fn select_neighbors<D: Distance>(
         if out.len() >= m {
             break;
         }
-        let cv = vectors.get(c.id);
-        if out.iter().all(|&s| D::eval(cv, vectors.get(s)) >= c.dist) {
+        if adds_direction::<D>(vectors, c, out) {
             out.push(c.id);
         } else {
             pruned += 1;
@@ -314,5 +336,36 @@ pub(crate) fn select_neighbors<D: Distance>(
                 out.push(c.id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::distance::L2Distance;
+
+    /// Twelve copies of 0.0 and one point on each side: the heuristic links
+    /// one copy, then both sides, and fills the rest with copies.
+    #[test]
+    fn copies_of_the_base_point_do_not_crowd_out_other_directions() {
+        let mut data = vec![0.0f32; 13];
+        data.extend([0.5, -0.7]);
+        let vectors = Vectors {
+            data: &data,
+            dim: 1,
+        };
+        let base = vectors.get(0);
+        let mut sorted: Vec<Cand> = (1..data.len() as u32)
+            .map(|id| Cand {
+                dist: L2Distance::eval(base, vectors.get(id)),
+                id,
+            })
+            .collect();
+        sorted.sort_unstable();
+        let mut out = Vec::new();
+        select_neighbors::<L2Distance>(vectors, &sorted, 6, true, &mut out);
+        assert_eq!(out, [1, 13, 14, 2, 3, 4]);
+        select_neighbors::<L2Distance>(vectors, &sorted, 6, false, &mut out);
+        assert_eq!(out, [1, 13, 14]);
     }
 }

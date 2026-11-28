@@ -1378,11 +1378,14 @@ one core, so HNSW at recall 0.999 (13 µs) is about 26x cheaper.
 
 The implementation follows the paper with additions, each driven by a
 measurement: neighbour lists are refilled with heuristic-rejected candidates
-(`keep_pruned`, which keeps near-duplicate data navigable); construction
-runs on all cores with one mutex per adjacency list, after which the graph is
-frozen into flat arrays and queried without locks; inserts link their layers
-bottom-up (see [Index connectivity](#index-connectivity) for the race this
-fixes); and a post-build repair guarantees that every layer is strongly
+(`keep_pruned`, which keeps near-duplicate data navigable); the heuristic
+links only one exact copy of a node before its other directions (with ties
+accepted, as in hnswlib, every copy passed, so a vector stored more than M
+times became a clique with no edges out that a search could not leave);
+construction runs on all cores with one mutex per adjacency list, after
+which the graph is frozen into flat arrays and queried without locks; inserts
+link their layers bottom-up (see [Index connectivity](#index-connectivity)
+for the race this fixes); and a post-build repair guarantees that every layer is strongly
 connected and that every node has at least four incoming edges from its
 neighbourhood where the lists allow it. Strong connectivity is a proved
 property of the repair (local fixes first, then the strongly connected

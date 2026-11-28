@@ -438,6 +438,12 @@ impl Hnsw {
     /// replaced. Failing that, the farthest neighbour is spliced through
     /// `to` (`from -> to -> w`) when `to` has a free slot, so `w` keeps its
     /// incoming edge.
+    ///
+    /// When `to` is an exact copy of `from` and `from` already links to
+    /// copies of itself, only one of those copies makes room. Otherwise the
+    /// farthest neighbours, which are its only links to other vectors, would
+    /// be traded one by one for copies, and a cluster of duplicates would end
+    /// up with no edges out of it.
     fn add_edge<D: Distance>(
         &mut self,
         from: u32,
@@ -457,11 +463,13 @@ impl Hnsw {
             return true;
         }
         let from_vec = self.view().get(from);
+        let is_copy = |w: u32| self.view().get(w) == from_vec;
+        let copies_only = is_copy(to) && links.iter().any(|&w| is_copy(w));
         let farthest = |allowed: &dyn Fn(u32) -> bool| {
             links
                 .iter()
                 .enumerate()
-                .filter(|&(_, &w)| allowed(w))
+                .filter(|&(_, &w)| allowed(w) && (!copies_only || is_copy(w)))
                 .map(|(i, &w)| (i, w, D::eval(from_vec, self.view().get(w))))
                 .max_by(|a, b| a.2.total_cmp(&b.2))
                 .map(|(i, w, _)| (i, w))

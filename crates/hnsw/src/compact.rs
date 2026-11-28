@@ -24,7 +24,7 @@
 
 use crate::distance::{Distance, InnerProductDistance, L2Distance};
 use crate::quant::Quantized;
-use crate::search::{Cand, Layers, Vectors};
+use crate::search::{Cand, Layers, Vectors, adds_direction};
 use crate::{Hnsw, HnswParams, Metric, build_threads};
 
 impl Hnsw {
@@ -225,8 +225,7 @@ impl Hnsw {
             if out.len() >= cap {
                 break;
             }
-            let cv = vectors.get(c.id);
-            if out.iter().all(|&x| D::eval(cv, vectors.get(x)) >= c.dist) {
+            if adds_direction::<D>(vectors, c, &out) {
                 out.push(c.id);
             } else {
                 pruned = true;
