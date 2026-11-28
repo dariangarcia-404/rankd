@@ -44,6 +44,17 @@ enum Cmd {
         #[arg(long, default_value_t = 0.2)]
         diversity: f32,
     },
+    /// Exit 0 if a running server answers `GET /health` with 200, else 1.
+    /// For container health checks (the runtime image has no shell or
+    /// curl). Plain HTTP only. Sends the bearer token from
+    /// `RANKD_AUTH_TOKEN_FILE` or `RANKD_AUTH_TOKEN` if set, for servers
+    /// started with `--auth-reads`.
+    Health {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: SocketAddr,
+        #[arg(long, default_value_t = 2_000)]
+        timeout_ms: u64,
+    },
     /// Measure how the diversity setting trades relevance for dissimilarity.
     Diversity {
         #[command(flatten)]
@@ -302,6 +313,12 @@ struct ServeArgs {
     /// Tokio worker threads (0 = one per core).
     #[arg(long, default_value_t = 0)]
     io_threads: usize,
+    /// After SIGTERM or SIGINT, how long open connections may take to
+    /// finish before they are dropped and the final snapshot is written.
+    /// Keep it below the orchestrator's kill timeout (Docker: 10 s by
+    /// default; the compose file sets 30 s).
+    #[arg(long, default_value_t = 20)]
+    shutdown_timeout_s: u64,
     /// Compute threads for `--executor pool` (0 = one per core).
     #[arg(long, default_value_t = 0)]
     compute_threads: usize,
@@ -573,9 +590,11 @@ fn serve(args: &ServeArgs) -> Result<()> {
             tls = tls.is_some(),
             "listening"
         );
-        // SIGINT or SIGTERM: stop accepting, drain, then (after the
-        // runtime stops) write the final snapshot.
-        let shutdown = async {
+        // SIGINT or SIGTERM: stop accepting, drain (for at most
+        // --shutdown-timeout-s), then (after the runtime stops) write the
+        // final snapshot.
+        let (signalled_tx, mut signalled) = tokio::sync::watch::channel(false);
+        let shutdown = async move {
             #[cfg(unix)]
             {
                 use tokio::signal::unix::{SignalKind, signal};
@@ -593,11 +612,26 @@ fn serve(args: &ServeArgs) -> Result<()> {
             }
             #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutting down");
+            tracing::info!("shutting down: draining connections");
+            let _ = signalled_tx.send(true);
         };
-        match tls {
-            Some(config) => rankd::server::serve_tls(listener, config, state, shutdown).await?,
-            None => rankd::server::serve(listener, state, shutdown).await?,
+        let drain_limit = std::time::Duration::from_secs(args.shutdown_timeout_s);
+        let deadline = async move {
+            let _ = signalled.wait_for(|&s| s).await;
+            tokio::time::sleep(drain_limit).await;
+        };
+        let served = async {
+            match tls {
+                Some(config) => rankd::server::serve_tls(listener, config, state, shutdown).await,
+                None => rankd::server::serve(listener, state, shutdown).await,
+            }
+        };
+        tokio::select! {
+            r = served => r?,
+            () = deadline => tracing::warn!(
+                timeout_s = args.shutdown_timeout_s,
+                "connections still open after the drain timeout; closing them"
+            ),
         }
         Ok::<_, anyhow::Error>(())
     })?;
@@ -718,5 +752,38 @@ fn main() -> Result<()> {
             diversity: d,
         } => recommend(&engine, user, k, d),
         Cmd::Diversity { engine, users, k } => diversity(&engine, users, k),
+        Cmd::Health { addr, timeout_ms } => match health_check(addr, timeout_ms) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("unhealthy: {e:#}");
+                std::process::exit(1);
+            }
+        },
     }
+}
+
+fn health_check(addr: SocketAddr, timeout_ms: u64) -> Result<()> {
+    use std::io::{Read, Write};
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let token = match std::env::var_os("RANKD_AUTH_TOKEN_FILE") {
+        Some(path) => Some(std::fs::read_to_string(path)?.trim().to_owned()),
+        None => std::env::var("RANKD_AUTH_TOKEN").ok(),
+    };
+    let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    write!(
+        stream,
+        "GET /health HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"
+    )?;
+    let mut head = [0u8; 16];
+    let n = stream.read(&mut head)?;
+    let status = std::str::from_utf8(&head[..n]).unwrap_or("");
+    anyhow::ensure!(
+        status.starts_with("HTTP/1.1 200"),
+        "GET /health: {}",
+        status.lines().next().unwrap_or("no response")
+    );
+    Ok(())
 }
