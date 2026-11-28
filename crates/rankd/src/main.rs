@@ -113,6 +113,10 @@ struct EngineArgs {
     /// directory, else the system temporary directory.
     #[arg(long)]
     vector_dir: Option<PathBuf>,
+    /// Varies the index build (level assignment, PQ initialisation), for
+    /// repeated benchmark trials; 0 is the library default.
+    #[arg(long, default_value_t = 0, hide = true)]
+    build_seed: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -215,6 +219,7 @@ impl EngineArgs {
                 ef_construction: self.ef_construction,
                 metric: Metric::InnerProduct,
                 threads: self.build_threads,
+                seed: rankd::build_seed(self.build_seed),
                 quantization: match self.quantization {
                     QuantKind::None => Quantization::None,
                     QuantKind::Sq8 => Quantization::Sq8,

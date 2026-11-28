@@ -27,3 +27,11 @@ pub use pipeline::{
     Engine, EngineConfig, EngineError, Recommendation, ReplayReport, Request, Response, Scratch,
     StageTimings, VectorStorage, WalConfig,
 };
+
+/// The index build seed for trial `seed` of a repeated benchmark (0: the
+/// library default); `rankd serve --build-seed`, `loadgen` and
+/// `index-bench --seed` derive the same graph from the same number.
+#[must_use]
+pub fn build_seed(seed: u64) -> u64 {
+    rankd_hnsw::HnswParams::default().seed ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}

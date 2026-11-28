@@ -1053,6 +1053,7 @@ dependencies = [
  "proptest",
  "rankd-hnsw",
  "rcgen",
+ "rustix",
  "rustls",
  "safetensors",
  "serde",

@@ -53,6 +53,16 @@ struct Cli {
     /// Candidates retrieved per request, and k of the recall check.
     #[arg(long, default_value_t = 200)]
     candidates: usize,
+    /// Trial seed: varies the graph build, the inserted items and the
+    /// readers' users (0: the defaults).
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+}
+
+/// One machine-readable result line for `scripts/trials.py`.
+fn trial(fields: &[(&str, String)]) {
+    let parts: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    println!("TRIAL {}", parts.join(" "));
 }
 
 struct Rng(u64);
@@ -114,7 +124,7 @@ struct Phase {
 }
 
 fn load_engine(cli: &Cli) -> Result<Arc<Engine>> {
-    let config = EngineConfig {
+    let mut config = EngineConfig {
         merge: MergeConfig {
             threshold: cli.merge_threshold,
             max_delta: cli.max_unmerged,
@@ -123,6 +133,7 @@ fn load_engine(cli: &Cli) -> Result<Arc<Engine>> {
         },
         ..EngineConfig::default()
     };
+    config.hnsw.seed = rankd::build_seed(cli.seed);
     Ok(Arc::new(
         Engine::load(&cli.artifacts, config).context("loading engine")?,
     ))
@@ -136,9 +147,10 @@ fn run_phase(cli: &Cli, engine: &Arc<Engine>, rate: Option<f64>) -> Result<Phase
         let handles: Vec<_> = (0..cli.readers)
             .map(|t| {
                 let (engine, stop) = (Arc::clone(engine), Arc::clone(&stop));
-                let candidates = cli.candidates;
+                let (candidates, seed) = (cli.candidates, cli.seed);
                 std::thread::spawn(move || -> Result<(Histogram<u64>, Histogram<u64>, u64)> {
-                    let mut rng = Rng(0x5EED ^ (t as u64 + 1).wrapping_mul(0x9E37_79B9));
+                    let mut rng =
+                        Rng(0x5EED ^ (t as u64 + 1).wrapping_mul(0x9E37_79B9) ^ seed << 32);
                     let mut s = Scratch::default();
                     let (mut retrieve, mut total, mut n) = (hist(), hist(), 0u64);
                     while !stop.load(Ordering::Relaxed) {
@@ -168,7 +180,7 @@ fn run_phase(cli: &Cli, engine: &Arc<Engine>, rate: Option<f64>) -> Result<Phase
 
     let (stop, handles, start, secs) = readers(cli.duration, true);
     let deadline = start + Duration::from_secs_f64(secs);
-    let mut rng = Rng(0xC0FFEE);
+    let mut rng = Rng(0xC0FFEE ^ cli.seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
     let (mut inserted, mut rejected, mut calls, mut max_unmerged) = (0u64, 0u64, hist(), 0usize);
     if let Some(rate) = rate.filter(|&r| r > 0.0) {
         let mut batch = Vec::with_capacity(cli.batch);
@@ -362,6 +374,29 @@ fn main() -> Result<()> {
                 us(p.insert_calls.value_at_quantile(0.99))
             )
         };
+        let q = |h: &Histogram<u64>, p: f64| format!("{:.2}", us(h.value_at_quantile(p)));
+        let mut f = vec![
+            ("section", "inserts".to_owned()),
+            ("rate", p.label.clone()),
+            ("items_s", format!("{:.0}", p.inserted as f64 / secs)),
+            ("rejected", p.rejected.to_string()),
+            ("merges", p.merges.to_string()),
+            ("merge_s", format!("{:.3}", p.merge_s_mean)),
+            (
+                "max_unmerged",
+                p.max_unmerged_seen.max(p.unmerged_end).to_string(),
+            ),
+            ("rps", format!("{:.0}", p.requests as f64 / secs)),
+            ("retrieve_p50_us", q(&p.retrieve, 0.5)),
+            ("retrieve_p99_us", q(&p.retrieve, 0.99)),
+            ("total_p50_us", q(&p.total, 0.5)),
+            ("total_p99_us", q(&p.total, 0.99)),
+        ];
+        if p.inserted > 0 {
+            f.push(("call_p50_us", q(&p.insert_calls, 0.5)));
+            f.push(("call_p99_us", q(&p.insert_calls, 0.99)));
+        }
+        trial(&f);
         println!(
             "| {} | {:.0} | {} | {} | {} ({:.2}) | {} | {:.0} | {:.1} / {:.1} | {:.1} / {:.1} |",
             p.label,
@@ -387,6 +422,12 @@ fn main() -> Result<()> {
         for ef in [cli.candidates, 2 * cli.candidates] {
             let (r, _, _) = recall(&engine, &cli, ef);
             println!("  ef={ef}: recall@{} {r:.4}", cli.candidates);
+            trial(&[
+                ("section", "inserts-recall".into()),
+                ("index", "before".into()),
+                ("ef", ef.to_string()),
+                ("recall", format!("{r:.5}")),
+            ]);
         }
     }
     if let Some(engine) = last_engine {
@@ -404,6 +445,13 @@ fn main() -> Result<()> {
                 "  with unmerged delta, ef={ef}: recall@{} {r:.4}; inserted items in the true top {}: {n}, found {rn:.4}",
                 cli.candidates, cli.candidates
             );
+            trial(&[
+                ("section", "inserts-recall".into()),
+                ("index", "delta".into()),
+                ("ef", ef.to_string()),
+                ("recall", format!("{r:.5}")),
+                ("new_recall", format!("{rn:.5}")),
+            ]);
         }
         while engine.catalog().merging() {
             std::thread::sleep(Duration::from_millis(10));
@@ -415,6 +463,13 @@ fn main() -> Result<()> {
                 "  all merged,          ef={ef}: recall@{} {r:.4}; inserted items in the true top {}: {n}, found {rn:.4}",
                 cli.candidates, cli.candidates
             );
+            trial(&[
+                ("section", "inserts-recall".into()),
+                ("index", "merged".into()),
+                ("ef", ef.to_string()),
+                ("recall", format!("{r:.5}")),
+                ("new_recall", format!("{rn:.5}")),
+            ]);
         }
         // The same items indexed from scratch, for comparison.
         let fresh = {
@@ -431,6 +486,13 @@ fn main() -> Result<()> {
                 "  fresh build,         ef={ef}: recall@{} {r:.4}; inserted items in the true top {}: {n}, found {rn:.4}",
                 cli.candidates, cli.candidates
             );
+            trial(&[
+                ("section", "inserts-recall".into()),
+                ("index", "fresh".into()),
+                ("ef", ef.to_string()),
+                ("recall", format!("{r:.5}")),
+                ("new_recall", format!("{rn:.5}")),
+            ]);
         }
     }
     Ok(())

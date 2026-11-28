@@ -166,6 +166,23 @@ fn main() -> Result<()> {
                     )
                 });
                 let us = |q: f64| hist.value_at_quantile(q) as f64 / 1e3;
+                let fields = [
+                    ("section", "wal".to_owned()),
+                    ("policy", name.clone()),
+                    ("writers", writers.to_string()),
+                    ("batch", batch.to_string()),
+                    ("calls_s", format!("{:.0}", calls as f64 / secs)),
+                    (
+                        "items_s",
+                        format!("{:.0}", (calls as usize * batch) as f64 / secs),
+                    ),
+                    ("p50_us", format!("{:.1}", us(0.5))),
+                    ("p99_us", format!("{:.1}", us(0.99))),
+                    ("p999_us", format!("{:.1}", us(0.999))),
+                    ("fsyncs", fsyncs.to_string()),
+                ];
+                let parts: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                println!("TRIAL {}", parts.join(" "));
                 println!(
                     "{:<9} {:>7} {:>5} {:>10.0} {:>11.0} {:>9.1} {:>9.1} {:>10.1} {:>9} {:>10.1}",
                     name,

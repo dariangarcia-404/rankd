@@ -31,7 +31,7 @@ use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use rankd::{Engine, EngineConfig, Request, Response, Scratch, StageTimings};
+use rankd::{Engine, EngineConfig, Request, Response, Scratch, StageTimings, VectorStorage};
 use rankd_hnsw::{HnswParams, Metric, Quantization};
 use std::sync::Mutex;
 
@@ -63,6 +63,18 @@ struct RequestArgs {
     diversity: f32,
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// `key=value` fields added to every `TRIAL` line (for
+    /// `scripts/trials.py`), e.g. `--tag vectors=on-disk`.
+    #[arg(long)]
+    tag: Vec<String>,
+}
+
+/// One machine-readable result line, `TRIAL key=value ...`, with the
+/// request's tags.
+fn trial(tags: &[String], fields: &[(&str, String)]) {
+    let mut parts: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    parts.extend(tags.iter().cloned());
+    println!("TRIAL {}", parts.join(" "));
 }
 
 #[derive(Args)]
@@ -86,6 +98,18 @@ struct InprocArgs {
     /// opq<bytes>.
     #[arg(long, default_value = "none")]
     quantization: String,
+    /// Keep the graph's f32 vectors in a temporary file in this directory
+    /// (`--vectors on-disk` of `rankd serve`; needs a quantisation).
+    #[arg(long)]
+    vector_dir: Option<PathBuf>,
+    /// Varies the graph build (level assignment, PQ initialisation); 0 is
+    /// the library default, as for `rankd serve --build-seed`.
+    #[arg(long, default_value_t = 0)]
+    build_seed: u64,
+    /// Before the load, measure retrieval recall@candidates (beam as in
+    /// serving) for this many users against exact search.
+    #[arg(long, default_value_t = 0)]
+    recall_users: usize,
     #[command(flatten)]
     req: RequestArgs,
 }
@@ -231,14 +255,52 @@ fn inproc(args: &InprocArgs) -> Result<()> {
             ef_construction: args.ef_construction,
             metric: Metric::InnerProduct,
             quantization: parse_quantization(&args.quantization)?,
+            seed: rankd::build_seed(args.build_seed),
             ..HnswParams::default()
         },
         default_ef_search: args.default_ef_search,
         index_cache: None,
+        vectors: match &args.vector_dir {
+            Some(dir) => VectorStorage::OnDisk { dir: dir.clone() },
+            None => VectorStorage::Memory,
+        },
         ..EngineConfig::default()
     };
     let engine = Arc::new(Engine::load(&args.artifacts, config).context("loading engine")?);
     let n_users = u32::try_from(engine.n_users())?;
+    let vectors = if args.vector_dir.is_some() {
+        "on-disk"
+    } else {
+        "memory"
+    };
+    let tags = &args.req.tag;
+    if args.recall_users > 0 {
+        let r = retrieval_recall(&engine, args)?;
+        println!(
+            "retrieval recall@{} over {} users (ef {}): {r:.4}",
+            args.req.candidates,
+            args.recall_users,
+            args.req.ef_search.unwrap_or(args.default_ef_search)
+        );
+        trial(
+            tags,
+            &[
+                ("section", "inproc-recall".into()),
+                ("quantization", args.quantization.clone()),
+                ("vectors", vectors.into()),
+                ("k", args.req.candidates.to_string()),
+                ("recall", format!("{r:.5}")),
+            ],
+        );
+    }
+    let reads = || {
+        engine
+            .items()
+            .index()
+            .base()
+            .vector_file()
+            .map_or(0, |f| f.reads.load(Ordering::Relaxed))
+    };
     println!(
         "in-process, closed loop: {} users, {} items, quantization={}, candidates={}, k={}, ef_search={}, diversity={}",
         n_users,
@@ -287,19 +349,60 @@ fn inproc(args: &InprocArgs) -> Result<()> {
             Ok((merged, total, start.elapsed()))
         };
         run(args.warmup, false)?;
+        let reads_before = reads();
         let (hists, n, elapsed) = run(args.duration, true)?;
+        let per_request = (reads() - reads_before) as f64 / n.max(1) as f64;
         println!();
         println!(
-            "threads={threads}: {n} requests in {:.1} s = {:.0} req/s",
+            "threads={threads}: {n} requests in {:.1} s = {:.0} req/s; {per_request:.1} vector-file reads per request",
             elapsed.as_secs_f64(),
             n as f64 / elapsed.as_secs_f64()
         );
         print_header();
         for (name, h) in STAGES.iter().zip(&hists.stages) {
             print_row(name, h);
+            trial(
+                tags,
+                &[
+                    ("section", "inproc".into()),
+                    ("quantization", args.quantization.clone()),
+                    ("vectors", vectors.into()),
+                    ("threads", threads.to_string()),
+                    ("stage", (*name).into()),
+                    ("p50_us", format!("{:.2}", us(h.value_at_quantile(0.5)))),
+                    ("p99_us", format!("{:.2}", us(h.value_at_quantile(0.99)))),
+                    ("p999_us", format!("{:.2}", us(h.value_at_quantile(0.999)))),
+                    ("mean_us", format!("{:.2}", h.mean() / 1e3)),
+                    ("rps", format!("{:.0}", n as f64 / elapsed.as_secs_f64())),
+                    ("reads_per_req", format!("{per_request:.1}")),
+                ],
+            );
         }
     }
     Ok(())
+}
+
+/// Recall@candidates of the serving retrieval (the catalog's index, beam
+/// as the pipeline uses it) for evenly spread users, against exact search
+/// over the same vectors (ann-benchmarks definition).
+fn retrieval_recall(engine: &Engine, args: &InprocArgs) -> Result<f64> {
+    let catalog = engine.items();
+    let index = catalog.index();
+    let all = index.base().with_vectors_loaded()?;
+    let k = args.req.candidates;
+    let ef = args.req.ef_search.unwrap_or(args.default_ef_search);
+    let n_users = engine.n_users();
+    let users = args.recall_users.min(n_users).max(1);
+    let mut scratch = rankd_hnsw::SearchScratch::default();
+    let mut hits = Vec::new();
+    let mut total = 0.0;
+    for i in 0..users {
+        let q = engine.user_embedding((i * n_users / users) as u32)?;
+        let exact = all.exact_search(&q, k);
+        index.search_with(&q, k, ef, &|_| true, &mut scratch, &mut hits);
+        total += rankd_hnsw::recall_at_k(&hits, &exact);
+    }
+    Ok(total / users as f64)
 }
 
 struct HttpResults {
@@ -509,6 +612,26 @@ async fn http(args: &HttpArgs) -> Result<()> {
     if r.ok == 0 {
         bail!("no successful requests");
     }
+    let q = |h: &Histogram<u64>, p: f64| format!("{:.1}", us(h.value_at_quantile(p)));
+    let server_total = &r.stages.stages[STAGES.len() - 1];
+    trial(
+        &args.req.tag,
+        &[
+            ("section", "http".into()),
+            ("qps", format!("{}", args.qps)),
+            (
+                "executor",
+                info["executor"].as_str().unwrap_or("?").to_owned(),
+            ),
+            ("p50_us", q(&r.e2e, 0.5)),
+            ("p99_us", q(&r.e2e, 0.99)),
+            ("p999_us", q(&r.e2e, 0.999)),
+            ("server_p99_us", q(server_total, 0.99)),
+            ("ok_s", format!("{:.0}", r.ok as f64 / measured)),
+            ("timeouts", r.timeouts.to_string()),
+            ("late_s", format!("{:.3}", behind.max(0.0))),
+        ],
+    );
     print_header();
     print_row("end-to-end", &r.e2e);
     for (name, h) in STAGES.iter().zip(&r.stages.stages) {

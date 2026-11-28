@@ -98,7 +98,9 @@ struct Cli {
     /// re-score), `<codec>-disk` (codes in memory, the whole beam re-scored
     /// from a vector file), `<codec>-disk<r>` (only the best `r * k` by code
     /// distance re-scored), `<codec>-codes` (code distances, no f32), for
-    /// codec `sq8` or `pq<bytes>`.
+    /// codec `sq8` or `pq<bytes>`. `<codec>-disk-cold` and
+    /// `<codec>-disk<r>-cold` read the vector file past the page cache
+    /// (macOS only: `F_NOCACHE` on a copy written through `F_NOCACHE`).
     #[arg(long, value_delimiter = ',')]
     memory_modes: Vec<String>,
     /// Where `--memory-modes` keeps its files (index, vectors, queries).
@@ -133,7 +135,7 @@ fn row_fields(r: &Row) -> [(&'static str, String); 4] {
 
 /// The build seed for trial `seed` (0: the library default).
 fn build_seed(seed: u64) -> u64 {
-    HnswParams::default().seed ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    rankd::build_seed(seed)
 }
 
 fn parse_quantization(s: &str) -> Result<Quantization> {
@@ -950,6 +952,46 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Reading a vector file past the operating system's page cache, without
+/// root: on macOS, `F_NOCACHE` on the file descriptor (set on the copy's
+/// writer too, so its pages are not left cached by the write). Elsewhere
+/// the cold modes are refused.
+mod uncached {
+    use std::path::Path;
+
+    use anyhow::Result;
+    use rankd_hnsw::VectorFile;
+
+    #[cfg(target_vendor = "apple")]
+    pub fn write_copy(from: &Path, to: &Path) -> Result<()> {
+        use std::io::Write;
+        let bytes = std::fs::read(from)?;
+        let _ = std::fs::remove_file(to);
+        let mut f = std::fs::File::create(to)?;
+        rustix::fs::fcntl_nocache(&f, true)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub fn open(path: &Path) -> Result<VectorFile> {
+        let f = std::fs::File::open(path)?;
+        rustix::fs::fcntl_nocache(&f, true)?;
+        Ok(VectorFile::from_file(f)?)
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    pub fn write_copy(_: &Path, _: &Path) -> Result<()> {
+        anyhow::bail!("the -cold memory modes need macOS (F_NOCACHE); not implemented here")
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    pub fn open(_: &Path) -> Result<VectorFile> {
+        anyhow::bail!("the -cold memory modes need macOS (F_NOCACHE); not implemented here")
+    }
+}
+
 /// `--memory-modes`: each storage mode measured in its own process.
 mod memory {
     use std::io::{BufReader, BufWriter, Read, Write};
@@ -999,6 +1041,9 @@ mod memory {
         }
         let start = Instant::now();
         index.write_vector_file(&dir.join("vectors.bin"))?;
+        if cli.memory_modes.iter().any(|m| m.ends_with("-cold")) {
+            super::uncached::write_copy(&dir.join("vectors.bin"), &dir.join("vectors-cold.bin"))?;
+        }
         let write = |idx: &Hnsw, name: &str| -> Result<()> {
             let mut w = BufWriter::new(std::fs::File::create(dir.join(name))?);
             idx.write_to(&mut w)?;
@@ -1126,8 +1171,16 @@ mod memory {
                 0,
             ),
             s if s.starts_with("disk") => {
+                let (s, cold) = match s.strip_suffix("-cold") {
+                    Some(s) => (s, true),
+                    None => (s, false),
+                };
                 let mult: usize = if s == "disk" { 0 } else { s[4..].parse()? };
-                let vectors = VectorFile::open(&dir.join("vectors.bin"))?;
+                let vectors = if cold {
+                    super::uncached::open(&dir.join("vectors-cold.bin"))?
+                } else {
+                    VectorFile::open(&dir.join("vectors.bin"))?
+                };
                 let rerank = Rerank::File {
                     vectors,
                     depth: usize::MAX,
