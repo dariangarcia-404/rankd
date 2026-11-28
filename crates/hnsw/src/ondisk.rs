@@ -58,6 +58,13 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
         }
         Ok(())
     }
+    // No positional reads elsewhere (wasm32 has no files at all): an
+    // offloaded index cannot be used there, every other feature can.
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Distinguishes temporary vector files within one process.
