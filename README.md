@@ -797,8 +797,14 @@ descriptor, opened the file each, or read 8 different files; so the
 limit is in the kernel's read path, not in this code, and the measured
 throughput above (1.9 million reads/s on 4 threads, 1.1 million on 8)
 is that ceiling: at 200 reads per request it caps the on-disk mode at
-about 5,000 to 10,000 requests/s on this machine. Linux was not
-measured.
+about 5,000 to 10,000 requests/s on this machine. On Linux there is
+only a CI data point (`end-to-end` job: the small CI model on a shared
+GitHub runner, where even in-memory serving stops scaling at 2 threads):
+1 to 2 threads took the on-disk mode from about 1,900 to 2,700 requests/s
+(×1.4) and f32 in memory from 2,600 to 3,600 (×1.4), with 200 file reads
+per request at about 0.75 µs each. That does not show the macOS drop, but
+2 cores cannot show the drop at 8 threads either; a larger Linux machine
+remains unmeasured.
 
 Over HTTP, open loop (`loadgen http`, 64 connections, 20 s per rate):
 
@@ -1708,7 +1714,8 @@ across candidates and do not inherit the logging policy's position effect.
   second per process (the on-disk server saturates near 5,000 to 10,000
   requests/s at 200 candidates, against 32,000 to 40,000 in memory), and
   past the page cache they cost about 70 µs each (14 ms for a k=200
-  query). Linux, and a vector file larger than RAM, were not measured.
+  query). Linux has only a 2-core CI data point (it scales like the
+  in-memory mode there), and a vector file larger than RAM was not measured.
   macOS's allocator keeps freed start-up buffers resident unless
   `MallocLargeCache=0` is set, which hides the saving in a default
   start's RSS. Codebooks are retrained only at
@@ -1752,9 +1759,11 @@ across candidates and do not inherit the logging policy's position effect.
   most drawn to each topic, pulled toward the topic's items), not a
   trained model of a new user. Its 2-D map is a t-SNE projection, so hops
   that are short in 64-d can look long.
-* The Docker image, compose file, Grafana dashboard and release workflow
-  were written without a Docker daemon or a tagged run available, so they
-  are untested beyond YAML/JSON validation; the image's health check
+* The Docker image and compose stack are tested in CI
+  (`scripts/docker-smoke.sh`: non-root user, health check, auth, an insert
+  kept across a SIGTERM restart, Prometheus scraping, the Grafana
+  dashboard loading), but not the dashboard's panel queries one by one, and
+  the release workflow has not had a tagged run. The image's health check
   (`rankd health`) speaks plain HTTP only, so with `--tls-cert` it needs
   replacing.
 * MPS training is not bit-reproducible, so a retrained model will show
@@ -1768,6 +1777,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
 cd train && ruff check . && ruff format --check . && python -m pytest -q
+scripts/docker-smoke.sh   # the image and the compose stack (needs Docker)
 ```
 
 The Rust tests include proptest properties for the index (graph invariants,
