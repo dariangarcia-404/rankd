@@ -1,0 +1,33 @@
+[package]
+name = "rankd-wasm"
+description = "The rankd engine (HNSW retrieval, DLRM ranker, MMR) compiled to WebAssembly for the browser demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rankd = { path = "../rankd", default-features = false }
+rankd-hnsw = { path = "../hnsw" }
+safetensors = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.130"
+
+# The workspace forbids unsafe code. `#[wasm_bindgen]` expands to unsafe
+# FFI glue (raw pointers across the JS boundary) inside this crate, and a
+# `forbid` cannot be relaxed locally, so this crate restates the workspace
+# lints with `unsafe_code = "deny"`: the generated glue carries its own
+# `#[allow(unsafe_code)]`, and any unsafe code written by hand is still an
+# error. Nothing in src/ uses `unsafe`.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
