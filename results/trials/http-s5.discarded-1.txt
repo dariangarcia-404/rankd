@@ -1,0 +1,100 @@
+== http-s5 (try 1)
+before:  3:24  up 3 days,  6:12, 1 user, load averages: 1.99 3.99 4.43
+HTTP open loop: target 2000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 40000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 2000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=2000 executor=inline p50_us=287.5 p99_us=327.4 p999_us=364.8 server_p99_us=180.0 ok_s=2000 timeouts=0 late_s=0.000
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     287.5 |     310.8 |     327.4 |      364.8 |     281.7 |
+| server user_tower |       1.7 |       2.2 |       2.3 |        2.5 |       1.7 |
+| server retrieve |      47.7 |      59.4 |      71.2 |       92.4 |      48.9 |
+| server features |       1.2 |       1.9 |       2.5 |        3.4 |       1.3 |
+| server rank    |      80.8 |      87.3 |      96.1 |      121.1 |      80.4 |
+| server rerank  |      11.2 |      12.0 |      13.3 |       18.8 |      11.1 |
+| server total   |     142.1 |     159.7 |     180.0 |      219.1 |     143.4 |
+HTTP open loop: target 8000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 160000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 8000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=8000 executor=inline p50_us=153.0 p99_us=177.9 p999_us=196.4 server_p99_us=130.2 ok_s=8000 timeouts=0 late_s=0.000
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     153.0 |     169.0 |     177.9 |      196.4 |     154.0 |
+| server user_tower |       1.2 |       1.4 |       1.6 |        2.1 |       1.2 |
+| server retrieve |      38.5 |      45.6 |      49.3 |       55.3 |      39.0 |
+| server features |       0.9 |       1.2 |       1.4 |        1.6 |       1.0 |
+| server rank    |      63.2 |      67.5 |      70.5 |       77.5 |      63.5 |
+| server rerank  |      10.2 |      11.4 |      11.7 |       12.1 |      10.2 |
+| server total   |     114.2 |     124.6 |     130.2 |      139.3 |     114.8 |
+HTTP open loop: target 16000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 320000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 16000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=16000 executor=inline p50_us=153.1 p99_us=184.1 p999_us=232.3 server_p99_us=131.3 ok_s=16000 timeouts=0 late_s=0.000
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     153.1 |     170.5 |     184.1 |      232.3 |     155.1 |
+| server user_tower |       1.2 |       1.3 |       1.4 |        2.8 |       1.2 |
+| server retrieve |      39.0 |      46.1 |      49.8 |       56.8 |      39.5 |
+| server features |       1.0 |       1.2 |       1.4 |        2.4 |       1.0 |
+| server rank    |      66.3 |      68.9 |      73.1 |       88.1 |      66.6 |
+| server rerank  |       9.6 |      10.1 |      11.2 |       17.1 |       9.6 |
+| server total   |     117.2 |     126.1 |     131.3 |      148.6 |     117.8 |
+HTTP open loop: target 32000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 640000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 32000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=32000 executor=inline p50_us=223.4 p99_us=320.5 p999_us=373.5 server_p99_us=209.4 ok_s=32000 timeouts=0 late_s=0.000
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     223.4 |     289.8 |     320.5 |      373.5 |     228.9 |
+| server user_tower |       1.3 |       1.8 |       6.5 |       15.0 |       1.5 |
+| server retrieve |      49.8 |      79.6 |      93.1 |      116.0 |      53.8 |
+| server features |       1.3 |       3.1 |       9.5 |       16.9 |       1.7 |
+| server rank    |      79.6 |     105.1 |     118.5 |      143.5 |      82.8 |
+| server rerank  |      10.5 |      20.8 |      28.3 |       42.1 |      12.3 |
+| server total   |     147.5 |     191.2 |     209.4 |      243.1 |     152.0 |
+HTTP open loop: target 40000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 800000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 40000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=40000 executor=inline p50_us=243.6 p99_us=342.0 p999_us=383.7 server_p99_us=210.6 ok_s=40000 timeouts=0 late_s=0.000
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     243.6 |     310.0 |     342.0 |      383.7 |     247.0 |
+| server user_tower |       1.4 |       1.8 |       4.4 |       15.5 |       1.6 |
+| server retrieve |      55.1 |      79.0 |      92.4 |      115.7 |      57.1 |
+| server features |       1.5 |       3.0 |       9.4 |       17.7 |       1.8 |
+| server rank    |      87.4 |     106.9 |     120.8 |      146.6 |      87.8 |
+| server rerank  |      11.9 |      21.4 |      29.6 |       44.4 |      13.3 |
+| server total   |     160.4 |     193.4 |     210.6 |      241.0 |     161.6 |
+HTTP open loop: target 44000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 880000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 44000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=44000 executor=inline p50_us=15679.5 p99_us=202768.4 p999_us=233963.5 server_p99_us=212.4 ok_s=44000 timeouts=0 late_s=0.000
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |   15679.5 |  159907.8 |  202768.4 |   233963.5 |   37143.1 |
+| server user_tower |       1.4 |       1.8 |       2.4 |       14.9 |       1.5 |
+| server retrieve |      56.1 |      78.0 |      92.8 |      120.0 |      57.8 |
+| server features |       1.6 |       3.0 |       8.7 |       18.0 |       1.9 |
+| server rank    |      88.6 |     106.7 |     122.3 |      154.1 |      89.4 |
+| server rerank  |      12.4 |      21.4 |      29.6 |       47.9 |      13.6 |
+| server total   |     162.6 |     192.5 |     212.4 |      252.2 |     164.1 |
+HTTP open loop: target 8000 req/s for 20 s (after 3 s warmup), 50000 users, executor="pool"
+completed 160000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 8000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=8000 executor=pool p50_us=162.8 p99_us=193.7 p999_us=336.6 server_p99_us=138.0 ok_s=8000 timeouts=0 late_s=0.000
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     162.8 |     179.1 |     193.7 |      336.6 |     164.7 |
+| server user_tower |       1.2 |       2.1 |       3.0 |       11.9 |       1.3 |
+| server retrieve |      40.9 |      49.1 |      54.8 |       86.7 |      41.6 |
+| server features |       1.0 |       1.4 |       1.6 |        3.4 |       1.1 |
+| server rank    |      65.6 |      68.4 |      72.0 |      104.4 |      66.0 |
+| server rerank  |       9.6 |      10.3 |      11.1 |       17.6 |       9.6 |
+| server total   |     118.5 |     129.3 |     138.0 |      208.5 |     119.5 |
+HTTP open loop: target 32000 req/s for 20 s (after 3 s warmup), 50000 users, executor="pool"
+completed 640000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 32000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=32000 executor=pool p50_us=244.2 p99_us=329.5 p999_us=361.0 server_p99_us=219.8 ok_s=32000 timeouts=0 late_s=0.000
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     244.2 |     303.9 |     329.5 |      361.0 |     247.1 |
+| server user_tower |       1.5 |       2.6 |      12.8 |       22.0 |       1.8 |
+| server retrieve |      55.5 |      85.2 |      99.1 |      117.3 |      58.2 |
+| server features |       1.3 |       3.1 |       9.8 |       17.4 |       1.8 |
+| server rank    |      79.7 |     108.2 |     121.9 |      139.0 |      83.5 |
+| server rerank  |      10.9 |      20.8 |      28.2 |       39.5 |      12.5 |
+| server total   |     153.7 |     201.6 |     219.8 |      242.3 |     157.8 |
+after:  3:27  up 3 days,  6:15, 1 user, load averages: 10.22 6.24 5.22
+other cpu max / llm cpu max during the run: 169 0

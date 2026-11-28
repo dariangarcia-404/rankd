@@ -1,0 +1,313 @@
+== serve-s5 (try 2)
+before:  1:56  up 3 days,  4:44, 1 user, load averages: 2.80 3.81 3.83
+TRIAL section=server-memory mode=f32 large_cache=default rss_mb=111.67 footprint_mb=87.0
+TRIAL section=server-memory mode=f32 large_cache=off rss_mb=95.38 footprint_mb=61.0
+HTTP open loop: target 2000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 40000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 2000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=2000 executor=inline p50_us=290.3 p99_us=325.4 p999_us=356.1 server_p99_us=185.0 ok_s=2000 timeouts=0 late_s=0.000 mode=f32
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     290.3 |     311.8 |     325.4 |      356.1 |     285.7 |
+| server user_tower |       1.6 |       2.1 |       2.3 |        2.5 |       1.7 |
+| server retrieve |      50.1 |      63.6 |      73.3 |       92.9 |      51.5 |
+| server features |       1.2 |       2.0 |       2.5 |        3.5 |       1.3 |
+| server rank    |      81.0 |      96.2 |      98.3 |      105.0 |      82.0 |
+| server rerank  |      11.2 |      13.3 |      13.6 |       16.0 |      11.3 |
+| server total   |     144.8 |     173.8 |     185.0 |      210.6 |     147.9 |
+HTTP open loop: target 4000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 80000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 4000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=4000 executor=inline p50_us=149.5 p99_us=178.7 p999_us=296.2 server_p99_us=137.0 ok_s=4000 timeouts=0 late_s=0.000 mode=f32
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     149.5 |     166.4 |     178.7 |      296.2 |     151.5 |
+| server user_tower |       1.4 |       1.5 |       1.6 |        2.0 |       1.4 |
+| server retrieve |      40.2 |      48.5 |      54.3 |       75.6 |      41.0 |
+| server features |       1.0 |       1.4 |       1.7 |        2.5 |       1.0 |
+| server rank    |      63.8 |      68.5 |      73.0 |       89.2 |      64.4 |
+| server rerank  |       8.5 |       9.2 |      11.0 |       14.5 |       8.6 |
+| server total   |     115.2 |     126.9 |     137.0 |      191.9 |     116.5 |
+HTTP open loop: target 8000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 160000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 8000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=8000 executor=inline p50_us=153.2 p99_us=177.2 p999_us=191.6 server_p99_us=130.6 ok_s=8000 timeouts=0 late_s=0.000 mode=f32
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     153.2 |     168.2 |     177.2 |      191.6 |     154.2 |
+| server user_tower |       1.2 |       1.4 |       1.5 |        2.2 |       1.2 |
+| server retrieve |      39.5 |      46.3 |      50.0 |       56.0 |      39.9 |
+| server features |       1.0 |       1.3 |       1.4 |        1.7 |       1.0 |
+| server rank    |      65.0 |      67.6 |      69.4 |       78.0 |      65.2 |
+| server rerank  |       9.8 |      10.5 |      11.3 |       12.1 |       9.8 |
+| server total   |     116.5 |     125.4 |     130.6 |      138.5 |     117.0 |
+HTTP open loop: target 16000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 320000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 16000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=16000 executor=inline p50_us=153.3 p99_us=183.9 p999_us=231.2 server_p99_us=131.3 ok_s=16000 timeouts=0 late_s=0.000 mode=f32
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     153.3 |     170.8 |     183.9 |      231.2 |     155.5 |
+| server user_tower |       1.2 |       1.2 |       1.3 |        2.6 |       1.2 |
+| server retrieve |      39.5 |      46.3 |      50.0 |       56.9 |      39.9 |
+| server features |       1.0 |       1.3 |       1.4 |        3.3 |       1.0 |
+| server rank    |      66.4 |      68.9 |      73.0 |       87.9 |      66.7 |
+| server rerank  |       9.5 |      10.0 |      11.1 |       17.0 |       9.5 |
+| server total   |     117.8 |     126.3 |     131.3 |      148.4 |     118.3 |
+TRIAL section=server-memory-after mode=f32 large_cache=off rss_mb=110.70 footprint_mb=76.0
+{"deleted_items":0,"executor":"inline","index":{"default_ef_search":128,"ef_construction":200,"graph_items":100000,"m":16,"merging":false,"pending_deletes":0,"quantization":"None","unmerged_items":0,"vectors":{"storage":"memory"}},"inserted_items":0,"items":100000,"status":"ok","users":50000,"wal":null}
+retrieval recall@200 over 1000 users (ef 128): 0.9977
+TRIAL section=inproc-recall quantization=none vectors=memory k=200 recall=0.99773 mode=f32
+in-process, closed loop: 50000 users, 100000 items, quantization=none, candidates=200, k=10, ef_search=128, diversity=0.2
+
+threads=1: 90758 requests in 10.0 s = 9073 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.1 |       1.4 |       1.4 |        1.7 |       1.1 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=user_tower p50_us=1.12 p99_us=1.42 p999_us=1.67 mean_us=1.15 rps=9073 reads_per_req=0.0 mode=f32
+| retrieve       |      35.5 |      41.2 |      45.6 |       60.4 |      35.9 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=retrieve p50_us=35.52 p99_us=45.63 p999_us=60.45 mean_us=35.91 rps=9073 reads_per_req=0.0 mode=f32
+| features       |       0.7 |       1.0 |       1.2 |        1.8 |       0.8 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=features p50_us=0.71 p99_us=1.25 p999_us=1.79 mean_us=0.75 rps=9073 reads_per_req=0.0 mode=f32
+| rank           |      63.1 |      65.9 |      70.5 |       86.6 |      63.6 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=rank p50_us=63.10 p99_us=70.46 p999_us=86.59 mean_us=63.57 rps=9073 reads_per_req=0.0 mode=f32
+| rerank         |       8.7 |       9.0 |       9.5 |       16.5 |       8.8 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=rerank p50_us=8.71 p99_us=9.50 p999_us=16.51 mean_us=8.76 rps=9073 reads_per_req=0.0 mode=f32
+| total          |     109.4 |     116.7 |     128.6 |      139.5 |     110.1 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=total p50_us=109.38 p99_us=128.64 p999_us=139.52 mean_us=110.14 rps=9073 reads_per_req=0.0 mode=f32
+
+threads=4: 336986 requests in 10.0 s = 33661 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.2 |       1.4 |       1.5 |        1.9 |       1.2 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=user_tower p50_us=1.21 p99_us=1.50 p999_us=1.88 mean_us=1.24 rps=33661 reads_per_req=0.0 mode=f32
+| retrieve       |      38.5 |      44.2 |      47.3 |       55.7 |      38.8 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=retrieve p50_us=38.53 p99_us=47.26 p999_us=55.71 mean_us=38.78 rps=33661 reads_per_req=0.0 mode=f32
+| features       |       0.8 |       1.0 |       1.1 |        1.3 |       0.8 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=features p50_us=0.75 p99_us=1.08 p999_us=1.29 mean_us=0.77 rps=33661 reads_per_req=0.0 mode=f32
+| rank           |      68.5 |      71.7 |      74.6 |      100.0 |      68.2 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=rank p50_us=68.54 p99_us=74.56 p999_us=99.97 mean_us=68.24 rps=33661 reads_per_req=0.0 mode=f32
+| rerank         |       9.7 |      10.2 |      10.5 |       16.5 |       9.7 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=rerank p50_us=9.67 p99_us=10.54 p999_us=16.54 mean_us=9.69 rps=33661 reads_per_req=0.0 mode=f32
+| total          |     118.4 |     126.5 |     131.5 |      162.3 |     118.7 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=total p50_us=118.40 p99_us=131.46 p999_us=162.30 mean_us=118.71 rps=33661 reads_per_req=0.0 mode=f32
+
+threads=8: 575891 requests in 10.0 s = 57525 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.6 |       2.2 |       2.5 |        4.6 |       1.7 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=user_tower p50_us=1.62 p99_us=2.54 p999_us=4.58 mean_us=1.69 rps=57525 reads_per_req=0.0 mode=f32
+| retrieve       |      44.2 |      55.1 |      63.7 |       74.7 |      45.2 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=retrieve p50_us=44.22 p99_us=63.68 p999_us=74.69 mean_us=45.16 rps=57525 reads_per_req=0.0 mode=f32
+| features       |       1.0 |       2.1 |       2.6 |        4.8 |       1.1 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=features p50_us=0.96 p99_us=2.62 p999_us=4.79 mean_us=1.14 rps=57525 reads_per_req=0.0 mode=f32
+| rank           |      78.1 |      88.1 |      91.7 |       98.5 |      78.9 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=rank p50_us=78.08 p99_us=91.71 p999_us=98.50 mean_us=78.93 rps=57525 reads_per_req=0.0 mode=f32
+| rerank         |      11.7 |      13.9 |      14.8 |       19.8 |      11.9 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=rerank p50_us=11.67 p99_us=14.80 p999_us=19.76 mean_us=11.91 rps=57525 reads_per_req=0.0 mode=f32
+| total          |     136.7 |     159.7 |     172.0 |      187.9 |     138.8 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=total p50_us=136.70 p99_us=172.03 p999_us=187.90 mean_us=138.84 rps=57525 reads_per_req=0.0 mode=f32
+TRIAL section=server-memory mode=sq8 large_cache=default rss_mb=120.92 footprint_mb=96.0
+TRIAL section=server-memory mode=sq8 large_cache=off rss_mb=113.73 footprint_mb=79.0
+HTTP open loop: target 2000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 40000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 2000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=2000 executor=inline p50_us=288.3 p99_us=323.8 p999_us=347.9 server_p99_us=173.3 ok_s=2000 timeouts=0 late_s=0.000 mode=sq8
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     288.3 |     310.8 |     323.8 |      347.9 |     283.8 |
+| server user_tower |       1.7 |       2.2 |       2.3 |        2.7 |       1.7 |
+| server retrieve |      50.1 |      60.9 |      70.3 |       87.4 |      51.1 |
+| server features |       1.1 |       1.8 |       2.3 |        3.0 |       1.2 |
+| server rank    |      80.8 |      87.2 |      90.2 |       99.9 |      80.5 |
+| server rerank  |      11.1 |      12.0 |      12.4 |       16.2 |      11.1 |
+| server total   |     144.4 |     160.9 |     173.3 |      196.7 |     145.6 |
+HTTP open loop: target 4000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 80000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 4000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=4000 executor=inline p50_us=149.6 p99_us=175.7 p999_us=188.4 server_p99_us=132.9 ok_s=4000 timeouts=0 late_s=0.000 mode=sq8
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     149.6 |     165.4 |     175.7 |      188.4 |     151.2 |
+| server user_tower |       1.4 |       1.5 |       1.6 |        1.8 |       1.4 |
+| server retrieve |      40.5 |      47.9 |      52.1 |       58.4 |      41.2 |
+| server features |       0.8 |       1.2 |       1.4 |        1.7 |       0.8 |
+| server rank    |      64.8 |      68.5 |      73.3 |       80.3 |      64.8 |
+| server rerank  |       8.7 |       9.3 |      10.8 |       11.8 |       8.7 |
+| server total   |     116.2 |     126.2 |     132.9 |      142.8 |     116.9 |
+HTTP open loop: target 8000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 160000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 8000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=8000 executor=inline p50_us=153.1 p99_us=176.4 p999_us=192.1 server_p99_us=129.9 ok_s=8000 timeouts=0 late_s=0.000 mode=sq8
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     153.1 |     167.7 |     176.4 |      192.1 |     153.9 |
+| server user_tower |       1.2 |       1.3 |       1.5 |        2.2 |       1.2 |
+| server retrieve |      40.2 |      46.7 |      50.2 |       56.0 |      40.6 |
+| server features |       0.9 |       1.2 |       1.4 |        1.5 |       0.9 |
+| server rank    |      64.6 |      66.9 |      68.5 |       74.0 |      64.8 |
+| server rerank  |       9.7 |      10.2 |      10.5 |       11.2 |       9.7 |
+| server total   |     116.7 |     124.8 |     129.9 |      137.7 |     117.2 |
+HTTP open loop: target 16000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 320000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 16000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=16000 executor=inline p50_us=153.7 p99_us=188.9 p999_us=261.1 server_p99_us=134.7 ok_s=16000 timeouts=0 late_s=0.000 mode=sq8
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     153.7 |     172.9 |     188.9 |      261.1 |     156.3 |
+| server user_tower |       1.1 |       1.2 |       1.3 |        2.7 |       1.1 |
+| server retrieve |      40.6 |      47.4 |      51.8 |       67.5 |      41.1 |
+| server features |       0.9 |       1.2 |       1.4 |        3.0 |       0.9 |
+| server rank    |      66.0 |      68.7 |      74.2 |       96.4 |      66.5 |
+| server rerank  |       9.6 |      10.1 |      11.4 |       19.1 |       9.6 |
+| server total   |     118.5 |     127.3 |     134.7 |      171.1 |     119.3 |
+TRIAL section=server-memory-after mode=sq8 large_cache=off rss_mb=116.66 footprint_mb=82.0
+{"deleted_items":0,"executor":"inline","index":{"default_ef_search":128,"ef_construction":200,"graph_items":100000,"m":16,"merging":false,"pending_deletes":0,"quantization":"Sq8","unmerged_items":0,"vectors":{"storage":"memory"}},"inserted_items":0,"items":100000,"status":"ok","users":50000,"wal":null}
+retrieval recall@200 over 1000 users (ef 128): 0.9877
+TRIAL section=inproc-recall quantization=sq8 vectors=memory k=200 recall=0.98769 mode=sq8
+in-process, closed loop: 50000 users, 100000 items, quantization=sq8, candidates=200, k=10, ef_search=128, diversity=0.2
+
+threads=1: 89614 requests in 10.0 s = 8954 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.1 |       1.4 |       1.4 |        1.5 |       1.1 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=1 stage=user_tower p50_us=1.12 p99_us=1.42 p999_us=1.50 mean_us=1.15 rps=8954 reads_per_req=0.0 mode=sq8
+| retrieve       |      37.2 |      42.5 |      46.8 |       60.7 |      37.5 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=1 stage=retrieve p50_us=37.15 p99_us=46.75 p999_us=60.67 mean_us=37.50 rps=8954 reads_per_req=0.0 mode=sq8
+| features       |       0.7 |       0.9 |       1.1 |        1.5 |       0.7 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=1 stage=features p50_us=0.67 p99_us=1.12 p999_us=1.46 mean_us=0.71 rps=8954 reads_per_req=0.0 mode=sq8
+| rank           |      63.1 |      65.7 |      69.6 |       85.4 |      63.4 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=1 stage=rank p50_us=63.10 p99_us=69.57 p999_us=85.44 mean_us=63.44 rps=8954 reads_per_req=0.0 mode=sq8
+| rerank         |       8.8 |       9.1 |       9.5 |       17.6 |       8.8 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=1 stage=rerank p50_us=8.75 p99_us=9.46 p999_us=17.55 mean_us=8.81 rps=8954 reads_per_req=0.0 mode=sq8
+| total          |     111.0 |     117.6 |     129.3 |      138.2 |     111.6 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=1 stage=total p50_us=110.97 p99_us=129.34 p999_us=138.24 mean_us=111.60 rps=8954 reads_per_req=0.0 mode=sq8
+
+threads=4: 327015 requests in 10.0 s = 32665 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.2 |       1.3 |       1.5 |        1.7 |       1.2 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=4 stage=user_tower p50_us=1.21 p99_us=1.54 p999_us=1.71 mean_us=1.21 rps=32665 reads_per_req=0.0 mode=sq8
+| retrieve       |      40.9 |      46.8 |      49.9 |       58.3 |      41.1 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=4 stage=retrieve p50_us=40.86 p99_us=49.89 p999_us=58.34 mean_us=41.14 rps=32665 reads_per_req=0.0 mode=sq8
+| features       |       0.8 |       0.9 |       1.0 |        1.2 |       0.8 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=4 stage=features p50_us=0.75 p99_us=1.04 p999_us=1.25 mean_us=0.77 rps=32665 reads_per_req=0.0 mode=sq8
+| rank           |      68.8 |      72.1 |      75.5 |       90.8 |      69.3 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=4 stage=rank p50_us=68.80 p99_us=75.45 p999_us=90.75 mean_us=69.27 rps=32665 reads_per_req=0.0 mode=sq8
+| rerank         |       9.9 |      10.5 |      10.8 |       16.8 |       9.9 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=4 stage=rerank p50_us=9.88 p99_us=10.84 p999_us=16.75 mean_us=9.92 rps=32665 reads_per_req=0.0 mode=sq8
+| total          |     122.0 |     130.4 |     135.4 |      152.3 |     122.3 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=4 stage=total p50_us=121.98 p99_us=135.42 p999_us=152.32 mean_us=122.32 rps=32665 reads_per_req=0.0 mode=sq8
+
+threads=8: 566460 requests in 10.0 s = 56586 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.4 |       1.8 |       2.1 |        4.5 |       1.5 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=8 stage=user_tower p50_us=1.38 p99_us=2.12 p999_us=4.46 mean_us=1.48 rps=56586 reads_per_req=0.0 mode=sq8
+| retrieve       |      46.1 |      57.1 |      67.9 |       84.4 |      47.2 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=8 stage=retrieve p50_us=46.14 p99_us=67.90 p999_us=84.35 mean_us=47.15 rps=56586 reads_per_req=0.0 mode=sq8
+| features       |       0.9 |       1.9 |       2.5 |        4.8 |       1.0 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=8 stage=features p50_us=0.88 p99_us=2.50 p999_us=4.75 mean_us=1.04 rps=56586 reads_per_req=0.0 mode=sq8
+| rank           |      79.4 |      86.6 |      91.1 |      107.8 |      79.4 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=8 stage=rank p50_us=79.36 p99_us=91.14 p999_us=107.78 mean_us=79.38 rps=56586 reads_per_req=0.0 mode=sq8
+| rerank         |      11.8 |      13.8 |      14.7 |       23.0 |      12.0 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=8 stage=rerank p50_us=11.75 p99_us=14.71 p999_us=22.96 mean_us=12.04 rps=56586 reads_per_req=0.0 mode=sq8
+| total          |     139.8 |     159.6 |     175.1 |      209.3 |     141.1 |
+TRIAL section=inproc quantization=sq8 vectors=memory threads=8 stage=total p50_us=139.78 p99_us=175.10 p999_us=209.28 mean_us=141.10 rps=56586 reads_per_req=0.0 mode=sq8
+TRIAL section=server-memory mode=sq8-disk large_cache=default rss_mb=120.92 footprint_mb=96.0
+TRIAL section=server-memory mode=sq8-disk large_cache=off rss_mb=89.20 footprint_mb=54.0
+HTTP open loop: target 2000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 40000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 2000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=2000 executor=inline p50_us=304.6 p99_us=333.1 p999_us=359.2 server_p99_us=223.0 ok_s=2000 timeouts=0 late_s=0.000 mode=sq8-disk
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     304.6 |     322.3 |     333.1 |      359.2 |     304.1 |
+| server user_tower |       1.2 |       1.4 |       1.5 |        1.8 |       1.2 |
+| server retrieve |     116.5 |     127.7 |     137.3 |      153.0 |     117.3 |
+| server features |       0.9 |       1.3 |       1.6 |        2.2 |       0.9 |
+| server rank    |      69.2 |      72.6 |      76.4 |       84.0 |      69.7 |
+| server rerank  |       8.9 |       9.5 |       9.8 |       13.0 |       8.9 |
+| server total   |     197.0 |     211.1 |     223.0 |      245.1 |     198.1 |
+HTTP open loop: target 4000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 80000 ok, 0 errors, 0 shed (503), 0 timed out (5 s); achieved 4000 ok/s; generator finished sending 0.000 s late; 64 connections (64 opened)
+TRIAL section=http qps=4000 executor=inline p50_us=254.8 p99_us=280.8 p999_us=291.8 server_p99_us=207.9 ok_s=4000 timeouts=0 late_s=0.000 mode=sq8-disk
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     |     254.8 |     265.7 |     280.8 |      291.8 |     254.4 |
+| server user_tower |       1.2 |       1.5 |       1.6 |        1.8 |       1.2 |
+| server retrieve |     114.0 |     123.8 |     130.4 |      140.5 |     114.4 |
+| server features |       0.9 |       1.3 |       1.5 |        4.0 |       0.9 |
+| server rank    |      64.4 |      68.1 |      71.5 |       73.9 |      64.8 |
+| server rerank  |       8.2 |       8.5 |       8.6 |        9.1 |       8.2 |
+| server total   |     188.9 |     199.9 |     207.9 |      219.0 |     189.5 |
+HTTP open loop: target 8000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 57220 ok, 6022 errors, 0 shed (503), 96758 timed out (5 s); achieved 2861 ok/s; generator finished sending 0.000 s late; 64 connections (44261 opened)
+TRIAL section=http qps=8000 executor=inline p50_us=3447717.9 p99_us=5003804.7 p999_us=5003804.7 server_p99_us=1786.9 ok_s=2861 timeouts=96758 late_s=0.000 mode=sq8-disk
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     | 3447717.9 | 4999610.4 | 5003804.7 |  5003804.7 | 3435141.1 |
+| server user_tower |       1.2 |       1.7 |       2.0 |        5.2 |       1.3 |
+| server retrieve |    1434.6 |    1578.0 |    1682.4 |     1981.4 |    1424.8 |
+| server features |       1.2 |       3.8 |       6.1 |        8.6 |       1.7 |
+| server rank    |      65.7 |      94.3 |      99.1 |      200.8 |      73.5 |
+| server rerank  |       9.5 |      13.2 |      14.7 |       26.3 |      10.1 |
+| server total   |    1520.6 |    1679.4 |    1786.9 |     2086.9 |    1511.4 |
+HTTP open loop: target 16000 req/s for 20 s (after 3 s warmup), 50000 users, executor="inline"
+completed 13 ok, 15492 errors, 0 shed (503), 304495 timed out (5 s); achieved 1 ok/s; generator finished sending 0.000 s late; 64 connections (22642 opened)
+TRIAL section=http qps=16000 executor=inline p50_us=6555697.2 p99_us=6723469.3 p999_us=6723469.3 server_p99_us=1770.5 ok_s=1 timeouts=304495 late_s=0.000 mode=sq8-disk
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| end-to-end     | 6555697.2 | 6723469.3 | 6723469.3 |  6723469.3 | 6019632.8 |
+| server user_tower |       1.4 |       6.4 |       6.4 |        6.4 |       2.0 |
+| server retrieve |    1298.4 |    1683.5 |    1683.5 |     1683.5 |    1104.4 |
+| server features |       2.2 |       3.0 |       3.0 |        3.0 |       2.3 |
+| server rank    |      69.1 |     123.1 |     123.1 |      123.1 |      75.0 |
+| server rerank  |       9.7 |      23.7 |      23.7 |       23.7 |      11.4 |
+| server total   |    1395.7 |    1770.5 |    1770.5 |     1770.5 |    1195.1 |
+TRIAL section=server-memory-after mode=sq8-disk large_cache=off rss_mb=94.83 footprint_mb=56.0
+{"deleted_items":0,"executor":"inline","index":{"default_ef_search":128,"ef_construction":200,"graph_items":100000,"m":16,"merging":false,"pending_deletes":0,"quantization":"Sq8","unmerged_items":0,"vectors":{"file_bytes":25600000,"read_errors":0,"reads":58535000,"storage":"on-disk"}},"inserted_items":0,"items":100000,"status":"ok","users":50000,"wal":null}
+retrieval recall@200 over 1000 users (ef 128): 0.9877
+TRIAL section=inproc-recall quantization=sq8 vectors=on-disk k=200 recall=0.98769 mode=sq8-disk
+in-process, closed loop: 50000 users, 100000 items, quantization=sq8, candidates=200, k=10, ef_search=128, diversity=0.2
+
+threads=1: 58218 requests in 10.0 s = 5816 req/s; 200.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.2 |       1.4 |       1.5 |        1.6 |       1.2 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=1 stage=user_tower p50_us=1.17 p99_us=1.50 p999_us=1.62 mean_us=1.23 rps=5816 reads_per_req=200.0 mode=sq8-disk
+| retrieve       |      97.5 |     106.0 |     117.2 |      127.0 |      98.3 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=1 stage=retrieve p50_us=97.53 p99_us=117.18 p999_us=126.97 mean_us=98.29 rps=5816 reads_per_req=200.0 mode=sq8-disk
+| features       |       0.8 |       1.1 |       1.3 |        1.7 |       0.8 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=1 stage=features p50_us=0.75 p99_us=1.29 p999_us=1.71 mean_us=0.78 rps=5816 reads_per_req=200.0 mode=sq8-disk
+| rank           |      63.2 |      65.9 |      69.8 |       86.6 |      63.6 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=1 stage=rank p50_us=63.17 p99_us=69.76 p999_us=86.59 mean_us=63.59 rps=5816 reads_per_req=200.0 mode=sq8-disk
+| rerank         |       7.9 |       8.2 |       8.5 |       16.0 |       8.0 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=1 stage=rerank p50_us=7.92 p99_us=8.54 p999_us=16.01 mean_us=7.97 rps=5816 reads_per_req=200.0 mode=sq8-disk
+| total          |     170.9 |     181.4 |     194.2 |      204.5 |     171.9 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=1 stage=total p50_us=170.88 p99_us=194.18 p999_us=204.54 mean_us=171.86 rps=5816 reads_per_req=200.0 mode=sq8-disk
+
+threads=4: 96164 requests in 10.0 s = 9615 req/s; 200.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.1 |       1.3 |       1.5 |        1.6 |       1.2 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=4 stage=user_tower p50_us=1.12 p99_us=1.46 p999_us=1.62 mean_us=1.16 rps=9615 reads_per_req=200.0 mode=sq8-disk
+| retrieve       |     362.0 |     389.6 |     400.4 |      414.0 |     341.0 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=4 stage=retrieve p50_us=361.98 p99_us=400.38 p999_us=413.95 mean_us=340.97 rps=9615 reads_per_req=200.0 mode=sq8-disk
+| features       |       0.8 |       1.1 |       1.2 |        1.8 |       0.8 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=4 stage=features p50_us=0.79 p99_us=1.25 p999_us=1.75 mean_us=0.83 rps=9615 reads_per_req=200.0 mode=sq8-disk
+| rank           |      64.4 |      65.9 |      68.1 |       78.3 |      64.6 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=4 stage=rank p50_us=64.38 p99_us=68.09 p999_us=78.27 mean_us=64.60 rps=9615 reads_per_req=200.0 mode=sq8-disk
+| rerank         |       8.3 |       8.5 |       8.8 |       11.8 |       8.3 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=4 stage=rerank p50_us=8.26 p99_us=8.75 p999_us=11.84 mean_us=8.28 rps=9615 reads_per_req=200.0 mode=sq8-disk
+| total          |     436.7 |     464.9 |     475.9 |      490.8 |     415.8 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=4 stage=total p50_us=436.74 p99_us=475.90 p999_us=490.75 mean_us=415.84 rps=9615 reads_per_req=200.0 mode=sq8-disk
+
+threads=8: 54644 requests in 10.0 s = 5458 req/s; 200.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.2 |       1.7 |       2.1 |        4.9 |       1.3 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=8 stage=user_tower p50_us=1.17 p99_us=2.08 p999_us=4.92 mean_us=1.30 rps=5458 reads_per_req=200.0 mode=sq8-disk
+| retrieve       |    1397.8 |    1511.4 |    1621.0 |     2709.5 |    1381.4 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=8 stage=retrieve p50_us=1397.76 p99_us=1620.99 p999_us=2709.50 mean_us=1381.44 rps=5458 reads_per_req=200.0 mode=sq8-disk
+| features       |       1.0 |       3.1 |       5.3 |        8.2 |       1.4 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=8 stage=features p50_us=1.00 p99_us=5.33 p999_us=8.17 mean_us=1.42 rps=5458 reads_per_req=200.0 mode=sq8-disk
+| rank           |      65.2 |      91.5 |      96.6 |      326.4 |      71.7 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=8 stage=rank p50_us=65.22 p99_us=96.64 p999_us=326.40 mean_us=71.67 rps=5458 reads_per_req=200.0 mode=sq8-disk
+| rerank         |       8.8 |      12.3 |      13.7 |       19.6 |       9.5 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=8 stage=rerank p50_us=8.75 p99_us=13.67 p999_us=19.63 mean_us=9.46 rps=5458 reads_per_req=200.0 mode=sq8-disk
+| total          |    1476.6 |    1610.8 |    1756.2 |     2842.6 |    1465.3 |
+TRIAL section=inproc quantization=sq8 vectors=on-disk threads=8 stage=total p50_us=1476.61 p99_us=1756.16 p999_us=2842.62 mean_us=1465.29 rps=5458 reads_per_req=200.0 mode=sq8-disk
+after:  2:03  up 3 days,  4:51, 1 user, load averages: 5.40 4.67 4.22
+other cpu max / llm cpu max during the run: 131 0

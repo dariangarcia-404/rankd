@@ -1,0 +1,53 @@
+== inproc-s2 (try 1)
+before:  2:27  up 3 days,  5:15, 1 user, load averages: 2.59 3.81 4.13
+in-process, closed loop: 50000 users, 100000 items, quantization=none, candidates=200, k=10, ef_search=128, diversity=0.2
+
+threads=1: 94298 requests in 10.0 s = 9420 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.0 |       1.3 |       1.4 |        1.5 |       1.1 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=user_tower p50_us=1.04 p99_us=1.42 p999_us=1.50 mean_us=1.08 rps=9420 reads_per_req=0.0
+| retrieve       |      34.1 |      39.9 |      44.1 |       57.9 |      34.5 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=retrieve p50_us=34.14 p99_us=44.13 p999_us=57.85 mean_us=34.48 rps=9420 reads_per_req=0.0
+| features       |       0.7 |       1.0 |       1.1 |        1.4 |       0.7 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=features p50_us=0.67 p99_us=1.12 p999_us=1.42 mean_us=0.72 rps=9420 reads_per_req=0.0
+| rank           |      60.9 |      64.1 |      68.5 |       85.2 |      61.3 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=rank p50_us=60.93 p99_us=68.48 p999_us=85.25 mean_us=61.34 rps=9420 reads_per_req=0.0
+| rerank         |       8.4 |       8.9 |       9.5 |       14.3 |       8.5 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=rerank p50_us=8.38 p99_us=9.46 p999_us=14.29 mean_us=8.45 rps=9420 reads_per_req=0.0
+| total          |     105.6 |     114.0 |     125.3 |      136.8 |     106.1 |
+TRIAL section=inproc quantization=none vectors=memory threads=1 stage=total p50_us=105.60 p99_us=125.31 p999_us=136.83 mean_us=106.07 rps=9420 reads_per_req=0.0
+
+threads=4: 355738 requests in 10.0 s = 35537 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.1 |       1.2 |       1.4 |        1.7 |       1.1 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=user_tower p50_us=1.12 p99_us=1.38 p999_us=1.67 mean_us=1.13 rps=35537 reads_per_req=0.0
+| retrieve       |      36.4 |      41.9 |      45.8 |       60.0 |      36.6 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=retrieve p50_us=36.35 p99_us=45.76 p999_us=60.03 mean_us=36.65 rps=35537 reads_per_req=0.0
+| features       |       0.7 |       1.0 |       1.1 |        2.0 |       0.8 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=features p50_us=0.71 p99_us=1.12 p999_us=1.96 mean_us=0.76 rps=35537 reads_per_req=0.0
+| rank           |      64.0 |      67.1 |      71.6 |       99.1 |      64.7 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=rank p50_us=64.03 p99_us=71.61 p999_us=99.14 mean_us=64.68 rps=35537 reads_per_req=0.0
+| rerank         |       9.2 |       9.6 |      10.0 |       15.8 |       9.2 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=rerank p50_us=9.17 p99_us=9.96 p999_us=15.80 mean_us=9.22 rps=35537 reads_per_req=0.0
+| total          |     111.8 |     119.4 |     126.1 |      168.6 |     112.4 |
+TRIAL section=inproc quantization=none vectors=memory threads=4 stage=total p50_us=111.81 p99_us=126.14 p999_us=168.57 mean_us=112.44 rps=35537 reads_per_req=0.0
+
+threads=8: 603683 requests in 10.0 s = 60304 req/s; 0.0 vector-file reads per request
+| stage          |  p50 (µs) |  p95 (µs) |  p99 (µs) | p99.9 (µs) | mean (µs) |
+|----------------|----------:|----------:|----------:|-----------:|----------:|
+| user_tower     |       1.3 |       1.7 |       2.0 |        4.1 |       1.4 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=user_tower p50_us=1.29 p99_us=2.04 p999_us=4.13 mean_us=1.38 rps=60304 reads_per_req=0.0
+| retrieve       |      42.0 |      54.5 |      63.6 |       74.6 |      43.1 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=retrieve p50_us=41.98 p99_us=63.58 p999_us=74.56 mean_us=43.13 rps=60304 reads_per_req=0.0
+| features       |       1.0 |       2.1 |       2.6 |        4.8 |       1.1 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=features p50_us=0.96 p99_us=2.62 p999_us=4.75 mean_us=1.12 rps=60304 reads_per_req=0.0
+| rank           |      72.7 |      87.5 |      90.9 |       97.0 |      75.4 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=rank p50_us=72.70 p99_us=90.88 p999_us=96.96 mean_us=75.41 rps=60304 reads_per_req=0.0
+| rerank         |      10.9 |      13.9 |      14.8 |       18.6 |      11.4 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=rerank p50_us=10.92 p99_us=14.75 p999_us=18.59 mean_us=11.36 rps=60304 reads_per_req=0.0
+| total          |     128.4 |     158.5 |     171.1 |      186.8 |     132.4 |
+TRIAL section=inproc quantization=none vectors=memory threads=8 stage=total p50_us=128.45 p99_us=171.13 p999_us=186.75 mean_us=132.40 rps=60304 reads_per_req=0.0
+after:  2:28  up 3 days,  5:15, 1 user, load averages: 4.66 4.12 4.22
+other cpu max / llm cpu max during the run: 113 0

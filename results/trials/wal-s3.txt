@@ -1,0 +1,53 @@
+== wal-s3 (try 2)
+before:  2:54  up 3 days,  5:41, 1 user, load averages: 2.37 3.74 4.18
+policy    writers batch    calls/s     items/s    p50 µs    p99 µs   p99.9 µs    fsyncs     log MB
+TRIAL section=wal policy=off writers=1 batch=1 calls_s=22668 items_s=22668 p50_us=42.9 p99_us=94.8 p999_us=106.8 fsyncs=0
+off             1     1      22668       22668      42.9      94.8      106.8         0        0.0
+TRIAL section=wal policy=off writers=4 batch=1 calls_s=21691 items_s=21691 p50_us=46.8 p99_us=94.6 p999_us=252.0 fsyncs=0
+off             4     1      21691       21691      46.8      94.6      252.0         0        0.0
+TRIAL section=wal policy=off writers=16 batch=1 calls_s=21644 items_s=21644 p50_us=47.2 p99_us=95.1 p999_us=1168.4 fsyncs=0
+off            16     1      21644       21644      47.2      95.1     1168.4         0        0.0
+TRIAL section=wal policy=off writers=1 batch=10 calls_s=5154 items_s=51540 p50_us=122.0 p99_us=592.9 p999_us=618.0 fsyncs=0
+off             1    10       5154       51540     122.0     592.9      618.0         0        0.0
+TRIAL section=wal policy=off writers=4 batch=10 calls_s=5118 items_s=51182 p50_us=126.9 p99_us=563.2 p999_us=583.7 fsyncs=0
+off             4    10       5118       51182     126.9     563.2      583.7         0        0.0
+TRIAL section=wal policy=off writers=16 batch=10 calls_s=5107 items_s=51071 p50_us=125.3 p99_us=615.4 p999_us=683.0 fsyncs=0
+off            16    10       5107       51071     125.3     615.4      683.0         0        0.0
+TRIAL section=wal policy=none writers=1 batch=1 calls_s=22451 items_s=22451 p50_us=43.8 p99_us=95.3 p999_us=104.5 fsyncs=0
+none            1     1      22451       22451      43.8      95.3      104.5         0       33.9
+TRIAL section=wal policy=none writers=4 batch=1 calls_s=21239 items_s=21239 p50_us=48.1 p99_us=91.0 p999_us=271.6 fsyncs=0
+none            4     1      21239       21239      48.1      91.0      271.6         0       32.0
+TRIAL section=wal policy=none writers=16 batch=1 calls_s=21255 items_s=21255 p50_us=48.0 p99_us=91.0 p999_us=1217.5 fsyncs=0
+none           16     1      21255       21255      48.0      91.0     1217.5         0       32.1
+TRIAL section=wal policy=none writers=1 batch=10 calls_s=5127 items_s=51272 p50_us=122.2 p99_us=576.5 p999_us=655.4 fsyncs=0
+none            1    10       5127       51272     122.2     576.5      655.4         0       69.7
+TRIAL section=wal policy=none writers=4 batch=10 calls_s=5082 items_s=50824 p50_us=125.4 p99_us=577.0 p999_us=625.2 fsyncs=0
+none            4    10       5082       50824     125.4     577.0      625.2         0       69.1
+TRIAL section=wal policy=none writers=16 batch=10 calls_s=5082 items_s=50821 p50_us=123.5 p99_us=569.3 p999_us=679.4 fsyncs=0
+none           16    10       5082       50821     123.5     569.3      679.4         0       69.1
+TRIAL section=wal policy=interval writers=1 batch=1 calls_s=20126 items_s=20126 p50_us=40.4 p99_us=86.3 p999_us=3549.2 fsyncs=273
+interval        1     1      20126       20126      40.4      86.3     3549.2       273       30.4
+TRIAL section=wal policy=interval writers=4 batch=1 calls_s=18892 items_s=18892 p50_us=43.6 p99_us=90.6 p999_us=3604.5 fsyncs=274
+interval        4     1      18892       18892      43.6      90.6     3604.5       274       28.5
+TRIAL section=wal policy=interval writers=16 batch=1 calls_s=18972 items_s=18972 p50_us=43.9 p99_us=107.1 p999_us=3668.0 fsyncs=274
+interval       16     1      18972       18972      43.9     107.1     3668.0       274       28.6
+TRIAL section=wal policy=interval writers=1 batch=10 calls_s=4790 items_s=47904 p50_us=113.6 p99_us=2924.5 p999_us=3946.5 fsyncs=273
+interval        1    10       4790       47904     113.6    2924.5     3946.5       273       65.1
+TRIAL section=wal policy=interval writers=4 batch=10 calls_s=4723 items_s=47232 p50_us=114.3 p99_us=3033.1 p999_us=4202.5 fsyncs=274
+interval        4    10       4723       47232     114.3    3033.1     4202.5       274       64.2
+TRIAL section=wal policy=interval writers=16 batch=10 calls_s=4748 items_s=47481 p50_us=114.3 p99_us=2994.2 p999_us=6828.0 fsyncs=276
+interval       16    10       4748       47481     114.3    2994.2     6828.0       276       64.7
+TRIAL section=wal policy=always writers=1 batch=1 calls_s=311 items_s=311 p50_us=3094.5 p99_us=4943.9 p999_us=9863.2 fsyncs=1558
+always          1     1        311         311    3094.5    4943.9     9863.2      1558        0.5
+TRIAL section=wal policy=always writers=4 batch=1 calls_s=750 items_s=750 p50_us=5980.2 p99_us=9977.9 p999_us=13918.2 fsyncs=1527
+always          4     1        750         750    5980.2    9977.9    13918.2      1527        1.1
+TRIAL section=wal policy=always writers=16 batch=1 calls_s=1339 items_s=1339 p50_us=11722.8 p99_us=36044.8 p999_us=57933.8 fsyncs=1483
+always         16     1       1339        1339   11722.8   36044.8    57933.8      1483        2.0
+TRIAL section=wal policy=always writers=1 batch=10 calls_s=285 items_s=2855 p50_us=3233.8 p99_us=5828.6 p999_us=12484.6 fsyncs=1429
+always          1    10        285        2855    3233.8    5828.6    12484.6      1429        3.9
+TRIAL section=wal policy=always writers=4 batch=10 calls_s=575 items_s=5751 p50_us=6971.4 p99_us=11657.2 p999_us=15974.4 fsyncs=1426
+always          4    10        575        5751    6971.4   11657.2    15974.4      1426        7.8
+TRIAL section=wal policy=always writers=16 batch=10 calls_s=982 items_s=9823 p50_us=16031.7 p99_us=32014.3 p999_us=48169.0 fsyncs=1477
+always         16    10        982        9823   16031.7   32014.3    48169.0      1477       13.4
+after:  2:56  up 3 days,  5:44, 1 user, load averages: 2.91 3.60 4.06
+other cpu max / llm cpu max during the run: 129 0
