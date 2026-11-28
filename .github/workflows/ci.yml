@@ -21,6 +21,29 @@ jobs:
       - run: cargo test --workspace --release
       - run: cargo bench --workspace --no-run
 
+  # The model code without the server, compiled to wasm32, and the browser
+  # demo built from scratch (demo/build.sh).
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: demo/package-lock.json
+      - run: cargo check -p rankd --no-default-features --lib
+      - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - run: demo/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo
+          path: demo/dist
+
   python:
     runs-on: ubuntu-latest
     defaults:
