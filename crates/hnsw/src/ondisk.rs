@@ -108,8 +108,9 @@ impl VectorFile {
 
     /// Writes `vectors` to a new file in `dir` and opens it; on Unix the
     /// file is unlinked as soon as it is created, so it lives exactly as
-    /// long as the returned value keeps it open, and a crash never leaves
-    /// it behind. Not flushed to stable storage: it is a
+    /// long as the returned value keeps it open; only a crash between the
+    /// `open` and the unlink leaves it behind (`rankd serve` removes such
+    /// files at start-up; the name carries the process id). Not flushed to stable storage: it is a
     /// cache of data held elsewhere (a snapshot or the artifacts).
     pub fn create_temporary(dir: &Path, vectors: &[f32], dim: usize) -> io::Result<Self> {
         assert!(dim > 0 && vectors.len().is_multiple_of(dim));
@@ -123,8 +124,8 @@ impl VectorFile {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        // Unlinked before anything is written, so that even a crash in the
-        // middle of the write leaves nothing behind.
+        // Unlinked before anything is written, so that a crash in the middle
+        // of the write leaves nothing behind.
         #[cfg(unix)]
         std::fs::remove_file(&path)?;
         let mut w = BufWriter::with_capacity(1 << 20, &file);

@@ -559,7 +559,13 @@ fn kill9_with_vectors_on_disk() {
     let (status, body) = http(server.addr, "GET", "/recommend?user_id=3&k=5", "").unwrap();
     assert_eq!(status, 200, "{body}");
     server.kill9();
+    // A kill -9 between a vector file's creation and its unlinking leaves
+    // it behind; start-up removes such files (here, one planted for a
+    // process id that cannot be running).
+    let stale = vdir.join(format!(".rankd-vectors-{}-0", i32::MAX));
+    std::fs::write(&stale, b"left by a killed process").unwrap();
     let server = Server::start(&dir, &args);
+    assert!(!stale.exists(), "start-up kept a stale vector file");
     let h = health(server.addr);
     assert_eq!(h["inserted_items"], 60);
     assert_eq!(h["index"]["vectors"]["storage"], "on-disk");
@@ -567,8 +573,12 @@ fn kill9_with_vectors_on_disk() {
     let (status, _) = http(server.addr, "POST", "/snapshot", "").unwrap();
     assert_eq!(status, 200);
     server.kill9();
-    // Only the snapshot and the log remain; vector files are unlinked.
+    // Vector files are unlinked once open, and a start-up removes any that
+    // a kill landing in between left behind: once the next server is up,
+    // the directory is empty.
+    let server = Server::start(&dir, &args);
     assert_eq!(std::fs::read_dir(&vdir).unwrap().count(), 0);
+    server.kill9();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -240,6 +240,8 @@ impl EngineArgs {
                     },
                     (None, None) => std::env::temp_dir(),
                 };
+                #[cfg(unix)]
+                remove_stale_vector_files(&dir);
                 Ok(VectorStorage::OnDisk { dir })
             }
         }
@@ -913,3 +915,32 @@ fn health_check(args: &HealthArgs) -> Result<()> {
 
 trait ReadWrite: std::io::Read + std::io::Write {}
 impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+/// Removes vector files a killed rankd left in `dir`. Each file is unlinked
+/// right after it is created, so only a kill -9 between those two calls
+/// leaves one behind; its name carries the creating process id, and files
+/// of processes that are still running are kept.
+#[cfg(unix)]
+fn remove_stale_vector_files(dir: &Path) {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(".rankd-vectors-"))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|p| p.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        // ESRCH: no such process. EPERM means it exists (another user's).
+        let gone = Pid::from_raw(pid).is_some_and(|p| test_kill_process(p) == Err(Errno::SRCH));
+        if gone && std::fs::remove_file(entry.path()).is_ok() {
+            tracing::warn!(file = %entry.path().display(), "removed a vector file left by a killed process");
+        }
+    }
+}

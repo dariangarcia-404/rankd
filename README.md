@@ -1432,8 +1432,10 @@ read by `pread` (one 256-byte read per candidate; `mmap` would need
 `unsafe`), so the results are exactly those of the resident index. The
 serving engine writes the file into `--vector-dir` and unlinks it as soon
 as it is created, so it lives as long as the graph that reads it (requests
-still holding an older graph keep its file open) and no crash leaves one
-behind; its space shows in `df`, not `ls`. Everything else that needed the
+still holding an older graph keep its file open); its space shows in
+`df`, not `ls`. Only a kill landing between the file's creation and its
+unlinking leaves one behind, and start-up removes those (the name carries
+the creating process id; files of running processes are kept). Everything else that needed the
 vectors now has a path without the resident copy:
 
 * MMR uses the rows the re-score just read (kept in the search scratch),
