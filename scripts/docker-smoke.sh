@@ -75,6 +75,8 @@ wait_for 90 "rankd healthy after restart" healthy
 restored=$(curl -sf "$api/health" | json 'd["items"]')
 [ "$restored" = "$after" ] || fail "catalog has $restored items after restart, expected $after"
 echo "ok   SIGTERM restart kept the inserted item ($restored items)"
+# Counters start at zero after the restart: serve one request to scrape.
+curl -sf "$api/recommend" -H "$ct" -d '{"user_id": 2, "k": 5}' >/dev/null
 
 up() {
   curl -sf 'http://127.0.0.1:9090/api/v1/query' --data-urlencode 'query=up{job="rankd"}' \
