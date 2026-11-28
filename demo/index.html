@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>rankd: live demo</title>
+    <meta
+      name="description"
+      content="A Rust recommender engine (HNSW retrieval, DLRM ranker, MMR) compiled to WebAssembly and running in your browser."
+    />
+    <meta name="color-scheme" content="dark light" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f17'/%3E%3Ccircle cx='9' cy='22' r='3' fill='%235eead4'/%3E%3Ccircle cx='16' cy='12' r='3' fill='%23fbbf24'/%3E%3Ccircle cx='23' cy='19' r='3' fill='%235eead4'/%3E%3Cpath d='M9 22 16 12 23 19' stroke='%23e6edf7' stroke-width='1.6' fill='none'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <span class="logo" aria-hidden="true"></span>
+        <span class="name">rankd</span>
+        <span class="tag">live demo</span>
+      </div>
+      <p class="pitch">
+        A two-stage recommender engine written in Rust, compiled to WebAssembly and running
+        <strong>entirely in your browser</strong>: the same HNSW index, DLRM ranker and MMR re-ranker
+        the server uses, no backend.
+      </p>
+      <div class="actions">
+        <a id="repo" class="btn ghost" href="#" hidden>Source</a>
+        <button id="theme" class="btn ghost icon" type="button" aria-label="Switch colour theme" title="Switch colour theme">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="stage-map" aria-label="Catalogue map">
+        <div class="map-wrap">
+          <canvas id="map" aria-label="Map of the catalogue: each dot is an item, coloured by topic. Click a dot to use it as a seed."></canvas>
+          <div class="hud">
+            <div id="layers" class="layers" aria-live="polite"></div>
+            <div id="hud-note" class="hud-note"></div>
+          </div>
+          <div id="tooltip" class="tooltip" hidden></div>
+          <div class="map-actions">
+            <button id="replay" class="btn small" type="button" disabled>Replay search</button>
+            <button id="reset-view" class="btn small ghost" type="button">Reset view</button>
+          </div>
+          <div id="fps" class="fps" title="Frames per second of the map">-- fps</div>
+          <div id="loading" class="loading">
+            <div class="spinner" aria-hidden="true"></div>
+            <div id="loading-text">Loading the engine...</div>
+            <div class="bar"><div id="loading-bar"></div></div>
+          </div>
+        </div>
+        <div class="legend">
+          <span><i class="dot hot"></i>greedy descent (upper layers)</span>
+          <span><i class="dot accent"></i>nodes the beam evaluated</span>
+          <span><i class="dot ring"></i>retrieved candidates</span>
+          <span><i class="dot hot big"></i>final list</span>
+          <span><i class="dot seed"></i>your seed items</span>
+        </div>
+        <p id="build-info" class="fine"></p>
+      </section>
+
+      <section class="panel" aria-label="Request and results">
+        <div class="card">
+          <div class="card-head">
+            <h2>Who is asking?</h2>
+            <div class="seg" role="tablist">
+              <button id="mode-interests" role="tab" aria-selected="true" type="button">Interests</button>
+              <button id="mode-users" role="tab" aria-selected="false" type="button">Sample users</button>
+            </div>
+          </div>
+          <div id="interests">
+            <p class="hint">Pick topics, or click dots on the map to add seed items.</p>
+            <div id="topics" class="chips"></div>
+            <div id="seeds" class="chips seeds"></div>
+          </div>
+          <div id="users" hidden>
+            <p class="hint">Trained users: their query comes from the user tower.</p>
+            <div id="user-list" class="users"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Pipeline</h2>
+            <span id="total" class="total">-</span>
+          </div>
+          <ol id="stages" class="stages"></ol>
+          <div class="compare">
+            <div><span class="k">recall@<span id="recall-k">-</span> vs exact</span><span id="recall" class="v">-</span></div>
+            <div><span class="k">exact scan instead of HNSW</span><span id="exact" class="v">-</span></div>
+            <div><span class="k">nodes evaluated by the walk</span><span id="visited" class="v">-</span></div>
+          </div>
+          <p class="fine" id="timing-note">
+            Measured inside the wasm module with <code>performance.now()</code>, each stage averaged over repeated
+            runs (browsers round the clock to 5 µs to 1 ms), after a warm-up so the browser's optimising wasm compiler
+            has taken over. One thread, WebAssembly SIMD.
+          </p>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Knobs</h2></div>
+          <div class="controls">
+            <label class="ctl">
+              <span>ef_search <output id="ef-out"></output></span>
+              <input id="ef" type="range" min="10" max="512" step="1" value="64" />
+            </label>
+            <label class="ctl">
+              <span>candidates <output id="cand-out"></output></span>
+              <input id="cand" type="range" min="20" max="400" step="10" value="100" />
+            </label>
+            <label class="ctl">
+              <span>k <output id="k-out"></output></span>
+              <input id="k" type="range" min="3" max="20" step="1" value="10" />
+            </label>
+            <label class="ctl">
+              <span>MMR λ <output id="lambda-out"></output></span>
+              <input id="lambda" type="range" min="0" max="1" step="0.05" value="0.8" />
+            </label>
+            <label class="switch">
+              <input id="sq8" type="checkbox" />
+              <span class="track"><span class="thumb"></span></span>
+              <span>Walk the graph on SQ8 codes (int8), re-score in f32</span>
+            </label>
+            <label class="switch">
+              <input id="animate" type="checkbox" checked />
+              <span class="track"><span class="thumb"></span></span>
+              <span>Animate the search</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Recommendations</h2>
+            <span class="fine" id="list-note"></span>
+          </div>
+          <ol id="results" class="results"></ol>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <p>
+        Synthetic catalogue: <span id="n-items">30,000</span> items from the repository's generator (24 latent topics, popularity skew), models
+        trained with its PyTorch code. Topic names are labels for the generator's topics. Shipped compressed: item
+        embeddings and the ranker's item table as int8, decoded to f32 on load. The map is a t-SNE projection computed
+        offline; two items close in 64-d can land apart in 2-D, so some hops look long.
+      </p>
+      <p>rankd · Apache-2.0</p>
+    </footer>
+    <script type="module" src="main.js"></script>
+  </body>
+</html>

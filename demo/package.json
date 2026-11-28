@@ -1,0 +1,15 @@
+{
+  "name": "rankd-demo",
+  "private": true,
+  "description": "rankd in the browser: the Rust engine compiled to WebAssembly",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "./build.sh"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}
