@@ -1,0 +1,369 @@
+openapi: 3.1.0
+info:
+  title: rankd
+  version: 0.1.0
+  summary: Two-stage recommender serving engine (HNSW retrieval, DLRM ranking, MMR re-ranking).
+  description: |
+    The HTTP API of `rankd serve` (crates/rankd/src/server.rs).
+
+    Authentication: `POST /items`, `DELETE /items/{id}` and `POST /snapshot`
+    need `Authorization: Bearer <token>` when the server has a token
+    (`--auth-token-file`, `RANKD_AUTH_TOKEN_FILE` or `RANKD_AUTH_TOKEN`);
+    without one they answer 403 unless `--insecure-open-writes` is set.
+    `--auth-reads` requires the token on every route. A missing, malformed
+    or wrong token always gets the same 401. Repeated failures from one
+    client get 429 with `Retry-After`.
+
+    Errors are JSON objects `{"error": "<message>"}`.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local (`rankd serve --addr 127.0.0.1:8080`)
+tags:
+  - name: serving
+  - name: catalog
+  - name: operations
+paths:
+  /recommend:
+    post:
+      tags: [serving]
+      operationId: recommend
+      summary: Recommendations for one user.
+      description: |
+        Runs the pipeline: user tower, HNSW retrieval of `candidates` items
+        (beam `max(ef_search, candidates)`), feature join, one batched
+        ranker pass, MMR over the best `rerank_pool`. Unknown fields are
+        rejected.
+      security: [{}, { bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecommendRequest" }
+            example: { user_id: 42, k: 5, diversity: 0.2, exclude: [17, 99] }
+      responses:
+        "200":
+          description: The list, best first, with per-stage timings.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecommendResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Unknown user id.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/Throttled" }
+        "503":
+          description: The compute pool's queue is full (`--executor pool` only).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    get:
+      tags: [serving]
+      operationId: recommendQuery
+      summary: Query-string form, for manual use.
+      security: [{}, { bearer: [] }]
+      parameters:
+        - { name: user_id, in: query, required: true, schema: { type: integer, minimum: 0 } }
+        - { name: k, in: query, schema: { type: integer, minimum: 1, default: 10 } }
+        - { name: candidates, in: query, schema: { type: integer, minimum: 1, default: 200 } }
+        - { name: ef_search, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: diversity, in: query, schema: { type: number, minimum: 0, maximum: 1, default: 0.2 } }
+      responses:
+        "200":
+          description: As for POST.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecommendResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Unknown user id.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /items:
+    post:
+      tags: [catalog]
+      operationId: insertItems
+      summary: Add items to the catalog.
+      description: |
+        Up to 1,000 items per call. Each is retrievable from the next request
+        on (searched exactly until a background merge adds it to the graph)
+        and is in the write-ahead log before the call returns. Ids are
+        assigned in order and never reused.
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  maxItems: 1000
+                  items: { $ref: "#/components/schemas/NewItem" }
+      responses:
+        "200":
+          description: The new ids.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ids, items, unmerged]
+                properties:
+                  ids: { type: array, items: { type: integer } }
+                  items: { type: integer, description: Items in the catalog. }
+                  unmerged: { type: integer, description: Items waiting for a merge into the graph. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/Throttled" }
+        "500":
+          description: The change could not be made durable (write-ahead log failure).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: Too many items wait for a merge (`--max-unmerged`); retry after `Retry-After`.
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /items/{id}:
+    delete:
+      tags: [catalog]
+      operationId: deleteItem
+      summary: Remove an item (trained or inserted) from every later request.
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 0 } }
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, items, pending_deletes]
+                properties:
+                  deleted: { type: integer }
+                  items: { type: integer }
+                  pending_deletes: { type: integer, description: Deleted items still in the graph until the next merge. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Unknown or already deleted id.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/Throttled" }
+        "500":
+          description: The change could not be made durable.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /snapshot:
+    post:
+      tags: [operations]
+      operationId: saveSnapshot
+      summary: Write the catalog to the snapshot file now (and cut the write-ahead log).
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: Written, or nothing changed since the last snapshot.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [bytes, items, unmerged, seconds]
+                    properties:
+                      bytes: { type: integer }
+                      items: { type: integer }
+                      unmerged: { type: integer }
+                      seconds: { type: number }
+                  - type: object
+                    required: [unchanged]
+                    properties:
+                      unchanged: { const: true }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: The server was started without `--snapshot`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500":
+          description: Writing the snapshot failed; the previous one is intact.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /health:
+    get:
+      tags: [operations]
+      operationId: health
+      summary: Liveness, with the index and write-ahead log state.
+      description: Also probed by `rankd health`, which the container image uses as its health check.
+      security: [{}, { bearer: [] }]
+      responses:
+        "200":
+          description: Serving.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, users, items, index, executor]
+                properties:
+                  status: { const: ok }
+                  users: { type: integer }
+                  items: { type: integer }
+                  inserted_items: { type: integer }
+                  deleted_items: { type: integer }
+                  index:
+                    type: object
+                    properties:
+                      m: { type: integer }
+                      ef_construction: { type: integer }
+                      default_ef_search: { type: integer }
+                      graph_items: { type: integer }
+                      quantization: { type: string, examples: [None, Sq8] }
+                      unmerged_items: { type: integer }
+                      pending_deletes: { type: integer }
+                      merging: { type: boolean }
+                      vectors: { type: object }
+                  wal:
+                    type: [object, "null"]
+                    properties:
+                      fsync: { type: string }
+                      bytes: { type: integer }
+                      last_seq: { type: integer }
+                  executor: { enum: [inline, pool] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /metrics:
+    get:
+      tags: [operations]
+      operationId: metrics
+      summary: Prometheus metrics (text exposition format 0.0.4).
+      description: |
+        Per-stage latency histograms (`rankd_stage_duration_seconds{stage}`),
+        handler latency, request counts by outcome, catalog size, index bytes
+        by part (`rankd_index_bytes{part}`), merges, deletes, auth failures,
+        write-ahead log records, bytes, fsyncs and lag
+        (`rankd_wal_unsynced_records`), codebook drift.
+      security: [{}, { bearer: [] }]
+      responses:
+        "200":
+          description: Metrics.
+          content:
+            text/plain:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: A token of at least 16 printable bytes, from a file the server re-reads on SIGHUP or change.
+  responses:
+    BadRequest:
+      description: Malformed JSON, unknown fields or an invalid parameter.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing, malformed or wrong token (always the same body).
+      headers:
+        WWW-Authenticate: { schema: { const: Bearer } }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: unauthorized }
+    Forbidden:
+      description: The server has no token configured for writes, or the client lacks the scope.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Throttled:
+      description: Too many failed attempts from this client; locked out with a doubling backoff.
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    RecommendRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id]
+      properties:
+        user_id: { type: integer, minimum: 0 }
+        k: { type: integer, minimum: 1, default: 10, description: Items to return. }
+        candidates: { type: integer, minimum: 1, default: 200, description: Items retrieved and scored by the ranker. }
+        ef_search:
+          type: integer
+          minimum: 1
+          description: HNSW beam width; the server default (`--ef-search`, 128) if absent. Never narrower than `candidates`.
+        diversity:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.2
+          description: 0 ranks by predicted relevance only; MMR runs with lambda = 1 - diversity.
+        rerank_pool: { type: integer, default: 100, description: MMR runs over this many best-scored candidates; at least k. }
+        exclude:
+          type: array
+          items: { type: integer }
+          description: Item ids never returned; filtered inside the graph walk.
+    Recommendation:
+      type: object
+      required: [item_id, score, retrieval_score]
+      properties:
+        item_id: { type: integer }
+        score: { type: number, description: Ranker click probability. }
+        retrieval_score: { type: number, description: Cosine similarity of user and item embeddings. }
+    RecommendResponse:
+      type: object
+      required: [user_id, items, candidates, timings]
+      properties:
+        user_id: { type: integer }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Recommendation" }
+        candidates: { type: integer, description: Candidates retrieved and scored. }
+        timings:
+          type: object
+          description: Wall-clock nanoseconds per stage.
+          required: [user_tower_ns, retrieve_ns, features_ns, rank_ns, rerank_ns, total_ns]
+          properties:
+            user_tower_ns: { type: integer }
+            retrieve_ns: { type: integer }
+            features_ns: { type: integer }
+            rank_ns: { type: integer }
+            rerank_ns: { type: integer }
+            total_ns: { type: integer }
+    NewItem:
+      type: object
+      additionalProperties: false
+      required: [embedding, category]
+      properties:
+        embedding:
+          type: array
+          items: { type: number }
+          description: Item-tower embedding of the model's dimension; L2-normalised on insert.
+        category: { type: integer, minimum: 0 }
+        log_popularity: { type: number, default: 0, description: log(1 + observed interactions). }
+        age: { type: number, minimum: 0, maximum: 1, default: 0, description: 0 is newest. }
