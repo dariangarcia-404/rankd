@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: rankd
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["rankd:8080"]
+    # With --auth-reads, /metrics needs the token too:
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/rankd-token

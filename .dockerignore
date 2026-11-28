@@ -1,0 +1,6 @@
+# Only Cargo.toml, Cargo.lock and crates/ are copied into the image.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/**/target/
