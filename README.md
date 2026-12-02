@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="#try-it-in-30-seconds">Try it</a> ·
-  <a href="#the-browser-demo">Browser demo</a> ·
+  <a href="https://dariangarcia.dev/rankd/">Live demo</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#results">Results</a> ·
   <a href="#known-gaps">Known gaps</a> ·
@@ -50,9 +50,9 @@ and [Layout](#layout).
 
 ## Try it in 30 seconds
 
-**In a browser, no install:** _live demo link to be added once it is
-hosted_; until then, build it locally (needs rustup, Node.js and
-`wasm-bindgen-cli`, see [`demo/README.md`](demo/README.md)):
+**In a browser, no install:** [dariangarcia.dev/rankd](https://dariangarcia.dev/rankd/).
+To build it locally (needs rustup, Node.js and `wasm-bindgen-cli`, see
+[`demo/README.md`](demo/README.md)):
 
 ```sh
 demo/build.sh && python3 -m http.server -d demo/dist 8000   # open http://localhost:8000
