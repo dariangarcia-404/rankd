@@ -49,7 +49,10 @@ echo "==> rankd-wasm (wasm32, release, SIMD128)"
   CARGO_PROFILE_RELEASE_DEBUG=false \
   CARGO_PROFILE_RELEASE_LTO=fat \
   CARGO_PROFILE_RELEASE_PANIC=abort \
-  RUSTFLAGS="-C target-feature=+simd128" \
+  # Panic locations embed source paths: map the home directory (cargo's
+  # registry lives under it) and the checkout to neutral prefixes so the
+  # published module carries no local paths.
+  RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix=$HOME=~ --remap-path-prefix=$root=rankd" \
   RUSTC="$rustc_bin" \
     "$cargo_bin" build --locked -p rankd-wasm --release \
       --target wasm32-unknown-unknown --target-dir target/wasm
